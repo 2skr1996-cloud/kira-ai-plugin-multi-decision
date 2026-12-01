@@ -312,6 +312,44 @@
     var wd = new Date(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10))).getDay();
     return (wd === 0 || wd === 6) ? "weekend" : "";
   }
+  // 用户 m30814：柱图两侧垫的天要按「真正画出来的那几天」算，不能按整个窗口算——
+  // 左垫的那几天是窗口里被拟合裁掉的前几天，拟合本身也得能在 paint 里对同一批点再算一遍。
+  // 左右轴宽和柱宽上限是柱图的固定几何，抽成常量给两边复用，改一处就同步。
+  var PRICING_PAD_L = 62, PRICING_PAD_R = 66;
+  var PRICING_BAR_MAX_W = 38, PRICING_DAY_GAP = 14;
+  // 用户 m282 图3：右边留出一个柱位多一点的空档——今天那根柱子不再压在渐隐带上被淡化。
+  var PRICING_RIGHT_GAP = 60;
+  // 每一天要画几根柱：分项模式跳过图例里点掉的类，简化模式只剩一根合计柱。
+  function pricingLiveCounts(list, ser){
+    return list.map(function(p){
+      return ser.filter(function(s){ return barParts(p, s).tok > 0; }).length;
+    });
+  }
+  // 从最后一天往前按「柱宽 + 天缝」铺满绘图区，返回真正画出来的第一天下标（0 = 整段都画）。
+  // 和画图时那段拟合逐字等价，单独拎出来是为了 paint 里能算同一件事。
+  function pricingBarFitFrom(counts, plotW){
+    // 用户 m282 图3：拟合仍按整幅宽算，画几天不因为右边留白而少一天；
+    // 留白只在下面定柱宽和摆放位置时扣掉（pricingContentLeft）。
+    var fitFrom = counts.length - 1, fitW = 0;
+    for(var fi = counts.length - 1; fi >= 0; fi--){
+      var fw = counts[fi] * PRICING_BAR_MAX_W + (fi < counts.length - 1 ? PRICING_DAY_GAP : 0);
+      if(fi < counts.length - 1 && fitW + fw > plotW){ break; }
+      fitW += fw;
+      fitFrom = fi;
+    }
+    return Math.max(0, fitFrom);
+  }
+  // 用户 m282 图3：柱子整块摆在哪。居中不变，但右边至少空出 PRICING_RIGHT_GAP，
+  // 今天那根柱子不会贴到渐隐带上；内容再宽也只贴左框，不会越过右边留白。
+  function pricingContentLeft(plotW, padL, contentW){
+    var center = (plotW - contentW) / 2;
+    var limit = plotW - PRICING_RIGHT_GAP - contentW;
+    return padL + Math.max(0, Math.min(center, limit));
+  }
+  // 用户 m282 图3：渐隐带占绘图区的比例。右侧按留白收窄，柱子整根落在渐隐带外面。
+  function pricingFadeFrac(plotW, px){
+    return Math.min(0.2, Math.max(0, px) / Math.max(1, plotW));
+  }
 
   function pricingBarChartHtml(width){
     var d = pricingTrend;
@@ -323,7 +361,7 @@
     if(!pts.length) return "<div class='pchart-empty'>这段时间还没有用量。</div>";
     // 用户 m21274：图再大一点；左右两根轴都要留够地方放刻度。
     var W = Math.max(520, Math.round(width || 900)), H = 440;
-    var padL = 62, padR = 66, padT = 34, padB = 38;
+    var padL = PRICING_PAD_L, padR = PRICING_PAD_R, padT = 34, padB = 38;
     var plotW = W - padL - padR, plotH = H - padT - padB;
     // 用户第 ⑦ 条：要画哪几根柱子先定下来（简化模式一根合计，分项模式跳过图例里点掉的类）。
     var series = barSeries();
@@ -331,13 +369,9 @@
     // 用户 m15463：柱子回到 38px 上限，宽度不够就少画前几天——这是「默认」那个可滚窗口的规矩。
     // 用户 m20864 图3/图4：本周 / 上周 / 本月 / 上月 / 自定义是不可滚的固定区间，不能切片——
     // 整段要么拉伸柱子和天缝铺满窗口（图3），要么整段换成一天一根合计柱的自动简化（图4 本月）。
-    var DAY_GAP = 14, BAR_MAX_W = 38, BAR_W_FIX_MAX = 96, GAP_FIX_MAX = 44, BAR_W_MIN = 12;
+    var DAY_GAP = PRICING_DAY_GAP, BAR_MAX_W = PRICING_BAR_MAX_W, BAR_W_FIX_MAX = 96, GAP_FIX_MAX = 44, BAR_W_MIN = 12;
     var fixedRange = !pricingWinScrollable();
-    var countLive = function(list, ser){
-      return list.map(function(p){
-        return ser.filter(function(s){ return barParts(p, s).tok > 0; }).length;
-      });
-    };
+    var countLive = pricingLiveCounts;
     var liveTotalOf = function(list){ var t = 0; list.forEach(function(n){ t += n; }); return t; };
     var liveCounts = countLive(pts, series);
     var autoSimple = false;
@@ -355,15 +389,7 @@
       }
     }
     pricingBarAutoSimple = autoSimple;
-    var fitFrom = fixedRange ? 0 : pts.length - 1, fitW = 0;
-    if(!fixedRange){
-      for(var fi = pts.length - 1; fi >= 0; fi--){
-        var fw = liveCounts[fi] * BAR_MAX_W + (fi < pts.length - 1 ? DAY_GAP : 0);
-        if(fi < pts.length - 1 && fitW + fw > plotW){ break; }
-        fitW += fw;
-        fitFrom = fi;
-      }
-    }
+    var fitFrom = fixedRange ? 0 : pricingBarFitFrom(liveCounts, plotW);
     var prevPtOverride = null;
     if(fitFrom > 0){
       var pv = pts[fitFrom - 1], pvTok = 0;
@@ -400,31 +426,39 @@
     // 两边各空一大块，看着像给没数据的柱子留了位置。现在按实际根数排：全图柱子一样宽，
     // 天与天之间留固定空隙，整块内容在绘图区里居中；柱子多的一天自然占得宽。
     var liveTotal = liveTotalOf(liveCounts);
+    // 用户 m282 图3：柱子和天缝只铺到 layoutW，右边那段留给留白。
+    var layoutW = Math.max(0, plotW - PRICING_RIGHT_GAP);
     var gapW = DAY_GAP, bwAll = BAR_MAX_W;
     if(liveTotal > 0){
       if(fixedRange){
         // 铺满窗口：柱宽和天缝按同一比例放大，柱宽最多 96、天缝最多 44；两个都顶到上限才留白。
-        var kFit = plotW / (liveTotal * BAR_MAX_W + DAY_GAP * Math.max(0, pts.length - 1));
+        var kFit = layoutW / (liveTotal * BAR_MAX_W + DAY_GAP * Math.max(0, pts.length - 1));
         var bwF = BAR_MAX_W * kFit, gapF = DAY_GAP * kFit;
         if(bwF > BAR_W_FIX_MAX){
           bwF = BAR_W_FIX_MAX;
-          gapF = pts.length > 1 ? (plotW - liveTotal * bwF) / (pts.length - 1) : DAY_GAP;
+          gapF = pts.length > 1 ? (layoutW - liveTotal * bwF) / (pts.length - 1) : DAY_GAP;
         }
         if(gapF > GAP_FIX_MAX){
           gapF = GAP_FIX_MAX;
-          bwF = Math.min(BAR_W_FIX_MAX, (plotW - gapF * Math.max(0, pts.length - 1)) / liveTotal);
+          bwF = Math.min(BAR_W_FIX_MAX, (layoutW - gapF * Math.max(0, pts.length - 1)) / liveTotal);
         }
         if(gapF < DAY_GAP){ gapF = Math.max(6, Math.min(DAY_GAP, gapF)); }
         bwAll = Math.max(3.5, bwF);
         gapW = gapF;
       }else{
-        bwAll = Math.max(3.5, Math.min(BAR_MAX_W, (plotW - DAY_GAP * Math.max(0, pts.length - 1)) / liveTotal));
+        bwAll = Math.max(3.5, Math.min(BAR_MAX_W, (layoutW - DAY_GAP * Math.max(0, pts.length - 1)) / liveTotal));
       }
     }
     var gapTotal = gapW * Math.max(0, pts.length - 1);
     var contentW = liveTotal * bwAll + gapTotal;
+    // 用户 m282 图3：柱宽顶到 38 上限时内容可能比 layoutW 宽一点点，压一压柱宽——右边留白不能被吃掉。
+    if(contentW > layoutW && liveTotal > 0){
+      bwAll = Math.max(3.5, (layoutW - gapTotal) / liveTotal);
+      contentW = liveTotal * bwAll + gapTotal;
+    }
     var dayX = [];
-    var contentLeft = padL + Math.max(0, (plotW - contentW) / 2);
+    // 用户 m282 图3：内容居中不变，但右边至少空出 PRICING_RIGHT_GAP，柱子不会贴到渐隐带上。
+    var contentLeft = pricingContentLeft(plotW, padL, contentW);
     var accX = contentLeft;
     for(var di = 0; di < pts.length; di++){
       var dw = liveCounts[di] * bwAll;
@@ -783,14 +817,18 @@
     // 用户 m29560 第 4 条：曲线两头都延伸到图的左右边缘，但最新那天不延伸（不画到未来）。
     // 用户 m08731：翻窗口时整块最多滑两格，线只伸到边缘的话，滑到一半两头就断在裁切框里——
     // 按这次要滑的距离再多伸出去，滑到边上时线头正好接上。
+    // 用户 m32065：这一帧动画从哪儿滑到哪儿先算出来——曲线两头的外延要用它。
+    var panShift = panHasDelta ? panDelta : (pricingAnimDir > 0 ? -slot : slot);
+    var panPx = pricingAnimDir ? (pricingPanFrom || 0) - panShift : 0;
+    var panExtra = pricingPanLineExtra(panPx, panHasDelta, slot);
     var linePts2 = linePts.slice();
     if(linePts2.length > 1){
       var clampY = function(y){ return Math.max(padT, Math.min(padT + plotH, y)); };
-      // 用户 m17450：外延距离按真实位移算（panDelta），不再用平均槽宽。
-      // 用户 m17450 第二轮：整块只滑「上一帧到这一帧的真实位移」这一段，不再乘格数——
-      // 乘了格数两层就错开（滚两格时 ghost 偏 308px、实际只挪 154px），看着还是重影。
-      var panExtra = (panDelta || slot) + Math.abs(pricingPanFrom || 0);
-      var lx = padL - panExtra;
+      // 用户 m17450：外延距离按真实位移算，不再用平均槽宽。
+      // 用户 m32065：位移有方向，两头不能共用同一个数——往后翻（panPx 为负）时，
+      // 旧的 (panDelta + |panFrom|) 算出来是负数，lx 落进裁切框里面，
+      // 线头就在图上多出一小截，滑到一半还断；现在左边按 max(0, panPx)、右边按 max(0, -panPx) 各算各的。
+      var lx = padL - panExtra.left;
       // 用户 m08952：左端要接上真实的前一天。以前拿前两个点反推，11-08 比 11-09 低，
       // 反推出来是个假低点，滚轮翻过去线会跳一下。后端把窗口前后各一天一起给了。
       var costY = function(c){ return clampY(padT + plotH - plotH * (Number(c) || 0) / costScale); };
@@ -810,7 +848,7 @@
       }
       var lastLab = String((pts[pts.length - 1] || {}).label || "");
       if(lastLab !== pdShort(pdFmt(pdToday()))){
-        var rx = W - padR + panExtra;
+        var rx = W - padR + panExtra.right;
         var nextPt = pricingPadNext.length > 0 ? null : ((d.next && Number(d.next.tokens) > 0) ? d.next : null);
         var ra = linePts2[linePts2.length - 2], rb = linePts2[linePts2.length - 1];
         var rk = (rb[1] - ra[1]) / ((rb[0] - ra[0]) || 1);
@@ -855,21 +893,29 @@
     // 平移距离用「共同日期在上一帧和这一帧的横坐标差」的中位数（panDelta），不用平均槽宽 slot：
     // 柱子按实际根数紧凑排布、整块居中，换一天以后同一天的横坐标会挪 140 多像素（slot 只有 97）。
     // 用户 m18000：只平移一层——新内容从「上一帧的位置」滑到 0，pad 天正好从裁切框外补进来。
-    var panShift = panHasDelta ? panDelta : (pricingAnimDir > 0 ? -slot : slot);
-    var panPx = pricingAnimDir ? (pricingPanFrom || 0) - panShift : 0;
     pricingPanPx = panPx;
     // 用户 m18000：滚得越远走得越久（可以比单格快一点，但不能一瞬就到）。
     // 用户 m20864 图5：每格固定 130ms 匀速滑。原来按「走了几天＋实际位移」算时长，
     // 每段都先快后慢，连着滚几格就是一顿一顿的；现在每段等速，首尾相接整体也就匀速了。
+    // 用户 m32065：时长仍按「这一批走了几天」算（130ms 一天，封顶 560ms），但「几天」要把
+    // 「上一段没走完的一截」也折进去——被打断时这一段位移是「剩下一截 + 新的一批」，
+    // 时长只按新的一批算就会突然快 1.6 倍（看着一冲一顿）。按像素折成等效天数，整段等速。
     var panDays = Math.max(1, Math.abs(pricingPanDays || 1));
+    if(slot > 0){
+      var panSpanDays = Math.ceil(Math.abs(panPx) / slot);
+      if(panSpanDays > panDays) panDays = panSpanDays;
+    }
     var panDur = pricingAnimDir ? Math.round(Math.min(560, 130 * panDays)) : 0;
     pricingPanDurMs = panDur;
+    // 用户 m32065 实机（1920×1080）：后台缓存刷新若在这段动画里重画，会把 .pplot 的 .pan 整段换掉，
+    // 正在走的位移瞬间归零（实测动画走到 162px 时被摘掉）。记一个「动画结束时间」，刷新回来先等它走完。
+    pricingPanUntil = panDur > 0 ? Date.now() + panDur + 40 : 0;
     var panStyle = pricingAnimDir ? " style='--pdx:" + panPx.toFixed(1) + "px;--pdur:" + panDur + "ms'" : "";
     var plotCls = pricingAnimDir ? "pplot pan" : "pplot";
     // 用户 m18000：pad 天是「离开窗口」的那几天，滑完要整组推出裁切框，不然边上会留半根柱子。
     var padExit = 0;
-    if(pricingPadNext.length) padExit = Math.max(0, (W - padR) - (contentLeft + contentW + gapW));
-    else if(pricingPadPrev.length) padExit = -Math.max(0, (contentLeft - gapW) - padL);
+    if(pricingPadNext.length || pricingPadPrev.length) padExit = pricingPadExit(contentLeft, contentW, gapW, W, padL, padR,
+      pricingPadNext.length > 0, pricingPadPrev.length > 0);
     var padGroup = (padBars || padDots || padLabels || padLineDots)
       ? "<g class='ppad' style='--pdx:" + padExit.toFixed(1) + "px;--pdur:" + panDur + "ms'>" +
         padBands + padBars + padLineDots + padDots + padLabels + "</g>"
@@ -881,13 +927,15 @@
     // 用户 m19461 第 4 条：左右两侧淡出——滚到边上的柱子直接消失太突兀，用一层遮罩把
     // 绘图区两端各 46px 渐隐掉。遮罩只盖绘图内容，两根轴和刻度在裁切框外面，不受影响。
     // 用户 m20864 图5：渐隐带从 46px 加宽到 72px，柱子滑到边上有一段看得见的淡出，而不是到边就没了。
-    var fadeF = Math.min(0.2, 72 / Math.max(1, plotW));
+    var fadeF = pricingFadeFrac(plotW, 72);
+    // 用户 m282 图3：右侧渐隐收进留白里，今天那根柱子整根都在渐隐带外。
+    var fadeR = Math.min(fadeF, pricingFadeFrac(plotW, PRICING_RIGHT_GAP - 8));
     var clip = "<defs><clipPath id='pclip'><rect x='" + padL + "' y='0' width='" + (W - padL - padR) +
                "' height='" + H + "'/></clipPath>" +
                "<linearGradient id='pfadeg' x1='0' y1='0' x2='1' y2='0'>" +
                "<stop offset='0' stop-color='#fff' stop-opacity='0'/>" +
                "<stop offset='" + fadeF.toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
-               "<stop offset='" + (1 - fadeF).toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
+               "<stop offset='" + (1 - fadeR).toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
                "<stop offset='1' stop-color='#fff' stop-opacity='0'/>" +
                "</linearGradient>" +
                "<mask id='pfade' maskUnits='userSpaceOnUse' x='" + padL + "' y='0' width='" + (W - padL - padR) +
@@ -902,12 +950,13 @@
       "</g>" +
       // 用户 m22781：左上角除峰值再给这段的 token 总量，右上角除峰值再给这段的花费总价，跟着区间一起变。
       // 用户 m29947：这两行改成记分牌翻字，只滚变了的字。
-      // 用户 m30920：峰值贴着图顶，跟右轴最顶那格价格文字（y = padT + 4）顶部对齐。
+      // 用户 m30920：峰值原来贴着图顶，跟右轴最顶那格价格文字对齐。
+      // 用户 m26146 图4：改放到标题与统计图中间的空隙里（y=14，仍在绘图区上方），面板尺寸不变。
       svgRollText("peakTok", "token 峰值 " + fmtBig(dayMax) + "　总量 " + fmtBig(tokTotal),
-                  padL + 6, padT + 4, "start", "pylab") +
+                  padL + 6, 14, "start", "pylab") +
       svgRollText("peakCost", "花费峰值 " + priceMoneyText(costMax) + (d.currency ? " " + d.currency : "") +
                   "　总价 " + priceMoneyText(costTotal) + (d.currency ? " " + d.currency : ""),
-                  W - padR - 6, padT + 4, "end", "pylab") +
+                  W - padR - 6, 14, "end", "pylab") +
       "</svg>" + legend;
   }
 
@@ -934,7 +983,8 @@
   var PIE_MAX_ROWS = 8;
   var PIE_ROW_H = 17;
   // 模型色要跟功能色（蓝 / 紫 / 绿）分开，不然两张饼分不清谁是谁。
-  var PIE_MODEL_COLORS = ["#f59e0b", "#06b6d4", "#ef4444", "#84cc16", "#ec4899", "#f97316", "#14b8a6", "#a78bfa"];
+  // 用户 m26146 图2：模型多达十几个，8 个色不够用，补到 12 个；详情弹窗按这个顺序逐个分配。
+  var PIE_MODEL_COLORS = ["#f59e0b", "#06b6d4", "#ef4444", "#84cc16", "#ec4899", "#f97316", "#14b8a6", "#a78bfa", "#0ea5e9", "#d946ef", "#22c55e", "#7c3aed"];
 
   function pieRingSlices(items, sum, cx, cy, r, ir, startAng, palette){
     var ang = startAng, slices = "";
@@ -1228,7 +1278,7 @@
     return keep.concat([{ name: "其他 " + rest.length + " 个", value: sum, valueText: fmt(sum), color: "#94a3b8" }]);
   }
 
-  function pricingPieItems(pie){
+  function pricingPieItems(pie, expand){
     var d = pie.data;
     if(!d) return null;
     var kinds = d.kinds || {}, parts = d.parts || [], total = d.total || {};
@@ -1270,7 +1320,13 @@
         if(rest > 0) out.push({ name: "未记录模型", value: rest, valueText: fmt(rest), color: "#94a3b8" });
       }
       out.sort(function(a, b){ return b.value - a.value; });
-      return pieCapItems(out, fmt, !!(pie && pie.zoom));
+      // 用户 m26146 图2：模型逐个配色，饼环和详情表用同一个 color；保留「未记录模型」的灰。
+      // 用户 m26146 图2：模型逐个配色，饼环和详情表用同一个 color；保留「未记录模型」的灰。
+      out.forEach(function(p, i){
+        if(p.name === "未记录模型"){ p.color = "#94a3b8"; return; }
+        if(!p.color) p.color = PIE_MODEL_COLORS[i % PIE_MODEL_COLORS.length];
+      });
+      return pieCapItems(out, fmt, !!(expand || (pie && pie.zoom)));
     };
     if(pie.id === "calls"){
       return { inner: fnItems("rounds", function(v){ return v + " 轮"; }),
@@ -1398,7 +1454,7 @@
   }
 
   // 用户 m20864 图5：点饼心改成弹一个居中的详情窗口——以前是把这张卡撑满一行，
-  // 把下面的卡挤下去，看着像整页重排。窗口里饼放大一档，右侧按「功能 / 模型」列数值和占比。
+  // 把下面的卡挤下去，看着像整页重排。窗口里饼放大一档，两侧按「功能 / 模型」列数值和占比。
   var pricingPieModalId = "";
   function pricingPieModalPie(){
     if(!pricingPieModalId) return null;
@@ -1418,13 +1474,15 @@
     return "<div class='ppie-mlist'><div class='ppie-mlt'>" + esc(title) + "</div>" + rows + "</div>";
   }
   function pricingPieModalHtml(pie){
-    var built = (pie.data && !pie.data.error) ? pricingPieItems(pie) : null;
+    // 用户 m26146 图2：展开后要看到全部模型，不能再并成「其他 N 个」。
+    var built = (pie.data && !pie.data.error) ? pricingPieItems(pie, true) : null;
     var span = (pie.start && pie.end) ? pdSpanText(pie.start, pie.end) : "本月";
     var sumIn = 0, sumOut = 0;
     if(built){
       (built.inner || []).forEach(function(p){ sumIn += p.value; });
       (built.outer || []).forEach(function(p){ sumOut += p.value; });
     }
+    var hasRows = !!(built && (((built.inner || []).length) || ((built.outer || []).length)));
     var body;
     if(!pie.data) body = "<div class='pchart-empty'>正在统计…</div>";
     else if(pie.data.error) body = "<div class='pchart-empty'>图表读取失败：" + esc(pie.data.error) + "</div>";
@@ -1439,9 +1497,10 @@
       "<div class='ppie-mhead'><span class='ppie-mtitle'>" + esc(pie.title || "") + "</span>" +
       "<span class='ppie-mspan'>" + esc(span) + "</span>" +
       "<button type='button' class='ppie-mx' title='关闭（Esc）'>×</button></div>" +
-      "<div class='ppie-mbody'><div class='ppie-mpie'>" + body + "</div>" +
-      "<div class='ppie-mlists'>" +
-        (built ? pieModalRowsHtml(built.inner, sumIn, "按功能") + pieModalRowsHtml(built.outer, sumOut, "按模型") : "") +
+      "<div class='ppie-mbody" + (hasRows ? "" : " solo") + "'>" +
+        (hasRows ? "<div class='ppie-mside ppie-mleft'>" + pieModalRowsHtml(built.inner, sumIn, "按功能") + "</div>" : "") +
+        "<div class='ppie-mpie'>" + body + "</div>" +
+        (hasRows ? "<div class='ppie-mside ppie-mright'>" + pieModalRowsHtml(built.outer, sumOut, "按模型") + "</div>" : "") +
       "</div></div></div></div>";
   }
   function pricingPieModalHost(){
@@ -1617,9 +1676,98 @@
 
   // 用户 m20864 图5：换量程时让曲线（和它的价格标签）从旧高度缓缓升降到新高度，
   // 而不是「啪」一下整条换位置。只动 .plinewrap，柱子和坐标轴是新的高度、静态不动。
-  function animatePricingSettle(before){
-    var g = document.querySelector("#p-charts .pchart:not(.pchart-pie) .plinewrap");
-    var now = pricingLineYPrev;
+  // 用户 m32065：整段滚动共用的「幽灵范围」——上一屏画过的日期区间（含它自己垫在裁切框外的 pad 天）。
+  // 连滚时每一段都从这段区间里切 pad 天，前一段垫在左边的那几天不会整组消失。
+  var pricingGhostFrom = "", pricingGhostTo = "";
+  // 用户 m32065：这一帧翻页动画的结束时刻（毫秒时间戳），给后台刷新重画让路；0 表示没有动画在走。
+  var pricingPanUntil = 0;
+
+  /* PAN_PURE_BEGIN — tests/_v32065_pricing_pan_check.py 直接切出这一段，在 node 里跑真函数断言。 */
+  // 曲线两头的外延：按这一帧真实要走的位移算，左右各算各的。
+  // panPx 是这一帧动画的起始位移（正=内容先偏右再滑回 0），panHasDelta 是有没有量到共同日期的真实位移，
+  // slot 是一天平均槽宽（量不到位移时按一格外延）。
+  function pricingPanLineExtra(panPx, panHasDelta, slot){
+    var lead = panHasDelta ? 0 : Math.max(0, Number(slot) || 0);
+    var px = Number(panPx) || 0;
+    return { left: (px > 0 ? px : 0) + lead, right: (px < 0 ? -px : 0) + lead };
+  }
+
+  // 用户 m32065：后台刷新要等多久才能重画——动画还没走完就返回剩余毫秒（至少 60，留一帧余量），
+  // 走完了返回 0（可以立刻画）。实测不等待会把 162px 的翻页动画中途摘掉。
+  function pricingPanWaitLeft(now, until){
+    var left = Number(until) - Number(now);
+    if(!(left > 0)) return 0;
+    return Math.max(60, left + 40);
+  }
+
+  // 翻窗口时垫在裁切框外的那几天：从「幽灵范围」里切，切不到再退回上一帧的点。
+  // winPts 这一帧可见的点 / prevPts 上一帧可见的点 / ghost{from,to,dir} 上一屏画过的区间（dir 是这一帧翻页方向） /
+  // sliceAt(from,to) 按日期取点（生产环境是本月缓存切片）/ active 是不是翻页这一帧 / maxDays 两边最多各留几天 /
+  // skipHead 柱图拟合丢掉的头部天数：窗口首日不一定就是真正画出来的首日（m30814）。
+  function pricingPadPlan(winPts, prevPts, ghost, sliceAt, active, maxDays, skipHead){
+    var keyOf = function(p){ return String((p && (p.key || p.label)) || ""); };
+    var out = { active: !!active, prev: [], next: [], ghostFrom: "", ghostTo: "" };
+    var win = winPts || [];
+    // m30814：先去掉拟合丢掉的头部天数，firstNew 才是真正画出来的第一天，左垫那几天才切得出来。
+    var skip = Number(skipHead) > 0 ? Math.min(Math.round(Number(skipHead)), Math.max(0, win.length - 1)) : 0;
+    if(skip > 0) win = win.slice(skip);
+    if(!out.active || !win.length) return out;
+    var toDay = function(s){ return Date.parse(String(s) + "T00:00:00Z"); };
+    var addDay = function(s, n){ return new Date(toDay(s) + n * 86400000).toISOString().slice(0, 10); };
+    var diffDay = function(a, b){ return Math.round((toDay(b) - toDay(a)) / 86400000); };
+    var firstNew = keyOf(win[0]), lastNew = keyOf(win[win.length - 1]);
+    if(isNaN(toDay(firstNew)) || isNaN(toDay(lastNew))) return out;
+    var prev = prevPts || [];
+    var lim = Math.max(0, Number(maxDays) || 0);
+    var gFrom = (ghost && ghost.from) || "", gTo = (ghost && ghost.to) || "";
+    // 幽灵范围还没建立时，从上一帧的可见窗口起（第一格）
+    if(!gFrom && prev.length) gFrom = keyOf(prev[0]);
+    if(!gTo && prev.length) gTo = keyOf(prev[prev.length - 1]);
+    if(!gFrom || isNaN(toDay(gFrom))) gFrom = firstNew;
+    if(!gTo || isNaN(toDay(gTo))) gTo = lastNew;
+    // 别越滚越多：两边各留 lim 天
+    if(diffDay(gFrom, firstNew) > lim) gFrom = addDay(firstNew, -lim);
+    if(diffDay(lastNew, gTo) > lim) gTo = addDay(lastNew, lim);
+    if(gFrom > firstNew) gFrom = firstNew;
+    if(gTo < lastNew) gTo = lastNew;
+    var pick = function(from, to){
+      if(typeof sliceAt === "function"){
+        var sl = sliceAt(from, to);
+        if(sl && sl.length) return sl;
+      }
+      var pts = [];
+      prev.forEach(function(p){ var k = keyOf(p); if(k && k >= from && k <= to) pts.push(p); });
+      return pts;
+    };
+    if(gFrom < firstNew){
+      var pe = addDay(firstNew, -1);
+      if(pe >= gFrom) out.prev = pick(gFrom, pe);
+    }
+    if(gTo > lastNew){
+      var ns = addDay(lastNew, 1);
+      if(ns <= gTo) out.next = pick(ns, gTo);
+    }
+    // 用户 m32065：一次翻页里两侧的 pad 天不会同时露出来——整组 pad 只有一个 --pdx，
+    // 混在一起时左边刚离开的那几天会被按右边的正号往右推，动画走完还停在框里，看着就是残影。
+    // 只留「离开窗口的那一侧」；不传方向时两边都留（离线测试与首帧仍按老行为）。
+    var gDir = Number((ghost && ghost.dir) || 0) || 0;
+    if(gDir > 0) out.next = [];
+    else if(gDir < 0) out.prev = [];
+    out.ghostFrom = gFrom;
+    out.ghostTo = gTo;
+    return out;
+  }
+
+  // 用户 m18000 / m30814：pad 天滑完要停在哪——垫在右边就整组推到右裁切框外，垫在左边就推到左裁切框外。
+  // 抽成纯函数是为了能离线断言真实取值（tests/_m30814_chart_leftpad.py 直接切这一段来跑）。
+  function pricingPadExit(contentLeft, contentW, gapW, W, padL, padR, hasNext, hasPrev){
+    if(hasNext) return Math.max(0, (W - padR) - (contentLeft + contentW + gapW));
+    if(hasPrev) return -Math.max(0, (contentLeft - gapW) - padL);
+    return 0;
+  }
+  // 用户 m32065：这一帧曲线要补多少纵向位移——按共同日期的纵坐标差取平均，再叠上上一段没走完的那截。
+  // 单独拎出来是为了离线跑真函数断言（animatePricingSettle 只管套到 DOM 上）。
+  function pricingSettleShift(before, now, carried){
     var dy = 0;
     if(before && now && before.ys && now.ys && before.labels){
       var old = {};
@@ -1630,12 +1778,27 @@
         if(a === undefined || !isFinite(a) || !isFinite(b)) continue;
         sum += (a - b); cnt++;
       }
-      if(cnt >= 3) dy = Math.max(-14, Math.min(14, sum / cnt));
+      if(cnt >= 3) dy = sum / cnt;
     }
+    // 上一段还没走完就重画时节点会被换掉、动画从 0 重来，曲线会先跳回旧高度；叠上这一截是接着走。
+    dy += Number(carried) || 0;
+    // 高价那天滑进/滑出窗口时量程整段换（8 天窗口实测最大跳 174px），原来的 ±14px 上限只补了个零头、
+    // 剩下 160px 一帧瞬移。上限放到约 0.7 个绘图高度（plotH 368）。
+    if(dy > 260) dy = 260;
+    else if(dy < -260) dy = -260;
+    return dy;
+  }
+  /* PAN_PURE_END */
+
+  function animatePricingSettle(before, carried){
+    var g = document.querySelector("#p-charts .pchart:not(.pchart-pie) .plinewrap");
     if(!g) return;
+    var dy = pricingSettleShift(before, pricingLineYPrev, carried);
     // 量程没变（相邻两天差不多高）就不动，顺手把上一次留下的类清掉，免得一直挂着。
     if(Math.abs(dy) < 1.5){ g.classList.remove("settle"); return; }
     g.style.setProperty("--pdy", dy.toFixed(1) + "px");
+    // 用户 m32065：距离越远走得越久（200~460ms），174px 的整段换量程也不会一帧瞬移完。
+    g.style.setProperty("--psdur", Math.round(Math.max(200, Math.min(460, Math.abs(dy) * 2.4))) + "ms");
     g.classList.remove("settle");
     void g.getBoundingClientRect();
     g.classList.add("settle");
@@ -1669,30 +1832,52 @@
     pricingPanFrom = prevTx;
     // 用户 m18000：把上一帧有、这一帧没有的那几天挑出来，垫在可见窗口左右两侧的裁切框外。
     // 整块只有一层，滑动时不会出现两份内容，也就没有重影。
-    pricingPadPrev = [];
-    pricingPadNext = [];
-    if(pricingAnimDir && pricingPrevPoints && pricingPrevPoints.length){
-      var newPts = (pricingTrend && pricingTrend.points) || [];
-      var keyOf = function(p){ return String((p && (p.key || p.label)) || ""); };
-      var newKeys = {};
-      newPts.forEach(function(p){ newKeys[keyOf(p)] = 1; });
-      var firstNew = newPts.length ? keyOf(newPts[0]) : "";
-      var lastNew = newPts.length ? keyOf(newPts[newPts.length - 1]) : "";
-      pricingPrevPoints.forEach(function(p){
-        var k = keyOf(p);
-        if(!k || newKeys[k]) return;
-        if(firstNew && k < firstNew) pricingPadPrev.push(p);
-        else if(lastNew && k > lastNew) pricingPadNext.push(p);
-      });
+    // 用户 m32065：连滚时只留「上一帧掉出去的那几天」不够——每一段重画都会把上一次垫的 pad 组整组换掉，
+    // 前一段还在靠它撑着左半边，新一帧里那几天已经没了，柱子就提前消失、滑过去又冒出来，看着像残影。
+    // 现在整段滚动共用一个「幽灵范围」，只把新窗口以外的部分切出来。
+    // 用户 m30814：柱图内部还会再拟合一次（可滚窗口按整根柱铺，只画最后几天），
+    // 所以这里的「窗口第一天」往往比「真正画出来的第一天」早好几天。旧写法把整个窗口点丢进来，
+    // 新窗口第一天就等于 firstNew，左垫那几天永远切不出来——快滚看更晚日期时左边缘就露一条空白带。
+    // 把拟合丢掉的头部天数当 skipHead 传进去，padPlan 从真正画出来的第一天往前切。
+    var padWinPts = (pricingTrend && pricingTrend.points) || [];
+    var padFit = 0;
+    if(padWinPts.length > 1 && pricingWinScrollable()){
+      var padPlotW = Math.max(520, Math.round(w || 900)) - PRICING_PAD_L - PRICING_PAD_R;
+      padFit = pricingBarFitFrom(pricingLiveCounts(padWinPts, barSeries()), padPlotW);
+    }
+    var padPlan = pricingPadPlan((pricingTrend && pricingTrend.points) || [], pricingPrevPoints,
+      { from: pricingGhostFrom, to: pricingGhostTo, dir: pricingAnimDir },
+      function(f, t){ var sl = pricingTrendSlice(f, t); return (sl && sl.points) || []; },
+      pricingAnimDir, 12, padFit);
+    if(padPlan.active){
+      pricingPadPrev = padPlan.prev;
+      pricingPadNext = padPlan.next;
+      pricingGhostFrom = padPlan.ghostFrom;
+      pricingGhostTo = padPlan.ghostTo;
+    }else{
+      pricingPadPrev = [];
+      pricingPadNext = [];
+      pricingGhostFrom = "";
+      pricingGhostTo = "";
     }
     pricingPrevPoints = null;
     var beforeLine = pricingLineYPrev;
+    // 用户 m32065：上一段 settle 还在走的话，把此刻已经走到的纵向位移记下来，新一段从这儿接上。
+    var lineCarried = 0;
+    var prevWrap = el.querySelector(".pchart:not(.pchart-pie) .plinewrap");
+    if(prevWrap){
+      var wm = /matrix\(([^)]+)\)/.exec(String(getComputedStyle(prevWrap).transform || ""));
+      if(wm){
+        var wn = wm[1].split(",");
+        lineCarried = parseFloat(wn[5]) || 0;
+      }
+    }
     var barCard = el.querySelector(".pchart:not(.pchart-pie)");
     if(barCard){
       barCard.innerHTML = pricingBarCardInner(w);
       // 用户 m20864 图5：这一帧如果换了纵轴量程（高峰那天滑出/滑进窗口），曲线和它的价格
       // 标签就从上一帧的位置慢慢升降到新位置，不再「啪」一下整条挪位。
-      animatePricingSettle(beforeLine);
+      animatePricingSettle(beforeLine, lineCarried);
     }else{
       el.innerHTML = pricingChartsInner(w);
       pricingPies.forEach(function(p){ p.anim = 0; });
@@ -1704,26 +1889,152 @@
     watchPricingCharts();
   }
 
+  // 用户 m26146 图4：默认窗口的每日数据一次取到「本月 1 号 → 今天」，翻窗口时按日期切片，
+  // 不再每批都发请求；动画重叠由 app.js 的 PRICING_PAN_OVERLAP_MS 控制。
+  function pricingTrendPadRange(){
+    var r = pricingWinRange();
+    var padStart = r.start.slice(0, 7) + "-01";
+    var padEnd = r.end;
+    var today = pdFmt(pdToday());
+    if(padEnd > today) padEnd = today;
+    if(padStart > padEnd) padStart = padEnd;
+    return { start: padStart, end: padEnd };
+  }
+
+  function pricingTrendSlice(start, end){
+    var c = pricingTrendPad;
+    if(!c) return null;
+    var pts = [];
+    (c.points || []).forEach(function(p){
+      var k = String((p && (p.key || p.label)) || "");
+      if(k >= start && k <= end) pts.push(p);
+    });
+    var total = { tokens: 0, rounds: 0, cost: 0, priced: true };
+    pts.forEach(function(p){
+      total.tokens += Number(p.tokens) || 0;
+      total.rounds += Number(p.rounds) || 0;
+      total.cost += Number(p.cost) || 0;
+      if(p.priced === false) total.priced = false;
+    });
+    return {
+      ok: true, range: c.range || "day", start_day: start, end_day: end,
+      points: pts, parts: [], total: total, kinds: c.kinds || {},
+      extra_kinds: c.extra_kinds || [], unit: c.unit, currency: c.currency,
+      timezone: c.timezone, prev: c.prev, next: c.next
+    };
+  }
+
+  function pricingTrendApplyWindow(start, end){
+    var d = pricingTrendSlice(start, end);
+    if(!d) return false;
+    // 用户 m18000：翻页前把上一帧的数据点留一份，重画时用来挑出离开窗口的那几天。
+    pricingPrevPoints = (pricingTrend && pricingTrend.points) || null;
+    pricingTrend = d;
+    fnSyncExtra(d.extra_kinds);
+    pricingTrendAt = Date.now();
+    pricingTrendRangeLoaded = "window:" + start + ":" + end;
+    paintPricingTrend();
+    return true;
+  }
+
+  // 用户 m32065：后台刷新回来的那一帧要避开正在走的翻页动画——
+  // 重画会把 .pplot 的 .pan 换掉（transform 直接归零），动画半路被摘掉看着就是顿一下。
+  // 还在动就等这一段走完再补，返回 "painted"/"deferred"/"failed"。
+  var pricingTrendIdleTimer = 0;
+  function pricingTrendApplyWhenIdle(){
+    var cur = pricingWinRange();
+    var until = pricingPanUntil || 0;
+    // pricingAnimDir 在画完就归零了，所以还要看记下来的动画结束时刻；两者取晚的那个。
+    if(pricingAnimDir && (pricingPanDurMs || 0) > 0){
+      var byDir = Date.now() + (pricingPanDurMs || 0);
+      if(byDir > until) until = byDir;
+    }
+    var wait = pricingPanWaitLeft(Date.now(), until);
+    if(wait){
+      clearTimeout(pricingTrendIdleTimer);
+      pricingTrendIdleTimer = setTimeout(function(){
+        pricingTrendIdleTimer = 0;
+        pricingTrendApplyWhenIdle();
+      }, wait);
+      return "deferred";
+    }
+    return pricingTrendApplyWindow(cur.start, cur.end) ? "painted" : "failed";
+  }
+
+  // 取「本月 1 号 → 今天」这段缓存。连滚时每次调用都只是去刷新，画图不等它。
+  function pricingTrendRefreshPad(padR){
+    var padTag = padR.start + ":" + padR.end;
+    if(pricingTrendPadLoading && pricingTrendPadLoading.tag === padTag){
+      return pricingTrendPadLoading.p.then(function(){
+        var cur = pricingWinRange();
+        pricingTrendApplyWindow(cur.start, cur.end);
+      });
+    }
+    var seq = ++pricingTrendSeq;
+    var task = get(API + "/pricing/trend?range_key=window&start=" + padR.start + "&end=" + padR.end).then(function(d){
+      if(seq !== pricingTrendSeq) return;
+      if(d && d.ok){
+        pricingTrendPad = {
+          start: padR.start, end: padR.end, points: d.points || [],
+          range: d.range, kinds: d.kinds, extra_kinds: d.extra_kinds,
+          unit: d.unit, currency: d.currency, timezone: d.timezone,
+          prev: d.prev, next: d.next, at: Date.now()
+        };
+      }
+      if(pricingTrendApplyWhenIdle() !== "failed") return;
+      var cur = pricingWinRange();
+      pricingPrevPoints = (pricingTrend && pricingTrend.points) || null;
+      pricingTrend = (d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" };
+      fnSyncExtra(d && d.extra_kinds);
+      pricingTrendAt = Date.now();
+      pricingTrendRangeLoaded = "window:" + cur.start + ":" + cur.end;
+      paintPricingTrend();
+    }).catch(function(e){
+      if(seq !== pricingTrendSeq) return;
+      if(pricingTrendApplyWhenIdle() !== "failed") return;
+      var cur = pricingWinRange();
+      pricingTrend = { points: [], parts: [], total: {}, error: String((e && e.message) || e) };
+      pricingTrendAt = Date.now();
+      pricingTrendRangeLoaded = "window:" + cur.start + ":" + cur.end;
+      paintPricingTrend();
+    });
+    pricingTrendPadLoading = { tag: padTag, p: task };
+    task.then(function(){
+      if(pricingTrendPadLoading && pricingTrendPadLoading.p === task) pricingTrendPadLoading = null;
+    }, function(){
+      if(pricingTrendPadLoading && pricingTrendPadLoading.p === task) pricingTrendPadLoading = null;
+    });
+    return task;
+  }
+
   function loadPricingTrend(mode, force){
     var m = (mode === "default" || mode === "thisweek" || mode === "lastweek" ||
              mode === "month" || mode === "lastmonth" || mode === "custom") ? mode : "default";
     pricingTrendMode = m;
-    var url, tag;
     if(m !== "month" && m !== "lastmonth"){
       var r = pricingWinRange();
-      url = "/pricing/trend?range_key=window&start=" + r.start + "&end=" + r.end;
-      tag = "window:" + r.start + ":" + r.end;
-    }else{
-      url = "/pricing/trend?range_key=" + m;
-      tag = m;
+      var padR = pricingTrendPadRange();
+      var padFresh = pricingTrendPad && Date.now() - pricingTrendPad.at < 60000;
+      var padCovers = pricingTrendPad && pricingTrendPad.start <= r.start && pricingTrendPad.end >= r.end;
+      // 用户 m32065：缓存过期（60 秒）但范围还盖得住窗口时，先用旧切片把这一帧画出来，再去后台刷新。
+      // 以前这一步直接走网络，paint 要等一个来回（实测冷缓存首段卡 218ms，整段滚动停在那儿），
+      // 滚轮又是在 loadPricingTrend().then 里才放行 pricingPanBusy，于是一卡一大片。
+      if(!force && padCovers){
+        var painted = pricingTrendApplyWindow(r.start, r.end);
+        if(!padFresh && !pricingTrendPadLoading) pricingTrendRefreshPad(padR);
+        if(painted) return Promise.resolve();
+      }
+      return pricingTrendRefreshPad(padR);
     }
+    var url = "/pricing/trend?range_key=" + m;
+    var tag = m;
     if(!force && pricingTrend && pricingTrendRangeLoaded === tag && Date.now() - pricingTrendAt < 20000){
       paintPricingTrend();
       return Promise.resolve();
     }
-    var seq = ++pricingTrendSeq;
+    var seq2 = ++pricingTrendSeq;
     return get(API + url).then(function(d){
-      if(seq !== pricingTrendSeq) return;
+      if(seq2 !== pricingTrendSeq) return;
       // 用户 m18000：翻页前把上一帧的数据点留一份，重画时用来挑出离开窗口的那几天。
       pricingPrevPoints = (pricingTrend && pricingTrend.points) || null;
       pricingTrend = (d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" };
@@ -1732,7 +2043,7 @@
       pricingTrendRangeLoaded = tag;
       paintPricingTrend();
     }).catch(function(e){
-      if(seq !== pricingTrendSeq) return;
+      if(seq2 !== pricingTrendSeq) return;
       pricingTrend = { points: [], parts: [], total: {}, error: String((e && e.message) || e) };
       pricingTrendAt = Date.now();
       pricingTrendRangeLoaded = tag;

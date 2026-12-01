@@ -47,7 +47,7 @@
     box.innerHTML = "<div class='fp-mask' data-fwdpop='close'></div>" +
       "<div class='fp-box' role='dialog' aria-modal='true' aria-label='合并转发'>" +
       "<div class='fp-hd'><span class='fp-t'></span>" +
-      "<button class='fp-x' type='button' data-fwdpop='close' title='关闭' aria-label='关闭'>×</button></div>" +
+      "<button class='fp-x' type='button' data-fwdpop='close' aria-label='关闭'>×</button></div>" +
       "<div class='fp-bd'></div></div>";
     document.body.appendChild(box);
     bindFwdPopClick(box);
@@ -169,6 +169,9 @@
   }
   function markBlockBtn(card){
     if(!card) return;
+    // 用户 m12387 图1：没进上下文的跳过卡（视频/文件那条）不能挂「拉黑」按钮——
+    // 它也是 .mc user，占位文字很短，以前会被当成一句可拉黑的人话。
+    if(card.classList && card.classList.contains("skip")) return;
     // 用户 m03014 第 2 条：转发卡不给「拉黑」——一张合并转发不是「某个人说的一句话」，
     // 拿卡里的文字去比对短语清单只会误伤，按钮挂在转发卡上也容易被当成转发的一部分。
     if(card.querySelector(".fwd")) return;
@@ -232,9 +235,6 @@
       b.textContent = on ? "已拉黑" : "拉黑";
       // 用户 m07085 新7：短语清单 v3.46 起是全局池（写 data/config/plugins/<插件>.json），
       // 拉黑对所有群生效，不是只对本群，文案不能再写成本群专属。
-      b.title = on
-        ? "这条已经在「不触发短语」全局黑名单里，点一下解黑（所有群一起生效）。"
-        : "把这条消息整条加进「不触发短语」全局黑名单：以后任何群有人发一模一样的一句，都不算一次触发。";
     });
   }
   // 清单按会话缓存：切群才重拉，同一群重画窗口直接用缓存，不然每 5 秒一次刷新都要打接口
@@ -759,7 +759,7 @@
     if(!p.t && !reserve) return "";
     // 日期为空就别渲染空行：左列是 22px 定高居中，空行会把时间挤到下半截（v2.85）
     var d = p.d ? "<span class='d'>" + esc(p.d) + "</span>" : "";
-    return "<span class='mts' title='" + esc(String(s || "")) + "'>" + d +
+    return "<span class='mts'>" + d +
            "<span class='t'>" + esc(p.t || "") + "</span></span>";
   }
   function shortTs(s){
@@ -912,9 +912,9 @@
       if(hm) host = hm[1].replace(/^www\./, "");
       h += "<div class='tres-it'>" +
              "<div class='tres-t'><span class='tres-n'>" + (i2 + 1) + "</span>" + (url
-               ? "<a href='" + esc(url) + "' target='_blank' rel='noopener' title='" + esc(title) + "'>" + esc(title) + "</a>"
+               ? "<a href='" + esc(url) + "' target='_blank' rel='noopener'>" + esc(title) + "</a>"
                : "<span class='tres-tt'>" + esc(title) + "</span>") +
-             (host ? "<span class='tres-h' title='" + esc(url) + "'>" + esc(host) + "</span>" : "") + "</div>" +
+             (host ? "<span class='tres-h'>" + esc(host) + "</span>" : "") + "</div>" +
            "</div>";
     }
     if(arr.length > 12) h += "<div class='tres-more'>还有 " + (arr.length - 12) + " 条没显示</div>";
@@ -1140,6 +1140,10 @@
   var QUOTE_FAR = {};
   // 每次窗口 GET 内按 id 限次，unknown/空回查留标记供下一次 GET 重试。
   var QUOTE_PIC_TRIED = Object.create(null);
+  // 用户 m3394：引用补图以前每次重画都把计数清零，于是每 5 秒又白跑 3 个 200ms 的
+  // /quote-lookup。改成按 id 记「下次什么时候再问」，同一分钟最多问 3 次。
+  var QUOTE_PIC_NEXT = Object.create(null);
+  var QUOTE_PIC_LAST = Object.create(null);
   var QUOTE_SID = "";
   var quoteFarBusy = false;
   function segMediaOf(parts, media){
@@ -1416,7 +1420,7 @@
   // 预览行只有一行、还是省略号截断，放不下整张卡：只画链接小图标 + 标题。
   function fwdCardChip(c){
     var t = String(c.title || c.prompt || c.desc || c.app || "").trim();
-    return "<span class='fw-pic' title='分享卡片'>🔗</span>" + esc(t || "分享卡片");
+    return "<span class='fw-pic'>🔗</span>" + esc(t || "分享卡片");
   }
   function fwdSubChip(sub){
     var label = "合并转发" + (sub.n ? " " + sub.n + " 条" : "");
@@ -1582,8 +1586,7 @@
       var ico = { "图片": "🖼", "表情": "🙂", "语音": "🎙" };
       // 用户 m27528 图1：转发条目的表情也要转，跟正文同一套（以前这里只 esc）
       return emojiFaces(esc(t)).replace(/\[(图片|表情|语音)\](?:\s*×\s*(\d+))?/g, function(all, k, n){
-        return "<span class='fw-pic' title='" + k + (n ? " ×" + n : "") + "'>" +
-               (ico[k] || k) + (n ? "×" + n : "") + "</span>";
+        return "<span class='fw-pic'>" + (ico[k] || k) + (n ? "×" + n : "") + "</span>";
       });
     }
     // 用户 m28299 图1：合并行里的视频卡要按条数重复。以前弹层只画一张卡再补「×N」，
@@ -1660,9 +1663,10 @@
     // 点开时才搬进弹层——template 里的图片不会提前加载，也不用在卡内留一条可见的图行。
     // 用户 2026-10-24 图6：卡下面不再写「点击查看内容」，整张卡就是入口，悬停标题变蓝并带提示
     return "<div class='fwd' data-fwd='1'>" +
-           "<div class='fwd-hd' title='点击查看完整内容'>合并转发 · " + rows.length + " 条</div>" +
+           "<div class='fwd-hd'>合并转发 · " + rows.length + " 条</div>" +
            "<div class='fwd-b'>" + lis.join("") + "</div>" +
-           "<template class='fwd-full'>" + full.join("") + "</template></div>";
+           "<template class='fwd-full'>" + full.join("") + "</template>" +
+           "<div class='fwd-ft-slot' hidden></div></div>";
   }
   // 正文本身就是一整块合并转发时走这里（引用里的那份仍由 quoteHtml 处理）。
   // 一条都解不出来说明框架只给了 {"type":"forward"} 这种空标记——如实写清楚，
@@ -1758,8 +1762,7 @@
     tail = tail.replace(/(?:^|\s)#\s*[^\s#]+/g, " ").replace(/\s+/g, " ").trim();
     var host = url.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
     return {
-      // 悬停提示只放标题，别把整段口令塞进 title（用户 m16357 图1 的原文里有整串分享口令）
-      html: "<a class='qcard dycard' href='" + esc(url) + "' target='_blank' rel='noopener noreferrer' title='" + esc(title) + "'>" +
+      html: "<a class='qcard dycard' href='" + esc(url) + "' target='_blank' rel='noopener noreferrer'>" +
         "<span class='qc-row'><span class='qc-logo dy' aria-hidden='true'><img src='" + ICON_DY + "' alt=''></span>" +
         "<span class='qc-main'><span class='qc-t'>" + esc(title) + "</span>" +
         "</span><span class='qc-go'>↗</span></span>" +
@@ -1920,7 +1923,7 @@
     // 渲染完由 fillLinkTitles() 向后端要真实标题再补进来，抓不到就一直保持通用文案。
     var ltUrl = (c.lt && rawU) ? rawU : "";
     var ltAttr = ltUrl ? " data-lt='" + esc(ltUrl) + "'" : "";
-    if(rawU) return "<a class='qcard" + (live ? " live" : "") + "'" + ltAttr + " href='" + esc(rawU) + "' target='_blank' rel='noopener noreferrer' title='" + esc(rawU) + "'>" + inner + "</a>";
+    if(rawU) return "<a class='qcard" + (live ? " live" : "") + "'" + ltAttr + " href='" + esc(rawU) + "' target='_blank' rel='noopener noreferrer'>" + inner + "</a>";
     return "<div class='qcard" + (live ? " live" : "") + "'" + ltAttr + ">" + inner + "</div>";
   }
   // 用户发来的文件：正文里的 [File name: X, file_path: Y] 已经收进 meta.file，

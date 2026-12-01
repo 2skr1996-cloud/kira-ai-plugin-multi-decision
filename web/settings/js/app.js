@@ -107,6 +107,7 @@
       s.catalog = d.catalog; s.defaultLayout = ppClone(d.default_layout); s.contextSid = String(d.context_sid || "");
       s.toolChoices = Array.isArray(d.tool_choices) ? d.tool_choices : []; s.toolsSelected = Array.isArray(d.tools_selected) ? d.tools_selected.map(String) : [];
       s.officialReference = d.official_reference || null; s.nativeTemplates = d.native_templates || null;
+      s.formatCheck = d.format_check || null;
       s.pluginSegs = [];
       if(replace){
         s.layout = ppClone(d.layout); s.revision = d.revision; s.inherited = !!d.inherited;
@@ -145,6 +146,13 @@
   function ppSave(s, inherit){
     if(!s.loaded || s.saving) return Promise.resolve(false);
     if(s.loading) return s.loading.then(function(){ return ppSave(s,inherit); });
+    // 用户 m15486（G51）：保存前先把右侧改过的输出要求 / 输出格式转成自定义模板，
+    // 再走原来的保存；转模板失败就不保存，草稿原样留着。
+    if(inherit) return ppSaveNow(s, inherit);
+    return ppPromoteDrafts(s).then(function(ok){ return ok ? ppSaveNow(s, inherit) : false; });
+  }
+  function ppSaveNow(s, inherit){
+    if(!s.loaded || s.saving) return Promise.resolve(false);
     // 用户 m09506：存之前再补一次 key——只在载入/ACK 后补的话，第一次保存仍然把空 key 写进服务端，
     // 下次打开又成了一条「同名但没接回模板」的记录。正文不动，只补 key。
     if(!inherit) ppAdoptSkeletons(s);
@@ -177,6 +185,16 @@
       if(s.referencesPending) ppRefreshReferences(s);
       return false;
     });
+  }
+  // 用户 m05290 图3/图1（A52）：右栏「复制」拿预览里真正会注入的正文——
+  // 工具段这类正文是预览时才拼出来的，左栏参考文本可能与实际不一致；找不到再退回参考文本。
+  function ppModuleCopyText(s, module){
+    if(!s || !module) return "";
+    var parts = (s.preview && s.preview.parts) || [], id = String(module.id || "");
+    for(var i = 0; i < parts.length; i++){
+      if(id && String((parts[i] || {}).id || "") === id) return String((parts[i] || {}).text || "");
+    }
+    return ppReferenceText(s, module);
   }
   function ppModuleAction(s, action, index, selected, zone){
     if(!s.loaded) return;
@@ -262,7 +280,7 @@
       Object.keys(module).forEach(function(k){ cp[k] = module[k]; });
       cp.id = "pm-" + Date.now().toString(36) + "-" + (++ppModuleCounter);
       cp.label = String(module.label || "这一段") + "（副本）";
-      if(cp.type !== "text" && cp.type !== "custom"){ cp.type = "text"; cp.key = ""; cp.content = ppReferenceText(s, module); }
+      if(cp.type !== "text" && cp.type !== "custom"){ cp.type = "text"; cp.key = ""; cp.content = ppModuleCopyText(s, module); }
       list.splice(index + 1, 0, cp);
     }
     else if(action === "promote" && module){ ppPromote(s, index); return; }
@@ -285,6 +303,518 @@
     }else return;
     ppChanged(s,true);
   }
+
+  // ===== 用户 m01358：提示词左栏按住拖动换位（挤压让位 + 保存整份排序）=====
+  // 交互只在 #settings 上委托一次：pointerdown 找行头，按住 220ms 或移动超过 6px
+  // 才算进入拖动；拖动时原行离场、位置交给 .pm-drop-ph，ghost 跟着指针，其它行用
+  // FLIP 过渡到新位置（挤压让位）；松手把新顺序写回 s.layout.modules 并走既有
+  // ppChanged 脏标记，右上角「保存此排序」照旧整份提交。不碰 lib-1.js 与任何文案。
+  var PM_DRAG = null;              // 当前拖动状态；null 表示没在拖
+  var PM_DRAG_HOLD_MS = 220;       // 用户 m01358：按住这么久才算拖，避免误触
+  var PM_DRAG_SLOP_PX = 6;         // 或者移动超过 6px 也直接进入拖动
+  var PM_DRAG_FLIP_MS = 140;       // 挤压让位的过渡时长
+
+  // 用户 m01358：实时窗口（realtime_marker）是布局分界线，任何段都不能跨到另一侧；
+  // 它自己也不参与拖动。语义与旧上下移里的两条限制一致，另外「用户消息里的插件段」
+  // 位置本来就钉死（沿用 lib-1.js 里 fixedPos = isRealtime || isPluginSegUser）。
+  function pmDragFixedModule(module){
+    if(!module) return true;
+    var type = String(module.type || "");
+    if(type === "realtime_marker") return true;
+    if(type === "plugin_seg" && String(module.location || "") === "user") return true;
+    return false;
+  }
+  // 纯函数：把 list[from] 挪到下标 to（to 表示「拿掉 from 之后重新插入的最终下标」）。
+  // 用户 m01358：实时窗口是屏障，跨侧一律拒绝；它自己也不许动。拒绝时返回 null，
+  // 成功时返回新数组，不改入参。
+  // 用户 m9041 第 8 条（G26）把屏障口径写死成这三句；本次核对确认现有实现已经满足，逻辑没动：
+  //   ① 实时窗口是分界线：它上面是本轮消息之前的系统提示词（身份 / 人格 / 系统段 / 工具说明），
+  //      它下面是跟着聊天记录走的动态段（type=dynamic，以及 system_memory / system_time 时间段）；
+  //   ② 动态段不能挪到实时窗上面，系统段不能挪到实时窗下面；
+  //   ③ 实时窗自己不能被拖走。
+  // 等价实现只有一条：任何一段跨过实时窗下标（from 与 to 分居 i 两侧）就返回 null；
+  // 同侧换位与原地不动不受影响。屏障认的是位置本身、不是类型，所以不用再补 type 级判断，
+  // 也就不会误伤已有的合法拖动。
+  function ppReorderModules(list, from, to){
+    if(!Array.isArray(list)) return null;
+    var n = list.length;
+    if(n < 1) return null;
+    if(typeof from !== "number" || typeof to !== "number") return null;
+    if(!isFinite(from) || !isFinite(to)) return null;
+    if(Math.floor(from) !== from || Math.floor(to) !== to) return null;
+    if(from < 0 || from >= n || to < 0 || to >= n) return null;
+    for(var i = 0; i < n; i++){
+      if(String((list[i] || {}).type || "") !== "realtime_marker") continue;
+      if(from === i) return null;
+      if(from < i && to >= i) return null;
+      if(from > i && to <= i) return null;
+    }
+    var out = list.slice();
+    out.splice(to, 0, out.splice(from, 1)[0]);
+    return out;
+  }
+
+  function ppCanMoveModule(list, from, to){
+    return ppReorderModules(list, from, to) !== null;
+  }
+
+  // 跨屏障时往回收：从指针算出来的落点朝原位置一步步退，退到第一个合法位置
+  // （等价于「夹在同侧」），一步都不合法就回原位。合法性只问 ppReorderModules。
+  function pmDragClampTarget(d, to){
+    var list = d && d.state && d.state.layout ? d.state.layout.modules : null;
+    var from = d ? d.from : 0;
+    if(!Array.isArray(list) || from < 0 || from >= list.length) return from;
+    if(to === from) return from;
+    if(to < 0) to = 0;
+    if(to > list.length - 1) to = list.length - 1;
+    var step = to > from ? -1 : 1;
+    for(var t = to; t !== from; t += step){
+      if(ppCanMoveModule(list, from, t)) return t;
+    }
+    return from;
+  }
+
+  // 用户 m01358：index.html 里 .pm-module.pm-dragging 只写了 0.35 半透明（旧脚手架），
+  // 半透明不腾位置，占位块会和原行叠成两行；这里补成 display:none，让占位块真正
+  // 顶替原行。行头禁掉文字选择，免得按住时把标题选中。本轮只改 app.js，不动 index.html。
+  function pmDragEnsureStyle(){
+    if(document.getElementById("pm-drag-css")) return;
+    var style = document.createElement("style");
+    style.id = "pm-drag-css";
+    style.textContent = ".pm-modules .pm-module-head{user-select:none;-webkit-user-select:none;}"
+      + ".pm-module.pm-dragging{display:none;}";
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function bindPmModuleDrag(box){
+    if(!box || box.__pmDragBound) return;
+    box.__pmDragBound = true;
+    pmDragEnsureStyle();
+    box.addEventListener("pointerdown", pmDragDown);
+    // 拖到一半又触发浏览器自带拖拽（图片/链接）会把 pointer 事件链打断，直接拦掉。
+    box.addEventListener("dragstart", pmDragBlockNative);
+  }
+
+  function pmDragBlockNative(e){
+    if(PM_DRAG && PM_DRAG.started && e.cancelable) e.preventDefault();
+  }
+
+  function pmDragDown(e){
+    if(PM_DRAG || e.button !== 0 || !e.target || !e.target.closest) return;
+    var t = e.target;
+    var sec = t.closest("section.pm-module[data-pm-module]");
+    if(!sec) return;
+    // 用户 m06003 图3：实时窗是固定位置，不给拖动。
+    if(sec.classList.contains("pm-realtime")) return;
+    var head = t.closest(".pm-module-head");
+    if(!head || head.closest("section.pm-module") !== sec) return;
+    // 勾选、来源下拉、行尾按钮这些交互元素照旧走自己的点击，不启动拖动。
+    if(t.closest("input,select,button,label,textarea,a")) return;
+    var root = sec.closest("[data-pp-editor]");
+    // 用户 m01358：新版左栏的行直接铺在编辑卡里，没有 .pm-modules 包裹层，取不到就用编辑器本身当容器。
+    var container = sec.closest(".pm-modules") || root;
+    if(!container || !root) return;
+    var kind = root.getAttribute("data-pp-editor");
+    var s = ppState(kind);
+    var list = s && s.layout ? s.layout.modules : null;
+    // 保存/加载期间界面马上会重画，这时不接拖动，免得拖到一半行被换掉。
+    if(!s || !s.loaded || s.saving || s.loading || !Array.isArray(list) || list.length < 2) return;
+    var from = Number(sec.getAttribute("data-pm-module"));
+    if(Math.floor(from) !== from || from < 0 || from >= list.length) return;
+    if(pmDragFixedModule(list[from])) return;
+    PM_DRAG = {
+      kind: kind, state: s, from: from, sec: sec, head: head,
+      container: container, root: root, rows: [], gap: 0, at: from,
+      ghost: null, ph: null, offsetY: 0, pointerId: e.pointerId,
+      startX: e.clientX, startY: e.clientY, lastY: e.clientY,
+      started: false, timer: 0
+    };
+    PM_DRAG.timer = setTimeout(pmDragHold, PM_DRAG_HOLD_MS);
+    document.addEventListener("pointermove", pmDragMove, true);
+    document.addEventListener("pointerup", pmDragUp, true);
+    document.addEventListener("pointercancel", pmDragCancel, true);
+    document.addEventListener("keydown", pmDragKeyDown, true);
+    // 用户 m01358：blur 不能带捕获，否则行内任意控件失焦都会被当成窗口失焦，拖动刚按下就被取消。
+    window.addEventListener("blur", function(ev){ if(ev.target === window) pmDragCancel(); });
+  }
+
+  function pmDragHold(){
+    if(!PM_DRAG || PM_DRAG.started) return;
+    PM_DRAG.timer = 0;
+    pmDragStart();
+  }
+
+  function pmDragStart(){
+    var d = PM_DRAG;
+    if(!d || d.started) return;
+    if(d.timer){ clearTimeout(d.timer); d.timer = 0; }
+    if(!document.body.contains(d.sec) || !document.body.contains(d.container) || d.sec.parentNode !== d.container){
+      pmDragCleanup();
+      return;
+    }
+    var rect = d.sec.getBoundingClientRect();
+    if(rect.height < 2 || rect.width < 2){ pmDragCleanup(); return; }
+    d.offsetY = Math.max(0, Math.min(rect.height, d.startY - rect.top));
+    // 用户 m01358：原位置插同高占位块，原行加 pm-dragging 离场，位置交给占位块。
+    var ph = document.createElement("div");
+    ph.className = "pm-drop-ph";
+    ph.style.boxSizing = "border-box";
+    ph.style.height = Math.round(rect.height) + "px";
+    d.container.insertBefore(ph, d.sec);
+    d.ph = ph;
+    // ghost 是行克隆：fixed 跟随指针，宽高/左边取原行 rect，避免换行或跳动。
+    var ghost = d.sec.cloneNode(true);
+    ghost.classList.add("pm-drag-ghost");
+    ghost.removeAttribute("data-pm-module");
+    ghost.setAttribute("aria-hidden", "true");
+    var ids = ghost.querySelectorAll("[id]");
+    for(var i = 0; i < ids.length; i++) ids[i].removeAttribute("id");
+    var focusables = ghost.querySelectorAll("input,select,button,textarea,a");
+    for(var j = 0; j < focusables.length; j++) focusables[j].setAttribute("tabindex", "-1");
+    ghost.style.boxSizing = "border-box";
+    ghost.style.left = Math.round(rect.left) + "px";
+    ghost.style.top = Math.round(rect.top) + "px";
+    ghost.style.width = Math.round(rect.width) + "px";
+    ghost.style.height = Math.round(rect.height) + "px";
+    ghost.style.margin = "0";
+    document.body.appendChild(ghost);
+    d.ghost = ghost;
+    d.sec.classList.add("pm-dragging");
+    var cs = window.getComputedStyle(d.container);
+    d.gap = parseFloat(cs.rowGap || cs.gap || "0") || 0;
+    d.rows = pmDragRows(d);
+    d.at = pmDragSlot(d);
+    document.body.classList.add("pm-drag-body");
+    d.container.classList.add("pm-drag-on");
+    d.started = true;
+    pmDragGhostTo(d, d.lastY);
+    pmDragPlace(d, pmDragClampTarget(d, pmDragTargetIndex(d, d.lastY)));
+  }
+
+  // 去掉被拖行之后的顺序；占位块不算行。目标下标就是在这串里的插入槽位。
+  function pmDragRows(d){
+    var out = [], kids = d.container.children;
+    for(var i = 0; i < kids.length; i++){
+      var el = kids[i];
+      if(el === d.sec || el === d.ph) continue;
+      if(el.nodeType === 1 && el.classList && el.classList.contains("pm-module")) out.push(el);
+    }
+    return out;
+  }
+
+  // 占位块前面有几行（0..rows.length），也就是它当前的插入槽位。
+  function pmDragSlot(d){
+    var slot = d.rows.length;
+    for(var i = 0; i < d.rows.length; i++){
+      if(d.ph.compareDocumentPosition(d.rows[i]) & 4){ slot = i; break; }
+    }
+    return slot;
+  }
+
+  // 用户 m01358：按各 section 的中点算目标槽位，不每帧重建 DOM。
+  // 探针取 ghost 的顶边（clientY - offsetY）：它代表这一段会落下的位置，所以按在
+  // 行头任意高度都不会一按住就跳槽。offsetTop 不受 FLIP 的 transform 影响，也相对
+  // 布局，滚动时照样准；占位块在某行前面时，那一行及后面的行要先减掉「占位块高度
+  // + 一个 gap」再取中点。
+  function pmDragTargetIndex(d, clientY){
+    var rows = d.rows, n = rows.length;
+    if(!n) return 0;
+    var cTop = d.container.offsetTop;
+    var probeY = clientY - d.offsetY - d.container.getBoundingClientRect().top;
+    var slot = pmDragSlot(d);
+    var phH = d.ph ? d.ph.offsetHeight : 0;
+    for(var i = 0; i < n; i++){
+      var top = rows[i].offsetTop - cTop - (i >= slot ? (phH + d.gap) : 0);
+      var mid = top + rows[i].offsetHeight / 2;
+      if(probeY < mid) return i;
+    }
+    return n;
+  }
+
+  // 占位块落位 + FLIP：先量当前视觉位置（可能还在上一段过渡里），清掉过渡，
+  // 再挪占位块，量一次新位置，给每行反向位移后强制回流，最后过渡回 0。
+  function pmDragPlace(d, to){
+    if(!d || !d.started || to === d.at) return;
+    var rows = d.rows, i;
+    var before = [];
+    for(i = 0; i < rows.length; i++) before.push(rows[i].getBoundingClientRect().top);
+    for(i = 0; i < rows.length; i++){
+      rows[i].style.transition = "none";
+      rows[i].style.transform = "";
+    }
+    if(to >= rows.length) d.container.appendChild(d.ph);
+    else d.container.insertBefore(d.ph, rows[to]);
+    d.at = to;
+    var after = [];
+    for(i = 0; i < rows.length; i++) after.push(rows[i].getBoundingClientRect().top);
+    var moved = false;
+    for(i = 0; i < rows.length; i++){
+      var dy = before[i] - after[i];
+      if(Math.abs(dy) < 0.5){ rows[i].style.transform = ""; continue; }
+      rows[i].style.transform = "translateY(" + dy + "px)";
+      moved = true;
+    }
+    if(!moved) return;
+    var reflow = d.container.offsetHeight;   // 强制回流：反向位移先落到布局上
+    for(i = 0; i < rows.length; i++){
+      if(!rows[i].style.transform) continue;
+      rows[i].style.transition = "transform " + PM_DRAG_FLIP_MS + "ms cubic-bezier(.2,.8,.2,1)";
+      rows[i].style.transform = "translateY(0)";
+    }
+  }
+
+  function pmDragGhostTo(d, clientY){
+    if(!d || !d.ghost) return;
+    d.ghost.style.top = Math.round(clientY - d.offsetY) + "px";
+  }
+
+  function pmDragMove(e){
+    var d = PM_DRAG;
+    if(!d) return;
+    if(e.pointerId !== undefined && e.pointerId !== d.pointerId) return;
+    if(!d.started){
+      if(e.buttons === 0){ pmDragCleanup(); return; }
+      var dx = e.clientX - d.startX, dy = e.clientY - d.startY;
+      if(dx * dx + dy * dy <= PM_DRAG_SLOP_PX * PM_DRAG_SLOP_PX) return;
+      pmDragStart();
+      d = PM_DRAG;
+      if(!d || !d.started) return;
+    }
+    if(!document.body.contains(d.sec) || !document.body.contains(d.container)){ pmDragCancel(); return; }
+    // 拖到窗口外松手时可能收不到 pointerup，回到页面后的第一次移动就地收尾。
+    if(e.buttons === 0){ pmDragUp(e); return; }
+    d.lastY = e.clientY;
+    pmDragGhostTo(d, e.clientY);
+    pmDragPlace(d, pmDragClampTarget(d, pmDragTargetIndex(d, e.clientY)));
+    if(e.cancelable) e.preventDefault();
+  }
+
+  function pmDragUp(e){
+    var d = PM_DRAG;
+    if(!d) return;
+    if(e.pointerId !== undefined && e.pointerId !== d.pointerId) return;
+    if(!d.started){ pmDragCleanup(); return; }
+    d.lastY = e.clientY;
+    var raw = pmDragTargetIndex(d, e.clientY);
+    var to = pmDragClampTarget(d, raw);
+    // 用户 m03817：跨实时窗的拖动整次作废。不能让占位块夹到最近合法位后
+    // 松手还偷偷改同一侧的顺序——验收要求「拖到线上方/线下方被拒，顺序不变」。
+    if(raw !== to && ppReorderModules(d.state.layout.modules, d.from, raw) === null) to = d.from;
+    pmDragCommit(d, to);
+  }
+
+  // 松手：位置变了才重排 s.layout.modules，然后走 ppChanged(s,true) 的既有脏标记
+  // 与重画/预览链路；位置没变就只把界面恢复原样，不弄脏。
+  function pmDragCommit(d, to){
+    var s = d.state, sec = d.sec, container = d.container, rows = d.rows, from = d.from;
+    var next = (to !== from) ? ppReorderModules(s.layout.modules, from, to) : null;
+    pmDragCleanup();
+    pmDragSuppressClick();
+    if(!next || !document.body.contains(sec) || !document.body.contains(container)) return;
+    // rows 是去掉被拖段之后的顺序，插到 rows[to] 前面就落在 on 松手时的目标槽位；
+    // to 等于 rows.length 表示放到末尾。
+    container.insertBefore(sec, rows[to] || null);
+    pmDragRenumber(container);
+    s.layout.modules = next;
+    ppChanged(s, true);
+  }
+
+  // 用户 m01358：重排后把 data-pm-module 与序号文字一起刷新，保持既有选择器可用。
+  function pmDragRenumber(container){
+    var n = 0, kids = container.children;
+    for(var i = 0; i < kids.length; i++){
+      var el = kids[i];
+      if(el.nodeType !== 1 || !el.classList || !el.classList.contains("pm-module")) continue;
+      el.setAttribute("data-pm-module", String(n));
+      var idx = el.querySelector(".pm-idx");
+      // 用户 m05290（A56）：编号里带握把标记时只改 .pm-num，别把 ⠿ 抹掉。
+      var num = idx ? idx.querySelector(".pm-num") : null;
+      if(num) num.textContent = String(n + 1);
+      else if(idx) idx.textContent = String(n + 1);
+      n++;
+    }
+  }
+
+  // 松手后浏览器还会补一个 click（落在行头或按钮上），一次性拦掉；没有 click 就
+  // 400ms 后自己摘监听，不影响下一次正常点击。
+  function pmDragSuppressClick(){
+    var fired = false, timer = 0;
+    function stop(ev){
+      if(!fired){ fired = true; ev.preventDefault(); ev.stopPropagation(); }
+      remove();
+    }
+    function remove(){
+      window.removeEventListener("click", stop, true);
+      if(timer){ clearTimeout(timer); timer = 0; }
+    }
+    window.addEventListener("click", stop, true);
+    timer = setTimeout(remove, 400);
+  }
+
+  function pmDragKeyDown(e){
+    if(!PM_DRAG) return;
+    if(e.key === "Escape" || e.keyCode === 27){
+      if(e.cancelable) e.preventDefault();
+      pmDragCancel();
+    }
+  }
+
+  function pmDragCancel(){
+    if(!PM_DRAG) return;
+    pmDragCleanup();
+  }
+
+  // 清理顺序：先摘监听与 ghost/占位块，再动状态，最后才让调用方去 ppChanged 重画。
+  function pmDragCleanup(){
+    var d = PM_DRAG;
+    if(!d) return;
+    PM_DRAG = null;
+    if(d.timer){ clearTimeout(d.timer); d.timer = 0; }
+    document.removeEventListener("pointermove", pmDragMove, true);
+    document.removeEventListener("pointerup", pmDragUp, true);
+    document.removeEventListener("pointercancel", pmDragCancel, true);
+    document.removeEventListener("keydown", pmDragKeyDown, true);
+    window.removeEventListener("blur", pmDragCancel, true);
+    if(d.ghost && d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost);
+    if(d.ph && d.ph.parentNode) d.ph.parentNode.removeChild(d.ph);
+    if(d.sec) d.sec.classList.remove("pm-dragging");
+    if(d.container) d.container.classList.remove("pm-drag-on");
+    if(document.body) document.body.classList.remove("pm-drag-body");
+    var rows = d.rows || [];
+    for(var i = 0; i < rows.length; i++){
+      rows[i].style.transition = "";
+      rows[i].style.transform = "";
+    }
+    d.ghost = null; d.ph = null; d.rows = [];
+  }
+  // ===== 用户 m9041 第 5、7 条：左栏点一行 → 右栏跳到对应块；工具清单点一下展开 =====
+  // 左栏行是 section.pm-module[data-pm-module="下标"]，右栏预览在同一个 .pp-pane 里的
+  // .pp-blocks 里，每块 .pp-blk。滚动只改 .pp-blocks 自己的 scrollTop（按 getBoundingClientRect
+  // 的差值算），不用 scrollIntoView，免得整个设置页跟着跳。
+  var PP_FOCUS_PAD = 8;        // 用户 m9041 第 5 条：目标块顶部留 8px 空隙
+  var PP_FOCUS_MS = 1200;      // 高亮闪一下的时长，过后自动摘掉
+
+  // 纯函数：给定右栏预览块和左栏行下标，选出该滚过去的那一块，返回它的位置；-1 表示没有块。
+  // blocks 形如 [{midx:Number|null, idx:Number}]：midx 是新口径（块对应左栏里的模块下标），
+  // idx 是旧口径（块在预览里的序号）。选择口径：
+  //   ① 先精确找 midx === 下标；
+  //   ② 有 midx 时找不到（比如这一段被停用了、预览里没有它）就取第一个 midx >= 下标的；
+  //   ③ 一块都没有 midx（预览还没拿到新属性）时退回 idx；
+  //   ④ 再不行就最后一块——宁可滚到最后，也别一动不动。
+  function ppFocusBlockIndex(blocks, idx){
+    var i, n = blocks ? blocks.length : 0;
+    if(!n) return -1;
+    var hasMidx = false;
+    for(i = 0; i < n; i++){ if(blocks[i] && blocks[i].midx != null) hasMidx = true; }
+    if(hasMidx){
+      for(i = 0; i < n; i++){ if(blocks[i].midx === idx) return i; }
+      for(i = 0; i < n; i++){ if(blocks[i].midx != null && blocks[i].midx >= idx) return i; }
+      return n - 1;
+    }
+    for(i = 0; i < n; i++){ if(blocks[i] && blocks[i].idx === idx) return i; }
+    return n - 1;
+  }
+
+  // 行所在的子页签里那份预览块容器；行在隐藏页签时取不到，就返回 null。
+  function ppFocusBlocksOf(sec){
+    if(!sec || !sec.closest) return null;
+    var pane = sec.closest(".pp-pane:not([hidden])") || sec.closest(".pp-pane");
+    return pane ? pane.querySelector(".pp-blocks") : null;
+  }
+
+  // 把 .pp-blk 上的两个下标读成纯函数要的结构；属性缺失记 null，别当成 0。
+  function ppFocusBlockMeta(box){
+    var out = [], list = box ? box.querySelectorAll(".pp-blk") : [];
+    for(var i = 0; i < list.length; i++){
+      var mi = list[i].getAttribute("data-ppb-midx");
+      var bi = list[i].getAttribute("data-ppb-idx");
+      out.push({ el:list[i],
+                 midx:(mi === null || mi === "") ? null : Number(mi),
+                 idx:(bi === null || bi === "") ? null : Number(bi) });
+    }
+    return out;
+  }
+
+  // 用户 m9041 第 5 条：高亮本体（.pp-blk.is-focus 的描边发光）由 index.html:3027 提供，
+  // 这里只在页面里确实找不到那条规则时才补一份同样的兜底——两份同选择器写不同值会互相覆盖。
+  // 只认「有没有一条选择器含 .pp-blk.is-focus 的规则」，不比对具体数值，样式仍归 index.html 管。
+  function ppFocusEnsureStyle(){
+    if(document.getElementById("pp-focus-css")) return;
+    var has = false;
+    try{
+      var sheets = document.styleSheets || [];
+      for(var i = 0; i < sheets.length && !has; i++){
+        var rules = sheets[i].cssRules || [];
+        for(var j = 0; j < rules.length; j++){
+          if(String(rules[j].selectorText || "").indexOf(".pp-blk.is-focus") >= 0){ has = true; break; }
+        }
+      }
+    }catch(err){ has = false; }
+    if(has) return;
+    var style = document.createElement("style");
+    style.id = "pp-focus-css";
+    style.textContent = ".pp-blk.is-focus{box-shadow:0 0 0 2px rgba(79,124,255,.55),0 0 18px rgba(79,124,255,.18);}";
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  // 只滚预览框：块顶部对齐容器顶部再留 8px，并夹在 0..最大可滚距离之间。
+  function ppFocusScroll(box, blk){
+    if(!box || !blk) return;
+    var cr = box.getBoundingClientRect();
+    var br = blk.getBoundingClientRect();
+    var top = box.scrollTop + (br.top - cr.top) - PP_FOCUS_PAD;
+    var max = box.scrollHeight - box.clientHeight;
+    if(max < 0) max = 0;
+    if(top < 0) top = 0;
+    if(top > max) top = max;
+    if(Math.abs(top - box.scrollTop) >= 1) box.scrollTop = top;
+  }
+
+  // 闪一下：先摘掉同一容器里上一块的高亮，再给这一块加上，1.2 秒后自动摘。
+  function ppFocusFlash(box, blk){
+    if(!box || !blk || !blk.classList) return;
+    var old = box.querySelectorAll(".pp-blk.is-focus");
+    for(var i = 0; i < old.length; i++) old[i].classList.remove("is-focus");
+    if(box.__ppFocusTimer){ clearTimeout(box.__ppFocusTimer); box.__ppFocusTimer = 0; }
+    blk.classList.add("is-focus");
+    box.__ppFocusTimer = setTimeout(function(){
+      box.__ppFocusTimer = 0;
+      if(blk.classList) blk.classList.remove("is-focus");
+    }, PP_FOCUS_MS);
+  }
+
+  function ppFocusModuleRow(sec){
+    var idx = Number(sec.getAttribute("data-pm-module"));
+    if(!isFinite(idx) || idx < 0) return false;
+    var box = ppFocusBlocksOf(sec);
+    if(!box) return false;
+    var metas = ppFocusBlockMeta(box), at = ppFocusBlockIndex(metas, idx);
+    if(at < 0 || !metas[at]) return false;
+    // 用户 m14129 第 2 条：点到收起的块先展开，再滚过去闪一下，不然只能看到一个标题。
+    if(typeof ppPrevUnfold === "function") ppPrevUnfold(metas[at].el);
+    ppFocusEnsureStyle();
+    ppFocusScroll(box, metas[at].el);
+    ppFocusFlash(box, metas[at].el);
+    return true;
+  }
+
+  // 用户 m9041 第 7 条：工具说明那一行当「工具清单」的名字，点一下就展开 / 收起清单。
+  // 面板是同一个 section 里的 .pm-tools-panel（默认 hidden）；旋转类 pm-tools-open 按 index.html
+  // 里那条 .pm-module.pm-tools-open .pm-tools-caret 写在 section 上，行头也一起加，两处样式都认。
+  // 只切 hidden 与类，不重画、不碰布局数据；没有可用工具时没有面板，这时什么都不做。
+  function ppToggleToolsPanel(tg){
+    if(!tg || !tg.closest) return false;
+    var sec = tg.closest("section.pm-module");
+    var panel = sec ? sec.querySelector(".pm-tools-panel") : null;
+    if(!panel) return false;
+    var open = !!panel.hidden;
+    panel.hidden = !open;
+    var row = tg.closest(".pm-module-head") || tg.closest(".pm-tools-row") || null;
+    if(row && row.classList) row.classList.toggle("pm-tools-open", open);
+    if(sec.classList) sec.classList.toggle("pm-tools-open", open);
+    return true;
+  }
+
   function ppRefreshReferences(s){
     // A successful ordinary save may land during a module GET/save. Refresh once
     // after that request settles, never race its catalog/revision ACK.
@@ -328,6 +858,8 @@
   }
   function ppSetPane(name){
     ppPane = (name === "reply" || name === "jev" || name === "templates") ? name : "decision";
+    // 用户 m14129 第 3 条：只记在本标签页，刷新回到同一子页签。
+    try{ sessionStorage.setItem(PP_PANE_KEY, ppPane); }catch(e){}
     Array.prototype.forEach.call(document.querySelectorAll("#settings .pp-tab"),function(b){ b.classList.toggle("on",b.getAttribute("data-pp") === ppPane); });
     Array.prototype.forEach.call(document.querySelectorAll("#settings .pp-pane"),function(p){ p.hidden = p.getAttribute("data-pane") !== ppPane; });
     // 用户 m3096：模型卡跟着子页签走，切过来才量得到标签列宽（隐藏时量出来是 0）。
@@ -367,6 +899,7 @@
     var box = document.getElementById("settings");
     if(!box || box.__promptBound) return;
     box.__promptBound = true;
+    bindPmModuleDrag(box);
     function editorFor(t){ return t && t.closest ? t.closest("[data-pp-editor]") : null; }
     function inputChanged(e){
       var t = e.target;
@@ -377,6 +910,8 @@
         if(sm0){ sm0.content = String(t.value); ppChanged(sst0, false); }
         return;
       }
+      var pbEdit = t && t.closest ? t.closest("[data-ppb-field='content']") : null;
+      if(pbEdit){ ppPreviewEdit(pbEdit); return; }
       var root = editorFor(t);
       if(!root || !t.getAttribute) return;
       var toolName = t.getAttribute("data-pm-tool");
@@ -450,6 +985,26 @@
     box.addEventListener("click",async function(e){
       var t = e.target;
       if(!t) return;
+      // 用户 m14129 第 2 条：右侧快照块标题栏的折叠按钮。
+      var prevFold = t.closest ? t.closest("[data-ppb-fold]") : null;
+      if(prevFold){ ppPrevFoldToggle(prevFold); e.preventDefault(); return; }
+      // 用户 m9041 第 7 条：工具说明那一行当「工具清单」的名字，点一下展开 / 收起清单。
+      // {{tools}} 徽标、「已选 N / M」和箭头都在这个 span 里，所以按 closest 认，不看 e.target 本身。
+      var toolsTg = t.closest ? t.closest("[data-pm-tools-toggle]") : null;
+      if(toolsTg){
+        ppToggleToolsPanel(toolsTg);
+        e.preventDefault();
+        return;
+      }
+      // 用户 m9041 第 5 条：点左栏一行，右侧预览直接跳到对应那一块（并闪一下）。
+      // 只认普通的行内空白 / 标题 / 说明文字：输入框、下拉、按钮、启用开关的 label、折叠头、
+      // 工具勾选、工具清单面板都跳过，交给下面原有的 [data-pm-action] / 测试按钮 / zone 标签分支。
+      // 拖动结束那一次 click 已经由 pmDragSuppressClick 在 window 捕获阶段吞掉，这里不用再判断。
+      var jumpSec = t.closest ? t.closest("section.pm-module[data-pm-module]") : null;
+      if(jumpSec && !t.closest("input,select,button,label,textarea,a,summary,[data-pm-tools-toggle],[data-pm-tool],.pm-tools-panel")){
+        ppFocusModuleRow(jumpSec);
+        return;
+      }
       var tab = t.closest ? t.closest("[data-pp]") : null;
       if(tab){ ppSetPane(tab.getAttribute("data-pp")); e.preventDefault(); return; }
       // v4.10：右栏标题带上的「复制 / 放大」，以及模块正文折叠状态的记忆（折叠状态存在 s.open，重渲染后不丢）。
@@ -472,7 +1027,17 @@
         var smk = selfBtn.getAttribute("data-self-kind");
         var smi = Number(selfBtn.getAttribute("data-self-index"));
         var sst = ppState(smk);
-        if(sact === "save" && sst && sst.loaded){
+        if(sact === "del"){
+          var sdMod = sst && sst.layout && Array.isArray(sst.layout.modules) ? sst.layout.modules[smi] : null;
+          if(sdMod && sdMod.enabled !== false){
+            mdAlert("这一段正在使用，先在提示词页取消勾选（解除使用），再删除。", {title:"不能删除"});
+          }else{
+            mdConfirm("删除后无法找回，确定删除这一段吗？", {title:"删除这一段", danger:true, ok:"删除"}).then(function(ok){
+              if(ok) ppSelfDelete(smk, smi, true);
+            });
+          }
+        }else if(sact === "save" && sst && sst.loaded){
+        }else if(sact === "save" && sst && sst.loaded){
           ppSave(sst, false).then(function(ok){
             PP_SELF_NOTICE = ok ? "这一段已存进提示词。" : "";
             ppTplRender();
@@ -907,6 +1472,8 @@
     }
     // v3.92（用户 m06951 第 5 条）：提示词页的预览自动跑，不用点按钮。
     bindDecisionPage();
+    // 用户 m24259：整页重画之后把「效果预览」面板恢复回去，别让用户点开又被合上。
+    gifPvAfterRender();
     setTimeout(ppAutoPreview, 0);
     // v3.13（用户 m39983）：锁定项——控件禁用、名称后标「已锁定」，值照旧随表单提交
     Array.prototype.forEach.call(box.querySelectorAll("[data-row]"), function(row){
@@ -1147,6 +1714,8 @@
     notipObs.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ["title"] });
   }
   function applyPage(animate){
+    // 用户 m14129 第 1 条：提示词页去掉底部 56px 留白，整页不再产生可恢复的滚动位置。
+    document.body.classList.toggle("pg-prompt", curPage === "prompt");
     var shown = [];
     Array.prototype.forEach.call(document.querySelectorAll("#settings .setgrp[data-page]"), function(el){
       var on = el.getAttribute("data-page") === curPage;
@@ -1693,7 +2262,7 @@
   document.getElementById("settings").addEventListener("click", function(e){
     var b = e.target && e.target.closest ? e.target.closest("[data-giftile]") : null;
     if(!b) return;
-    var v = parseInt(b.getAttribute("data-giftile"), 10) || 384;
+    var v = parseInt(b.getAttribute("data-giftile"), 10) || 256;
     // 用户 m30204：点已经选中的那一项不该再存一次——按钮上的 .on 就是当前值。
     if(b.classList.contains("on")) return;
     if(!configCache) configCache = {};
@@ -1708,6 +2277,40 @@
     gifFramesPaint();
     dirty = true;
     saveNow();
+  });
+  // 用户 m24259（G21 / G22）：动图「效果预览」面板——展开收起、下载示例、换图、恢复、放大。
+  // 这些都不改配置，所以不走 saveNow；换图只动插件数据目录里的那一份副本。
+  // 用户 m05556：预览改成挂 body 的居中弹层，点击委托要挂 document，挂在 #settings 上收不到弹层里的点击。
+  document.addEventListener("click", function(e){
+    var t = e.target;
+    if(!t || !t.closest) return;
+    if(t.closest("[data-gifpv-toggle]")){ gifPvToggle(); return; }
+    if(t.closest("[data-gifpv-close]")){ gifPvToggle(false); return; }
+    if(t.closest("[data-gifpv-download]")){ gifPvDownload(); return; }
+    var pick = t.closest("[data-gifpv-pick]");
+    if(pick){
+      var n1 = pick.getAttribute("data-gifpv-pick");
+      var f1 = document.querySelector("[data-gifpv-file='" + n1 + "']");
+      if(f1) f1.click();
+      return;
+    }
+    var rst = t.closest("[data-gifpv-reset]");
+    if(rst){ gifPvReset(rst.getAttribute("data-gifpv-reset")); return; }
+    var zm = t.closest("[data-gifpv-zoom]");
+    if(zm){
+      var parts = String(zm.getAttribute("data-gifpv-zoom") || "").split(":");
+      if(parts.length === 2) gifPvZoom(parts[0], parts[1]);
+      return;
+    }
+  });
+  document.addEventListener("change", function(e){
+    var t = e.target;
+    if(!t || !t.getAttribute) return;
+    var n = t.getAttribute("data-gifpv-file");
+    if(!n) return;
+    var f = (t.files && t.files[0]) || null;
+    if(f) gifPvUpload(n, f);
+    t.value = "";
   });
   // 用户 m07418：黑名单页两个清单都是页内胶囊——短语的 + / ×、用户黑名单的 + / × 与手动拉黑，
   // 全部就地改：短语走隐藏 input + 自动保存，用户黑名单直接打接口（立刻生效）。
@@ -2529,13 +3132,19 @@
     // 轴外面滚的是整页，不拦。
     // 用户 m09125：滚轮一下子拉满时，以前每个 wheel 事件立刻翻一天、立刻请求，
     // 视觉上直接闪到最左/最右。改成排队：滚几格排几格。
-    // 用户 m17464：一次滚两格要一口气走完，中间不能停一下再走——所以攒格窗口
-    // （PRICING_PAN_BATCH_MS）内的滚轮先排队，窗口到了再一次性消费整队；
+    // 用户 m17464：一次滚两格要一口气走完，中间不能停一下再走——连滚的格数先进队列，走完一格接着走下一格。
     // 用户 m18000：一批走完要等这一批的滑动动画真正结束再放下一批，不然下一批会在半路打断上一批。
     var PRICING_PAN_STEP_MS = 0, PRICING_WHEEL_UNIT = 100;
     // 用户 m20864 图5：一次滚轮只走一天；连滚几格排进队列，每格一段等速动画首尾相接。
-    var PRICING_PAN_BATCH_MS = 12, PRICING_PAN_MAX_STEPS = 1, PRICING_PAN_QUEUE_MAX = 6;
+    // 用户 m26146 图4：连滚时一次消费整队（最多 5 天），不要在每格之间停一下。
+    // 用户 m32065：攒批窗口保留（用户 m18000 要的是「滚几格攒一批走完」），但不能每来一格就 reset 定时器——
+    // 那样手不停时定时器永远不触发，实测连滚 12 格、340ms 里画面一动不动，停手才整队跳一下，看着又卡又突兀。
+    // 现在同一批只排一次，窗口内新来的格数只加到队列上，由 pricingPanStep 一次消费。
+    var PRICING_PAN_BATCH_MS = 45;
+    var PRICING_PAN_MAX_STEPS = 5, PRICING_PAN_QUEUE_MAX = 20;
     var pricingPanBatchTimer = 0;
+    // 用户 m26146 图4：下一批提前 80ms 接上，别等这一格完全停住再走下一格。
+    var PRICING_PAN_OVERLAP_MS = 80;
     // 用户 m09563：窗口已经到头（默认窗口的右端就是今天）时，滚轮再往下翻不动；
     // 以前照样 preventDefault，页面不滚、图也不翻，手感像卡住再闪一下。到头就放行，让整页照常滚。
     function pricingPanClamp(end, dir){
@@ -2588,9 +3197,10 @@
       clearTimeout(pricingWinTimer);
       pricingWinTimer = 0;
       pricingPanBusy = true;
-      loadPricingTrend(pricingTrendMode, true).then(function(){
+      loadPricingTrend(pricingTrendMode, false).then(function(){
         // 用户 m18000：等这一批的滑动动画走完再放开（pricingPanDurMs 是这一帧算出来的时长）。
-        var wait = Math.max(PRICING_PAN_STEP_MS, (pricingPanDurMs || 0) + 8);
+        // 用户 m26146 图4：不再额外 +8ms，下一批在上一段动画结束前 80ms 接上。
+        var wait = Math.max(0, (pricingPanDurMs || 0) - PRICING_PAN_OVERLAP_MS);
         setTimeout(function(){ pricingPanBusy = false; pricingPanStep(); }, wait);
       });
     }
@@ -2634,9 +3244,16 @@
       pricingPanQueue += dir * n;
       if(pricingPanQueue > PRICING_PAN_QUEUE_MAX) pricingPanQueue = PRICING_PAN_QUEUE_MAX;
       if(pricingPanQueue < -PRICING_PAN_QUEUE_MAX) pricingPanQueue = -PRICING_PAN_QUEUE_MAX;
+      // 用户 m32065：这批只排一次定时器。滚轮继续来只把格数加进队列，不再把定时器往后推——
+      // 一直 reset 会让手不停时画面完全不动，停手才整队跳。
+      // 上一段动画还在走（pricingPanBusy）时不用排：pricingPanStep 走完会用队列里剩下的格数接着走。
       if(pricingPanBusy) return;
-      clearTimeout(pricingPanBatchTimer);
-      pricingPanBatchTimer = setTimeout(function(){ pricingPanBatchTimer = 0; pricingPanStep(); }, PRICING_PAN_BATCH_MS);
+      if(!pricingPanBatchTimer){
+        pricingPanBatchTimer = setTimeout(function(){
+          pricingPanBatchTimer = 0;
+          pricingPanStep();
+        }, PRICING_PAN_BATCH_MS);
+      }
     };
   }
 
@@ -3432,6 +4049,10 @@
     try{ localStorage.setItem("mdp_page", "home"); }catch(x){}
     location.href = "/page/plugin/" + encodeURIComponent(PLUGIN_ID) + "/decision-log/";
   };
+  // 用户 m29525 第 3 条：head 里早到的「首页」点击只排队，正式 onclick 绑好后补发一次。
+  if(window.__mdpTakePendingHome && window.__mdpTakePendingHome()){
+    setTimeout(function(){ try{ document.getElementById("btn-home").click(); }catch(x){} }, 0);
+  }
   // 用户 m19731：设置页也能直接重载，不用切回首页再点。走的是首页那个 POST /reload。
   document.getElementById("btn-reload").onclick = async function(){
     var b = this;
@@ -3470,41 +4091,113 @@
   } catch(err) { scopeSid = ""; }
   // 用户 m24700 第 ③⑤ 条：设置页顶部一行——宿主版本、七项兼容探测、私有补丁装了几个。
   // 全部通过时安静一行；有跳过项就变琥珀色，名字直接写出来，明细挂在 title 上。
+  // 用户 m30814 第 7 项：首帧渲染挪到 index.html 里 compat-bar 后面那段内联脚本（window.__mdpCompat）——
+  // 有上次结果就同步画出来，没有就保持隐藏，不再先闪「正在检查宿主状态…」。
+  // 这里 /health 的请求时机和失败处理不变：还是启动时 get(API + "/health")，
+  // 成功交给 renderLive() 刷新并写缓存，失败交给 renderError() 显示原来那句错误。
   function loadCompatBar(){
     var bar = document.getElementById("compat-bar");
     if(!bar) return;
+    var cache = window.__mdpCompat;
     get(API + "/health").then(function(d){
-      var compat = (d && d.compat) || {};
-      var keys = Object.keys(compat);
-      var gate = (d && d.patch_gate) || {};
-      var entries = Array.isArray(gate.entries) ? gate.entries : [];
-      if(!keys.length && !entries.length) return;   // 老后端没有这两块，别显示 0/0 吓人
-      var okCount = keys.filter(function(k){ return compat[k]; }).length;
-      var skipped = Array.isArray(gate.skipped) ? gate.skipped : [];
-      var host = String((d && d.host) || "");
-      if(host && host.charAt(0) !== "v") host = "v" + host;
-      var bad = skipped.length > 0 || okCount < keys.length;
-      var tips = keys.map(function(k){ return k + "：" + (compat[k] ? "有" : "缺"); });
-      skipped.forEach(function(it){
-        tips.push("跳过 " + (it.label || it.name || "") + "：" + (it.reason || ""));
-      });
-      bar.className = "compatbar" + (bad ? " warn" : "");
-      bar.title = tips.join("\n");
-      bar.innerHTML = "<span class='cb-dot'></span>" +
-        "<span>宿主 <b>" + esc(host || "未知") + "</b></span>" +
-        "<span>兼容 <b>" + okCount + "/" + keys.length + "</b></span>" +
-        "<span>私有补丁 <b>" + Number(gate.applied || 0) + "/" + Number(gate.total || 0) + "</b></span>" +
-        (skipped.length
-          ? "<span class='cb-skip'>跳过 " +
-            skipped.map(function(it){ return esc(it.label || it.name || ""); }).join("、") + "</span>"
-          : "");
-      bar.hidden = false;
+      if(cache) cache.renderLive(bar, d);
     }).catch(function(){
-      bar.className = "compatbar";
-      bar.innerHTML = "<span class='cb-dot'></span><span>兼容自检读取失败</span>";
-      bar.hidden = false;
+      if(cache) cache.renderError(bar);
     });
   }
+
+  /* PP_SMOOTH_BEGIN */
+  // 用户 m2364：提示词页内置的滚动区，一格滚轮在 Chrome 里是「一次性瞬移」，慢慢滚也像闪过去。
+  // 这里把整格滚轮换成一小段缓动；触控板那种小 delta 仍直接落位，保持跟手。
+  var PP_SMOOTH_HOSTS = ".pp-blocks,.pp-left-body,.pp-left,.pp-right,.pp-test,.psegbox,.pm-tools-panel,.ptpl-list";
+  var PP_SMOOTH_MIN_DELTA = 24;
+  var PP_SMOOTH_EASE = 0.32;
+  var PP_SMOOTH_SNAP = 0.5;
+  function ppSmoothDelta(ev, box){
+    var dy = Number(ev && ev.deltaY) || 0;
+    if(ev && ev.deltaMode === 1) dy *= 16;
+    else if(ev && ev.deltaMode === 2) dy *= (box && box.clientHeight) || 400;
+    return dy;
+  }
+  function ppSmoothTarget(cur, delta, max){
+    if(!(max > 0)) return 0;
+    var t = (Number(cur) || 0) + (Number(delta) || 0);
+    if(t < 0) t = 0;
+    if(t > max) t = max;
+    return t;
+  }
+  function ppSmoothNext(cur, target, k){
+    var c = Number(cur) || 0, t = Number(target) || 0;
+    var n = c + (t - c) * (Number(k) || PP_SMOOTH_EASE);
+    if(Math.abs(t - n) < PP_SMOOTH_SNAP) return t;
+    return n;
+  }
+  function ppSmoothAnimating(cur, target){
+    return Math.abs((Number(target) || 0) - (Number(cur) || 0)) >= PP_SMOOTH_SNAP;
+  }
+  function ppSmoothBoxOf(node){
+    var el = node;
+    while(el && el !== document.body){
+      if(el.nodeType === 1){
+        var tag = el.tagName;
+        if(tag === "TEXTAREA" || tag === "SELECT"){
+          // 自带滚动条的输入控件还能滚就交给浏览器，滚不动才继续往上找容器
+          if(el.scrollHeight - el.clientHeight > 4) return null;
+          el = el.parentElement;
+          continue;
+        }
+        if(el.matches && el.matches(PP_SMOOTH_HOSTS)){
+          return (el.scrollHeight - el.clientHeight > 4) ? el : null;
+        }
+      }
+      el = el.parentElement;
+    }
+    return null;
+  }
+  function bindPpSmoothScroll(){
+    var states = new WeakMap();
+    document.addEventListener("wheel", function(ev){
+      if(ev.defaultPrevented || ev.ctrlKey || !ev.deltaY) return;
+      var box = ppSmoothBoxOf(ev.target);
+      if(!box) return;
+      var dy = ppSmoothDelta(ev, box);
+      if(!dy) return;
+      var max = box.scrollHeight - box.clientHeight;
+      var st = states.get(box);
+      var base = (st && st.raf) ? st.target : box.scrollTop;
+      var target = ppSmoothTarget(base, dy, max);
+      if(Math.abs(target - base) < 1) return;   // 到头了：不拦，交给外层或整页
+      if(ev.preventDefault) ev.preventDefault();
+      if(Math.abs(dy) < PP_SMOOTH_MIN_DELTA){ box.scrollTop = target; return; }
+      if(!st){ st = {target: target, raf: 0, last: null}; states.set(box, st); }
+      st.target = target;
+      if(st.raf) return;
+      st.last = box.scrollTop;
+      var step = function(){
+        var s = states.get(box);
+        if(!s) return;
+        var cur = box.scrollTop;
+        if(s.last !== null && Math.abs(cur - s.last) > 2){ s.raf = 0; s.last = cur; return; }  // 别人滚了，让位
+        if(!ppSmoothAnimating(cur, s.target)){ box.scrollTop = s.target; s.last = s.target; s.raf = 0; return; }
+        var nv = ppSmoothNext(cur, s.target, PP_SMOOTH_EASE);
+        box.scrollTop = nv;
+        var got = box.scrollTop;
+        // 浏览器把 scrollTop 取整时最后几像素写不进去，直接落到目标，别原地空转
+        if(Math.abs(got - cur) < PP_SMOOTH_SNAP){ box.scrollTop = s.target; s.last = s.target; s.raf = 0; return; }
+        s.last = got;
+        s.raf = requestAnimationFrame(step);
+      };
+      st.raf = requestAnimationFrame(step);
+    }, {passive: false});
+    document.addEventListener("mousedown", function(ev){
+      var box = ppSmoothBoxOf(ev.target);
+      if(!box) return;
+      var st = states.get(box);
+      if(st) st.target = box.scrollTop;
+    }, true);
+  }
+  /* PP_SMOOTH_END */
+  bindPpSmoothScroll();
 
   paintFromCache();
   loadCompatBar();

@@ -531,6 +531,104 @@ def _provider_label_of(path: Any, provider_id: str = "", model_name: str = "") -
     return hits[0][:60] if len(set(hits)) == 1 else ""
 
 
+def _provider_identity_of(path: Any, provider_name: str, model_name: str) -> dict:
+    """(渠道名, 模型名) → provider_id/model_id 的唯一映射。
+
+    用户 m03361：回复快照顶层本来就记了当时的渠道名与模型名，但旧版 trace
+    每步没有 provider_id/model_id，聚合时只能按模型名兜底，于是新渠道的
+    历史轮次被算进旧渠道。这里只读配置，按渠道名与模型名同时精确匹配；
+    出现多个候选时返回空，宁可不算也不猜。
+    """
+    want_prov = str(provider_name or "").strip()
+    want_model = str(model_name or "").strip()
+    if not (want_prov and want_model):
+        return {}
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    provs = raw.get("providers") if isinstance(raw, dict) else None
+    if not isinstance(provs, dict):
+        return {}
+    hits = set()
+    for pid, prov in provs.items():
+        if not isinstance(prov, dict):
+            continue
+        label = str(prov.get("name") or prov.get("provider_name") or pid).strip()
+        if label != want_prov:
+            continue
+        mcfg = prov.get("model_config")
+        if not isinstance(mcfg, dict):
+            continue
+        for group in mcfg.values():
+            if not isinstance(group, dict):
+                continue
+            for mid, item in group.items():
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("model_name") or "").strip() == want_model:
+                    hits.add((str(pid), str(mid)))
+    if len(hits) != 1:
+        return {}
+    pid, mid = next(iter(hits))
+    return {
+        "provider_id": pid,
+        "provider_name": want_prov,
+        "model_id": mid,
+        "model_name": want_model,
+    }
+
+
+def _provider_label_reused(path: Any, provider_name: str, keep_pid: str) -> bool:
+    """历史绑定里是否已有另一个 pid 使用同一个渠道显示名。
+
+    用户 m17729：删掉旧渠道、再建一个同名渠道时，旧快照只留下渠道名，
+    单靠名字无法判断属于哪一次绑定。只要历史里出现同名但不同 pid，
+    就不补身份，避免把旧渠道的记录迁移到重建后的同名渠道。
+    """
+    want = str(provider_name or "").strip()
+    keep = str(keep_pid or "").strip()
+    if not want:
+        return True
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return False
+    provs = raw.get("providers") if isinstance(raw, dict) else None
+    if not isinstance(provs, dict):
+        return False
+    for pid, prov in provs.items():
+        if str(pid) == keep or not isinstance(prov, dict):
+            continue
+        label = str(prov.get("name") or prov.get("provider_name") or "").strip()
+        if label and label == want:
+            return True
+    return False
+
+
+def _copy_identity_if_missing(dst: dict, src: dict) -> None:
+    """把快照里的渠道身份补到账本行/usage 项上，只补空字段。
+
+    用户 m17729：账本行先落盘、身份为空，快照里却存着当时的 reply_provider /
+    reply_model。_round_rows 按事件去重时保留了账本行，快照身份就丢了。这里只在
+    provider_id 与 model_id 都为空时补，已有身份绝不覆盖。
+    """
+    if not isinstance(dst, dict) or not isinstance(src, dict):
+        return
+    if dst.get("provider_id") or dst.get("model_id"):
+        return
+    pid = str(src.get("provider_id") or "").strip()
+    mid = str(src.get("model_id") or "").strip()
+    if not (pid and mid):
+        return
+    dst["provider_id"] = pid
+    dst["model_id"] = mid
+    dst["provider_name"] = src.get("provider_name") or dst.get("provider_name") or ""
+    dst["model_name"] = src.get("model_name") or dst.get("model_name") or ""
+    dst["model"] = pid + ":" + mid
+    dst["identity_source"] = src.get("identity_source") or "snapshot_reply_identity"
+
+
 def _model_name_of(path: Any, provider_id: str, model_id: str) -> str:
     """provider_id:model_id → 模型名（用户 m04493）。
 
@@ -698,6 +796,9 @@ class Tracer:
         # v4.90（用户 m02939 第 2 条）：这一轮真正拿去发请求的模型名，由 main.py 在
         # ON_LLM_REQUEST 里问 provider_mgr 要到后传进来（见 begin 的 model_hint）。
         self._hints: Dict[tuple[str, str], str] = {}
+        # 用户 m17729：请求阶段拿到的真实模型身份（pid/渠道名/model_id/模型名）。
+        # 框架响应通常不回报这些，step 里用它补全，账本行才能绑定「当时的渠道」。
+        self._identity_hints: Dict[tuple[str, str], dict] = {}
         # 模型名兜底的缓存（见 default_model_name）：数据目录 + 解析到的配置路径 + mtime
         self._data_dir = Path(data_dir)
         # v4.9x（用户 m10781）：按模型自学习的 token 折算系数，存插件数据目录。
@@ -750,12 +851,14 @@ class Tracer:
                 self._open.pop(key, None)
                 self._refs.pop(key, None)
                 self._hints.pop(key, None)
+                self._identity_hints.pop(key, None)
 
     # ------------------------------------------------------------ 生命周期
 
     def begin(self, event: Any, request: Any, trigger_at: float = 0.0,
               debounce: float = 0.0, decision: float = 0.0,
-              model_hint: str = "", mode: str = "") -> Optional[dict]:
+              model_hint: str = "", mode: str = "",
+              identity_hint: Optional[dict] = None) -> Optional[dict]:
         """开始记一轮。
 
         trigger_at 是这一轮「被点起来」的墙钟（v3.51，用户 m07385 第 7 条）：
@@ -795,6 +898,23 @@ class Tracer:
             "tools": [],
             "sent": [],
         }
+        hint = identity_hint if isinstance(identity_hint, dict) else {}
+        hint_pid = str(hint.get("provider_id") or "").strip()
+        hint_mid = str(hint.get("model_id") or "").strip()
+        hint_name = str(hint.get("model_name") or "").strip()
+        hint_provider = str(hint.get("provider_name") or "").strip()
+        if hint_pid and hint_mid:
+            # 用户 m17729：记录时就绑定当时的渠道。框架的 LLMResponse 只有 token，
+            # 回复轮以前一律落成空身份，后来换同名渠道就把历史用量算到新渠道名下。
+            rec.update(provider_id=hint_pid, model_id=hint_mid,
+                       provider_name=hint_provider,
+                       model_name=hint_name or hint_mid,
+                       model=hint_pid + ":" + hint_mid,
+                       identity_source="request_identity")
+        elif hint_name:
+            rec.update(model=hint_name, model_name=hint_name,
+                       identity_source="request_model")
+        self._identity_hints[key] = dict(hint) if hint else {}
         self._open[key] = rec
         self._refs[key] = []
         self._hints[key] = str(model_hint or "").strip()[:80]
@@ -850,10 +970,33 @@ class Tracer:
         # BuildRequestStage 的兜底是同一个），不是拿配置文件里的默认值猜历史归属。
         if not str(identity.get("model") or "").strip():
             hint = str(self._hints.get(key) or "").strip()
-            if hint:
+            hint_row = self._identity_hints.get(key) or {}
+            hint_pid = str(hint_row.get("provider_id") or "").strip()
+            hint_mid = str(hint_row.get("model_id") or "").strip()
+            hint_name = str(hint_row.get("model_name") or "").strip()
+            if hint_pid and hint_mid:
+                identity = {**identity, "model": hint_pid + ":" + hint_mid,
+                            "model_name": identity.get("model_name") or hint_name or hint_mid,
+                            "provider_id": hint_pid,
+                            "provider_name": hint_row.get("provider_name") or "",
+                            "model_id": hint_mid,
+                            "identity_source": "request_identity"}
+            elif hint:
                 identity = {**identity, "model": hint,
                             "model_name": identity.get("model_name") or hint,
                             "identity_source": "request_model"}
+        elif not identity.get("provider_id"):
+            # 响应只回了模型名、且与请求时那一路模型对得上：补上 pid/mid，
+            # 否则同名模型换了渠道仍会被并进同一个账本桶。
+            hint_row = self._identity_hints.get(key) or {}
+            hint_pid = str(hint_row.get("provider_id") or "").strip()
+            hint_mid = str(hint_row.get("model_id") or "").strip()
+            name = str(identity.get("model_name") or identity.get("model") or "").strip()
+            hint_name = str(hint_row.get("model_name") or "").strip()
+            if hint_pid and hint_mid and name and name == hint_name:
+                identity.update(model=hint_pid + ":" + hint_mid, provider_id=hint_pid,
+                                provider_name=hint_row.get("provider_name") or "",
+                                model_id=hint_mid, identity_source="request_identity")
         observed = time.time()
         first = not rec["steps"]
         token = usage_event(llm_resp)
@@ -925,6 +1068,55 @@ class Tracer:
             }
         )
 
+    def note_injection(self, sid: Any, text: Any, after: Any = 0,
+                       rounds: int = 0, kind: str = "final_hint") -> bool:
+        """用户 m17729：记下这一轮临时注入的提醒，轨迹里要能看见。
+
+        注入不写回宿主历史，所以只在当前打开的这一轮 rec 上留条目；前端按 after
+        把它插在第 N 步之后。重试会再次走到注入点，按 (after, 正文) 去重。
+        """
+        if not self.enabled:
+            return False
+        body = str(text or "").strip()
+        if not body:
+            return False
+        want = normalize_sid(str(sid or ""))
+        if not want:
+            return False
+        found = None
+        for rec in self._open.values():
+            if normalize_sid(str(rec.get("sid") or "")) != want:
+                continue
+            if found is None or float(rec.get("started") or 0.0) >= float(found.get("started") or 0.0):
+                found = rec
+        if found is None:
+            return False
+        try:
+            pos = int(after)
+        except (TypeError, ValueError):
+            pos = -1
+        if pos < 0:
+            steps = found.get("steps") or []
+            last_step = steps[-1] if steps else None
+            raw_index = last_step.get("index") if isinstance(last_step, dict) else None
+            try:
+                pos = int(raw_index)
+            except (TypeError, ValueError):
+                pos = len(steps)
+        rows = found.get("injections")
+        if not isinstance(rows, list):
+            rows = found["injections"] = []
+        for row in rows:
+            if isinstance(row, dict) and row.get("after") == pos and row.get("text") == body:
+                return False
+        try:
+            rounds = max(0, int(rounds or 0))
+        except (TypeError, ValueError):
+            rounds = 0
+        rows.append({"after": pos, "text": body, "rounds": rounds,
+                     "kind": str(kind or "final_hint"), "ts": time.time()})
+        return True
+
     def finish(self, event: Any, final_result: Any = None) -> Optional[dict]:
         if not self.enabled:
             return None
@@ -932,6 +1124,7 @@ class Tracer:
         rec = self._open.pop(key, None)
         refs = self._refs.pop(key, [])
         self._hints.pop(key, None)
+        self._identity_hints.pop(key, None)
         if rec is None:
             return None
         # 把每步的 tool_results 补进来（引用在这一步之后被填好）
@@ -1219,6 +1412,41 @@ class Tracer:
         token_calib.observe(_record_model(payload), text, imgs, first,
                             f"{sid}:{eid}" if eid else "")
 
+    def _fill_snapshot_identity(self, rec: dict, payload: dict) -> None:
+        """用回复快照顶层的渠道名/模型名补 trace 里缺失的身份。
+
+        用户 m03361：23:00 之后实际走「南北绿豆」的 14 轮回复，快照顶层
+        reply_provider/reply_model 是对的，但旧版 trace 每一步的 pid/mid 都是
+        空的，聚合只能按模型名归到旧渠道。这里只补「pid 与 mid 同时为空」的
+        条目，已有身份绝不覆盖；配置里找不到唯一渠道时不补。
+        """
+        if not isinstance(payload, dict) or not isinstance(rec, dict):
+            return
+        provider = str(payload.get("reply_provider") or "").strip()
+        model = str(payload.get("reply_model") or "").strip()
+        if not (provider and model):
+            return
+        cfg = self._config_path()
+        if not cfg:
+            return
+        ident = _provider_identity_of(cfg, provider, model)
+        if not ident:
+            return
+        if _provider_label_reused(self._data_dir / "model_providers.json", provider, ident["provider_id"]):
+            return
+        targets = [rec]
+        for key in ("steps", "usage"):
+            items = rec.get(key)
+            if isinstance(items, list):
+                targets.extend(item for item in items if isinstance(item, dict))
+        ident = dict(ident)
+        ident["model"] = str(ident["provider_id"]) + ":" + str(ident["model_id"])
+        ident["identity_source"] = "snapshot_reply_identity"
+        for item in targets:
+            if item.get("provider_id") or item.get("model_id"):
+                continue
+            item.update(ident)
+
     def _snapshot_row(self, payload: dict) -> Optional[dict]:
         if not isinstance(payload, dict):
             return None
@@ -1245,6 +1473,7 @@ class Tracer:
         rec = dict(original)
         rec.setdefault("sid", payload.get("sid") or "")
         rec.setdefault("event_id", payload.get("event_id") or "")
+        self._fill_snapshot_identity(rec, payload)
         return self._snapshot_trace_row(rec, payload)
 
     def _snapshot_rows(self, since: float = 0.0) -> Iterator[dict]:
@@ -1604,6 +1833,10 @@ class Tracer:
             rows.extend(self._archive_rows(path))
         return rows
 
+    def ledger_rows(self, since: float = 0.0) -> List[dict]:
+        """账本原始行（只读），给价目表合并探针时按调用去重。"""
+        return self._ledger_rows(since)
+
     def _backfill_ledger(self) -> None:
         """Backfill snapshots once; the read projection itself never mutates history."""
         try:
@@ -1812,6 +2045,14 @@ class Tracer:
                 # 所以只要快照对得上就把估计值补过来。
                 if _as_int(row.get("prompt_est")) <= 0:
                     row["prompt_est"] = _as_int(snapshot.get("prompt_est"))
+                if isinstance(usage, list):
+                    snap_usage = snapshot.get("usage") if isinstance(snapshot.get("usage"), list) else []
+                    for index, item in enumerate(usage):
+                        if not isinstance(item, dict):
+                            continue
+                        source = snap_usage[index] if index < len(snap_usage) and isinstance(snap_usage[index], dict) else snapshot
+                        _copy_identity_if_missing(item, source)
+                _copy_identity_if_missing(row, snapshot)
             row["usage"] = usage if usage is not None else [usage_event(row)]
             # 用户 m05422：_add_round 会再调一次 _valid_usage，把同一份 usage 重新
             # 规整一遍（每行算两次）。这里打个标记，_add_round 直接复用。

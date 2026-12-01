@@ -262,8 +262,8 @@ def drop_tool_rounds(messages):
     和「tool 结果」。以前这两条照原样进窗口：一条工具结果动辄几万字符（一次
     search 就是整页 JSON），下一轮决策、回复都要重新背一遍，缓存也跟着重算。
 
-    用户 m13535 要求在窗口这层收住，设置项是「丢弃工具结果」，默认关；
-    打开才整段摘掉，关着就按原样进窗，但发请求时 tool_calls / tool_call_id 必须
+    用户 m13535 要求在窗口这层收住，设置项是「丢弃工具结果」，默认开；
+    关掉才按原样进窗，但发请求时 tool_calls / tool_call_id 必须
     成对（见 state/decision_phase.py 的 chat_payload）。所以这里只做整段摘除：
     - role=tool 的行直接丢；
     - 只带 tool_calls、正文为空的 assistant 行一起丢（它的内容全在调用里）；

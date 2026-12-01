@@ -99,12 +99,15 @@ def trim_owner_of(rounds: list, cut: dict, cap: float = 180.0):
     所以这里只认真正的请求轮，按「裁切之前最后一次开始的轮」归属：
     - 判不回那一刻裁的（trigger=decision、没延迟）挂决策快照
     - 判要回、等回复跑完才裁的（deferred）挂回复快照，橙标落在回复那根上
-    - 其余（before_request / buffer / idle_check）挂请求快照
-    - 隔了超过 cap 秒（默认 180）就不认，别把一两小时后的裁切硬塞给上一轮
+    - 请求前裁切（before_request）挂裁切前最后开始的那一轮，不受 cap 限制：
+      下一轮的 event_id 虽然记在裁切上，但被裁的是前一轮攒下的窗口
+    - 其余（buffer / idle_check）挂请求快照；隔了超过 cap 秒就不认，别把一两小时后的裁切硬塞给上一轮
     """
     if not rounds:
         return None
     ts = float(cut.get("ts") or 0)
+    if str(cut.get("trigger") or "") == "before_request" and not cut.get("deferred"):
+        return _nearest_round(rounds, ts, float("inf"), "")
     dec = _nearest_round(rounds, ts, cap, "decision")
     req = _nearest_round(rounds, ts, cap, "request")
     if cut.get("deferred"):
@@ -4551,12 +4554,33 @@ _DERIVE_KEY_RATIO = 0.004
 #: 用户 m14811：循环动画的收尾帧常常就是首帧，再占一格纯属浪费。收尾处跟首帧比，
 #: 变了的像素不到 0.8% 就当「回到起点」，这一帧不占格；动画中间回到起点的帧照旧保留。
 _DERIVE_LOOP_RATIO = 0.008
+#: 用户 m05879：动作幅度很小的动图，逐帧去重后还是每帧都「变了」，九格拼出来却像同一张。
+#: 拼图前按挑出来的帧互相之间的平均差再看一遍：低于这个值（0-255）就只留首、中、尾三格。
+_DERIVE_GRID_MIN_DIV = 15.0
+#: 用户 m28912：光按「变化量」取前 K 会让片尾定格帧、快速推镜段各连出好几张几乎一样的帧。
+#: 选帧时要求每个新帧跟已选帧的指纹平均差 ≥ 这个值（0-255）；档位挑不出就回填、再不行逐步放宽。
+_DERIVE_PICK_MIN_DIST = 10.0
+#: 用户 m31018：固定 10.0 在不同画风的动图上不成立——低对比的图里同一个姿势也能过闸。
+#: 距离闸门改取「这一组关键帧两两距离中位数 × 0.35」，跟着图本身的可分辨度走。
+_DERIVE_PICK_SCALE = 0.35
+#: 用户 m31018：档内先比跟已选帧拉得多开，差得不多（这比例以内）时才比清晰度。
+_DERIVE_PICK_NEAR = 0.9
+#: 用户 m08564：循环动图整段是同一个动作重复好几遍，按时间铺满会把同一段动作拼三遍。
+#: 自相关找到周期后只在一个周期里挑；lag 至少 8 帧，平均差要低于两两中位数的 0.55，
+#: 2 倍 lag 上也要低于 0.7，才算真周期。
+_DERIVE_CYCLE_MIN = 8
+_DERIVE_CYCLE_RATIO = 0.55
+_DERIVE_CYCLE_MULT = 0.7
 #: 用户 m10267：单帧边长、JPEG 质量暴露到设置页「动图设置」，下面这几个常量只是默认值，
 #: 实际取值走 gif_tile / gif_quality / gif_frames。
 #: 用户 m30982：首帧边长（1280）撤掉——只读首帧那一档也按单帧边长缩，大动图本来就不多。
-_DERIVE_TILE = 384
+_DERIVE_TILE = 256
 _DERIVE_GAP = 6
 _DERIVE_GRID_Q = 90
+#: 用户 m09722：拼图每格下方留 16px 帧号带，13px 粗体数字居中。A/B 实测模型能照着帧号
+#: 准确描述动作，图片 token 只多约 1.5%；带宽只加高度，_grid_tile 按 rows*(t+16) 反推。
+_DERIVE_LABEL_H = 16
+_DERIVE_LABEL_PX = 13
 _DERIVE_STATIC_SIDE = 1280
 _DERIVE_STATIC_Q = 95
 _DERIVE_STATIC_MIN = 1024 * 1024
@@ -4718,12 +4742,112 @@ def _key_frames(im, frames: int) -> list:
     return [i for i, _ in _key_frames_scored(im, frames)]
 
 
-def _pick_frames(keys, target: int) -> list:
-    """从关键帧里挑要拼的帧（用户 m13967 / m14556）。
+def _pick_scale(sigs) -> float:
+    """这一组关键帧的「看得出不一样」距离刻度（用户 m31018）。
 
-    keys 是 [(下标, 变化量)]，按时间排好。
-    关键帧比目标多：首尾固定保留，中间按变化量从大到小留，最后按时间排回去——
-    等于把「几乎没动」的那些帧丢掉（用户 m14556：超出就丢信息量最少的）。
+    固定 10.0 在不同画风的动图上不成立：低对比的图里同一个姿势也能过闸，高对比的
+    图里稍微动一下就超标。改取两两距离中位数的三成五，跟着图本身的可分辨度走。
+    中位数用 12 个均匀抽样点估，实测与全量中位数差在 0.3 以内（44：55.9 vs 55.6）。
+    """
+    med = _pick_median(sigs)
+    if med <= 0:
+        return _DERIVE_PICK_MIN_DIST
+    return max(_DERIVE_PICK_MIN_DIST, _DERIVE_PICK_SCALE * med)
+
+
+def _pick_median(sigs) -> float:
+    """两两距离的中位数（12 个均匀抽样点估）；样本不够给 0。"""
+    n = len(sigs or ())
+    if n < 3:
+        return 0.0
+    step = (n - 1) / 11.0
+    idx = sorted({int(round(i * step)) for i in range(12)})
+    ds = []
+    for a in range(len(idx)):
+        for b in range(a + 1, len(idx)):
+            try:
+                ds.append(_sig_dist(sigs[idx[a]], sigs[idx[b]]))
+            except Exception:
+                continue
+    if not ds:
+        return 0.0
+    ds.sort()
+    return ds[len(ds) // 2]
+
+
+def _pick_period(sigs) -> int:
+    """循环动图的一个周期有多长（关键帧数）；看不出周期就返回 0。
+
+    用户 m08564：62 帧的循环动图其实是同一个动作重复五遍，按时间铺满挑 12 帧，
+    拼出来就是同一段动作拼三遍。这里对指纹做自相关：某个 lag 上「隔一个周期的
+    两帧」平均差明显低于全图两两中位数，就认为找到了周期；再验一遍 2 倍 lag，
+    免得把动作里对称的中间姿势当成周期。
+    """
+    n = len(sigs or ())
+    if n < _DERIVE_CYCLE_MIN * 2 + 2:
+        return 0
+    med = _pick_median(sigs)
+    if med <= 0:
+        return 0
+    best = None
+    for lag in range(_DERIVE_CYCLE_MIN, n // 2 + 1):
+        step = max(1, (n - lag) // 24)
+        vals = [_sig_dist(sigs[i], sigs[i + lag]) for i in range(0, n - lag, step)]
+        if not vals:
+            continue
+        mean = sum(vals) / len(vals)
+        if best is None or mean < best[0]:
+            best = (mean, lag)
+    if best is None or best[0] >= med * _DERIVE_CYCLE_RATIO:
+        return 0
+    lag = best[1]
+    if 2 * lag <= n - 1:
+        step = max(1, (n - 2 * lag) // 24)
+        vals = [_sig_dist(sigs[i], sigs[i + 2 * lag]) for i in range(0, n - 2 * lag, step)]
+        if vals and sum(vals) / len(vals) >= med * _DERIVE_CYCLE_MULT:
+            return 0
+    return lag
+
+def _pick_capacity(sigs, thresh: float) -> int:
+    """这组关键帧最多能挑出几张互不重复的（贪心最远点，门槛同收缩轮）。
+
+    用户 m08344：25 档先铺满再收缩，收缩结果会跟 16 档对不上（25 反而更少）；
+    先算容量、目标超过容量就按容量拼，三档的格子数才单调。
+    """
+    n = len(sigs or ())
+    if n <= 2:
+        return n
+    floor = thresh * _DERIVE_PICK_NEAR
+    chosen = [0]
+    dmin = [_sig_dist(sigs[j], sigs[0]) for j in range(n)]
+    dmin[0] = -1.0
+    while True:
+        best = max(range(n), key=lambda j: dmin[j])
+        if dmin[best] < floor:
+            break
+        chosen.append(best)
+        for j in range(n):
+            if dmin[j] < 0:
+                continue
+            d = _sig_dist(sigs[j], sigs[best])
+            if d < dmin[j]:
+                dmin[j] = d
+        dmin[best] = -1.0
+    return len(chosen)
+
+def _pick_frames(keys, target: int, sigs=None, sharp=None) -> list:
+    """从关键帧里挑要拼的帧（用户 m13967 / m14556 / m28912 / m31018）。
+
+    keys 是 [(下标, 变化量)]，按时间排好；sigs 是每个关键帧的 64×64 指纹（可缺省）。
+    关键帧比目标多时按时间等分档，每档只挑一帧，且要跟已选帧拉开 _pick_scale(sigs)
+    的指纹距离——「变化大」不等于「看着不一样」，光按变化量取前 K 会让快速推镜段连出
+    好几张同主体近景，也会把片尾定格帧整串收进来（用户 m28912）。
+    用户 m31018：档内改成「先看拉得多开，再谈清不清楚」——取档内指纹距离最大的候选，
+    差得不多（10% 以内）时才挑拉普拉斯方差高的。原来一律清晰度优先，拳头糊在镜头上的
+    冲击帧反而被当成废帧筛掉（44.gif 第 30 帧清晰度只有 27，是全片最模糊的一帧）。
+    档位挑不出合格帧就按最大时间空隙回填，回填仍不够再逐步放宽距离。
+    挑完还有看着一样的格子就少给一格：少一格比重复一格强（用户 m31018）。
+    没给指纹时退回老办法（按变化量从大到小留），保持行为可预期。
     关键帧比目标少：用实际数量（遗弃），格子跟着变少。
     """
     keys = list(keys or [])
@@ -4737,9 +4861,246 @@ def _pick_frames(keys, target: int) -> list:
         return [keys[0][0]]
     if target == 2:
         return [keys[0][0], keys[-1][0]]
-    mid = sorted(keys[1:-1], key=lambda kv: (-kv[1], kv[0]))[:target - 2]
-    picked = sorted([keys[0]] + mid + [keys[-1]], key=lambda kv: kv[0])
-    return [i for i, _ in picked]
+    if not sigs or len(sigs) != n or any(s is None for s in sigs):
+        mid = sorted(keys[1:-1], key=lambda kv: (-kv[1], kv[0]))[:target - 2]
+        picked = sorted([keys[0]] + mid + [keys[-1]], key=lambda kv: kv[0])
+        return [i for i, _ in picked]
+    # 首尾固定，其余按目标时刻分档；dmin 记每个候选到已选帧的最小指纹距离。
+    thresh = _pick_scale(sigs)
+    # 循环动图（用户 m08344）：末帧跟首帧几乎一样，两帧都钉死等于拼图里必有一对重复。
+    # 这种图把收尾那几帧让出来，按「一圈」挑，收尾帧不再单独占格。
+    while n >= 4 and _sig_dist(sigs[0], sigs[n - 1]) < thresh * _DERIVE_PICK_NEAR:
+        keys = keys[:-1]
+        sigs = sigs[:-1]
+        if sharp:
+            sharp = sharp[:-1]
+        n -= 1
+    # 用户 m08564：循环动图整段是同一个动作重复好几遍，只在一个周期里挑，
+    # 否则按时间铺满会把同一段动作拼三遍（62 帧的图挑 12 帧，正好三圈）。
+    period = _pick_period(sigs)
+    if period and period < n:
+        keys = keys[:period]
+        sigs = sigs[:period]
+        if sharp:
+            sharp = sharp[:period]
+        n = period
+        thresh = _pick_scale(sigs)
+    if n <= target:
+        return [i for i, _ in keys]
+    base = thresh
+    # 目标超过这张图能挑出的不重复帧数就按容量拼（用户 m08344）。
+    target = max(1, min(target, _pick_capacity(sigs, base)))
+    if target == 1:
+        return [keys[0][0]]
+    if target == 2:
+        return [keys[0][0], keys[-1][0]]
+    chosen = [0, n - 1]
+    dmin = [0.0] * n
+    for j in range(1, n - 1):
+        dmin[j] = min(_sig_dist(sigs[j], sigs[0]), _sig_dist(sigs[j], sigs[n - 1]))
+
+    def take(k) -> None:
+        chosen.append(k)
+        for j in range(1, n - 1):
+            if j == k or j in chosen:
+                continue
+            d = _sig_dist(sigs[j], sigs[k])
+            if d < dmin[j]:
+                dmin[j] = d
+
+    step = (n - 1) / float(target - 1)
+    # 档位就是相邻目标时刻的中点围出来的区间，不会越档。
+    have_sharp = bool(sharp) and len(sharp) == n and all(v is not None for v in sharp)
+    cores = [_sig_core(s) for s in sigs] if have_sharp else None
+
+    def pick_in(lo, hi, want_t, floor):
+        """档内选帧：先比跟已选帧拉得多开，差得不多时才比清晰度。"""
+        cands = [k for k in range(lo, hi + 1) if k not in chosen]
+        if not cands:
+            return None
+        best = max(dmin[k] for k in cands)
+        if best < floor:
+            return None
+        near = [k for k in cands if dmin[k] >= max(floor, best * _DERIVE_PICK_NEAR)]
+        if have_sharp:
+            near.sort(key=lambda k: (-sharp[k], abs(k - want_t)))
+        else:
+            near.sort(key=lambda k: (abs(k - want_t), -dmin[k]))
+        # 中心区域太像的候选只当兜底：先保证不重复，再谈清晰度。
+        fallback = None
+        for k in near:
+            if cores is not None and min(_core_dist(cores[k], cores[j]) for j in chosen) < _DERIVE_GRID_MIN_DIV:
+                if fallback is None:
+                    fallback = k
+                continue
+            return k
+        return fallback if fallback is not None else near[0]
+
+    for slot in range(1, target - 1):
+        want_t = slot * step
+        if have_sharp:
+            lo = max(1, int(math.floor(want_t - step / 2.0)))
+            hi = min(n - 2, int(math.ceil(want_t + step / 2.0)))
+        else:
+            lo, hi = 1, n - 2
+        if lo > hi:
+            lo, hi = max(1, int(round(want_t))), min(n - 2, int(round(want_t)))
+        pick = pick_in(lo, hi, want_t, thresh)
+        if pick is not None:
+            take(pick)
+    # 档位没铺满（该段全是同一张画面）：在最大时间空隙里回填，仍不够就放宽距离。
+    while len(chosen) < target:
+        chosen.sort()
+        gaps = [(b - a, a, b) for a, b in zip(chosen, chosen[1:]) if b - a > 1]
+        if not gaps:
+            break
+        gaps.sort(reverse=True)
+        placed = False
+        for _, a, b in gaps:
+            pick = pick_in(a + 1, b - 1, (a + b) // 2, thresh)
+            if pick is not None:
+                take(pick)
+                placed = True
+                break
+        if not placed:
+            thresh *= 0.8
+            if thresh < 2.0:
+                break
+    # 用户 m31018：整组里还剩看着一样的格子，就少给一格——少一格比重复一格强。
+    chosen.sort()
+    while len(chosen) > 4:
+        pair = {}
+        for i in range(len(chosen)):
+            for j in range(i + 1, len(chosen)):
+                pair[(chosen[i], chosen[j])] = _sig_dist(sigs[chosen[i]], sigs[chosen[j]])
+        cur_min = min(pair.values())
+        if cur_min >= base * _DERIVE_PICK_NEAR:
+            break
+        drop = None
+        best_min = cur_min
+        for c in chosen[1:-1]:
+            rest = [x for x in chosen if x != c]
+            mm = min(pair[(rest[i], rest[j])] for i in range(len(rest)) for j in range(i + 1, len(rest)))
+            if mm > best_min + 1e-9:
+                best_min = mm
+                drop = c
+        if drop is None:
+            break
+        chosen.remove(drop)
+    return [keys[k][0] for k in chosen]
+
+
+def _frame_sigs(im, idxs) -> list:
+    """取一组帧的 64×64 指纹；读不出来的位置给 None（调用方会退回老办法）。"""
+    out = []
+    for i in idxs:
+        try:
+            im.seek(int(i))
+            out.append(_frame_sig(im))
+        except Exception:
+            out.append(None)
+    return out
+
+def _frame_sharp(im, idxs) -> list:
+    """一组帧的清晰度：缩到 96×96 灰度后算 3×3 拉普拉斯方差，越大越清楚。
+
+    同样能过距离闸门的两帧，运动模糊的那张拼进格子就是一团糊；只在档内时间窗里
+    按清晰度排，不会为了清楚把帧拉到别的时段（用户 m30453）。读不出来的位置给
+    None，调用方退回按时间就近挑。
+    """
+    from PIL import Image, ImageFilter, ImageStat
+
+    kernel = ImageFilter.Kernel((3, 3), [0, -1, 0, -1, 4, -1, 0, -1, 0], scale=1)
+    out = []
+    for i in idxs:
+        try:
+            im.seek(int(i))
+            g = im.convert("L").resize((96, 96), Image.BILINEAR)
+            # 卷积在画布边缘会拿 0 当邻域，边框一圈假边缘必须裁掉，否则纯色图也有方差。
+            lap = g.filter(kernel).crop((4, 4, 92, 92))
+            out.append(float(ImageStat.Stat(lap).var[0]))
+        except Exception:
+            out.append(None)
+    return out
+
+
+def _grid_idxs(im, frames: int, want: int) -> list:
+    """预览与真实出图共用的选帧（用户 m28912）：先去重成关键帧，再按时间分档挑。"""
+    keys = _key_frames_scored(im, frames)
+    kidx = [i for i, _ in keys]
+    return _pick_frames(keys, want, _frame_sigs(im, kidx), _frame_sharp(im, kidx))
+
+
+def _grid_counts(im, frames: int, wants=(9, 16, 25)) -> dict:
+    """三档各能拼出多少格（用户 m08564：预览页据此隐藏跟上一档一样的格子）。
+
+    跟 _grid_idxs 走同一套选帧，只是把三档一次算完，省得前端发三次请求。
+    """
+    keys = _key_frames_scored(im, frames)
+    kidx = [i for i, _ in keys]
+    sigs = _frame_sigs(im, kidx)
+    sharp = _frame_sharp(im, kidx)
+    return {int(w): len(_pick_frames(keys, int(w), sigs, sharp)) for w in wants}
+
+
+def _sig_dist(a, b) -> float:
+    """两张指纹的平均差（0-255）。比「变了多少像素」更看重变化幅度。"""
+    from PIL import ImageChops
+
+    total = 0
+    for ch in ImageChops.difference(a, b).split():
+        hist = ch.histogram()
+        total += sum(k * hist[k] for k in range(256))
+    side = _DERIVE_KEY_SIDE
+    return total / float(3 * side * side)
+
+
+def _sig_core(sig):
+    """指纹中间 32×32 那块：去掉画面边缘的背景，比整图更接近「主体本身」。"""
+    return sig.crop((16, 16, 48, 48))
+
+
+def _core_dist(a, b) -> float:
+    """两张中心指纹的平均差（0-255）。拼图里「看着一样」多半是主体区域几乎没变。"""
+    from PIL import ImageChops
+
+    total = 0
+    for ch in ImageChops.difference(a, b).split():
+        hist = ch.histogram()
+        total += sum(k * hist[k] for k in range(256))
+    return total / float(3 * 32 * 32)
+
+
+def _thin_similar(im, idxs) -> list:
+    """拼图前再看一眼：挑出来的帧彼此几乎一样，就只留首、中、尾三格。
+
+    逐帧去重是「跟上一次保留的帧比」，慢速漂移的动图每帧都能算新关键帧；可拼到
+    一张图上，九格看着一个样。这里按挑出来的帧互相之间的平均差再收一遍，格子数
+    跟着变少——_pick_frames 本来就允许实际数量少于目标（用户 m05879 / m14811）。
+    """
+    idxs = list(idxs or [])
+    if len(idxs) <= 3:
+        return idxs
+    try:
+        sigs = []
+        for i in idxs:
+            im.seek(int(i))
+            sigs.append(_frame_sig(im))
+        total = 0.0
+        pairs = 0
+        for a in range(len(sigs)):
+            for b in range(a + 1, len(sigs)):
+                total += _sig_dist(sigs[a], sigs[b])
+                pairs += 1
+        if not pairs or total / pairs >= _DERIVE_GRID_MIN_DIV:
+            return idxs
+    except Exception:
+        return idxs
+    keep = []
+    for i in (idxs[0], idxs[len(idxs) // 2], idxs[-1]):
+        if i not in keep:
+            keep.append(i)
+    return keep
 
 
 def _auto_frame_plan(im, frames: int) -> tuple:
@@ -4750,7 +5111,9 @@ def _auto_frame_plan(im, frames: int) -> tuple:
     """
     keys = _key_frames_scored(im, frames)
     n = len(keys)
-    return n, _pick_frames(keys, min(n, _DERIVE_AUTO_MAX))
+    kidx = [i for i, _ in keys]
+    sigs = _frame_sigs(im, kidx)
+    return n, _pick_frames(keys, min(n, _DERIVE_AUTO_MAX), sigs, _frame_sharp(im, kidx))
 
 
 def _grid_cols(k: int) -> int:
@@ -4763,8 +5126,9 @@ def _grid_cols(k: int) -> int:
 def _grid_tile(k: int, tile: int) -> int:
     """拼图整体不能超过上游的像素 / 单边闸，超了就把单帧边长收小。
 
-    用户 m30656：帧数一多拼图就大，25 帧配 512 会到 2596×2596 = 674 万像素，
+    用户 m30656：帧数一多拼图就大，25 帧配 512 时是 2596×2596 = 674 万像素，
     超过 _DERIVE_PIXEL_MAX 会让整轮请求 400，所以这里按几何关系反推一个能过的边长。
+    每行下面还要留 _DERIVE_LABEL_H 的帧号带，高度按 rows*(t + 帧号带) 算。
     """
     cols = _grid_cols(k)
     rows = int(math.ceil(k / float(cols)))
@@ -4775,21 +5139,46 @@ def _grid_tile(k: int, tile: int) -> int:
         t = min(t, edge_cap)
     while t > 64:
         w = cols * t + (cols + 1) * gap
-        h = rows * t + (rows + 1) * gap
+        h = rows * (t + _DERIVE_LABEL_H) + (rows + 1) * gap
         if w * h <= _DERIVE_PIXEL_MAX:
             break
         t -= 1
     return max(64, t)
 
 
+#: 帧号字体按字号缓存，连续拼多张图时不用反复读字体文件。
+_GRID_FONT_CACHE: dict = {}
+
+
+def _grid_label_font():
+    """帧号字体：Windows 用 arialbd，缺失就退 PIL 默认字；拿不到就不画，绝不让拼图失败。"""
+    font = _GRID_FONT_CACHE.get(_DERIVE_LABEL_PX)
+    if font is not None:
+        return font
+    try:
+        from PIL import ImageFont
+
+        for path in ("C:/Windows/Fonts/arialbd.ttf",
+                     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+            if os.path.exists(path):
+                font = ImageFont.truetype(path, _DERIVE_LABEL_PX)
+                break
+        if font is None:
+            font = ImageFont.load_default()
+    except Exception:
+        font = None
+    _GRID_FONT_CACHE[_DERIVE_LABEL_PX] = font
+    return font
+
+
 def _grid_jpeg(im, frames: int, tile: int = _DERIVE_TILE, quality: int = _DERIVE_GRID_Q,
                want: int = _DERIVE_MAX_FRAMES, idxs=None) -> tuple:
     """等距抽帧拼成一张图，返回 (jpeg 字节, 列, 行, 实际帧数)。
 
-    tile / quality / want 由设置页「动图设置」给（用户 m10267 / m30656），默认 384 / 88 / 9。
+    tile / quality / want 由设置页「动图设置」给（用户 m10267 / m30656），默认 256 / 88 / 9。
     idxs 是自动档挑好的关键帧下标（用户 m13967），给了就直接用，不再等距抽。
     """
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
     if idxs:
         idxs = [max(0, min(int(frames) - 1, int(i))) for i in idxs]
@@ -4812,12 +5201,28 @@ def _grid_jpeg(im, frames: int, tile: int = _DERIVE_TILE, quality: int = _DERIVE
     cw = max(t.width for t in tiles)
     ch = max(t.height for t in tiles)
     gap = _DERIVE_GAP
-    canvas = Image.new("RGB", (cols * cw + (cols + 1) * gap, rows * ch + (rows + 1) * gap), (250, 250, 250))
+    lh = _DERIVE_LABEL_H
+    row_h = ch + lh
+    canvas = Image.new("RGB", (cols * cw + (cols + 1) * gap,
+                               rows * row_h + (rows + 1) * gap), (250, 250, 250))
+    draw = ImageDraw.Draw(canvas)
+    font = _grid_label_font()
     for i, t in enumerate(tiles):
         ry, cx = divmod(i, cols)
-        x = gap + cx * (cw + gap) + (cw - t.width) // 2
-        y = gap + ry * (ch + gap) + (ch - t.height) // 2
-        canvas.paste(t, (x, y))
+        cell_x = gap + cx * (cw + gap)
+        cell_y = gap + ry * (row_h + gap)
+        canvas.paste(t, (cell_x + (cw - t.width) // 2,
+                         cell_y + (ch - t.height) // 2))
+        label = str(int(idxs[i]))
+        if font is not None:
+            try:
+                tw = int(math.ceil(draw.textlength(label, font=font)))
+            except Exception:
+                tw = 0
+            if tw and tw <= cw - 2:
+                draw.text((cell_x + (cw - tw) // 2,
+                           cell_y + ch + (lh - _DERIVE_LABEL_PX) // 2),
+                          label, fill=(70, 70, 70), font=font)
     buf = io.BytesIO()
     canvas.save(buf, "JPEG", quality=quality, optimize=True)
     return buf.getvalue(), cols, rows, k
@@ -4999,22 +5404,27 @@ def _derive_media(rel: str, gif_mode: str = "grid", *, _noop=None, gif_opts=None
                         _DERIVE_KEYS_CACHE.clear()
                     _DERIVE_KEYS_CACHE[ck] = keys
                 keys_n = len(keys)
+                kidx = [i for i, _ in keys]
+                sigs = _frame_sigs(im, kidx)
+                sharp = _frame_sharp(im, kidx)
                 if auto:
-                    idxs = _pick_frames(keys, min(keys_n, _DERIVE_AUTO_MAX))
+                    idxs = _pick_frames(keys, min(keys_n, _DERIVE_AUTO_MAX), sigs, sharp)
                 else:
                     target = max(1, min(int(want), frames))
-                    idxs = _pick_frames(keys, target)
+                    idxs = _pick_frames(keys, target, sigs, sharp)
+                # 用户 m05879：像素变了但看着一样的帧，别占满整张拼图
+                idxs = _thin_similar(im, idxs)
                 k = len(idxs)
                 cols = _grid_cols(k)
                 rows = int(math.ceil(k / float(cols)))
                 tile = _grid_tile(k, tile)
                 if auto:
-                    # 收尾帧规则变了，老衍生图不能复用，前缀跟着换（用户 m14811）。
-                    tag = "gm%d_%d_%d" % (k, tile, quality)
+                    # 收尾帧规则或拼子版式变了，老衍生图不能复用，前缀跟着换（用户 m14811 / m09722）。
+                    tag = "gm3%d_%d_%d" % (k, tile, quality)
                 else:
-                    # 固定档换成 gl 前缀：老版本按全部帧等距抽、或按旧收尾规则拼的衍生图不能复用。
-                    tag = "gl%d_%d_%d" % (k, tile, quality)
-                note = "（动图 · 共 %d 帧，去重后 %d 个关键帧，上面是 %d 帧拼图，%d×%d，从左到右、从上到下）" % (
+                    # 固定档同理：老版本等距抽、旧收尾规则或没有帧号带的衍生图都不能复用。
+                    tag = "gl3%d_%d_%d" % (k, tile, quality)
+                note = "（动图 · 共 %d 帧，去重后 %d 个关键帧，上面是 %d 帧拼图，%d×%d，从左到右、从上到下；每格下方的小字是这一帧在原图里的帧号）" % (
                     frames, keys_n, k, cols, rows)
                 hit = _read_derived_hit(droot, digest, tag, note)
                 if hit:
@@ -5994,9 +6404,9 @@ class WindowManager:
         msgs = strip_error_messages(msgs)
         # 用户 m17492 图5/图6：出口再兜一次，老窗口里残留的通知壳不上页面。
         msgs = strip_notice_shells(msgs)
-        # v4.92（用户 m13535）：开关打开时页面也不该再画工具往返——窗口本体要到
+        # v4.92（用户 m13535）：默认开启，关掉时页面才继续画工具往返——窗口本体要到
         # 下一轮 collect 才清，这中间页面和发出去的请求会不一致。
-        if self._bool_eff("window_drop_tools", sid, False):
+        if self._bool_eff("window_drop_tools", sid, True):
             msgs, _gone_tool = drop_tool_rounds(msgs)
         # v4.03（用户 m11947）：注记就在窗口本体里，页面照着画，不再重插。
         msgs = shrink_timestamps(msgs)
@@ -6854,9 +7264,9 @@ class WindowManager:
             kept = strip_notice_shells(st.messages)
             if len(kept) != len(st.messages):
                 st.messages = kept
-        # v4.92（用户 m13535、m13870）：开关打开时，窗口里已经躺着的工具往返也一并清掉，
-        # 不必等下一轮裁切把它们挤出去（那之前每轮请求都要背着几万字符）。默认不摘。
-        drop_tools = self._bool_eff("window_drop_tools", sid, False)
+        # v4.92（用户 m13535、m13870）：默认开启，窗口里已经躺着的工具往返也一并清掉，
+        # 不必等下一轮裁切把它们挤出去（那之前每轮请求都要背着几万字符）。
+        drop_tools = self._bool_eff("window_drop_tools", sid, True)
         if drop_tools:
             kept, gone_tool = drop_tool_rounds(st.messages)
             if gone_tool:
@@ -7021,7 +7431,7 @@ class WindowManager:
         if st is None or not responses:
             return 0
         # 开关打开（丢弃工具结果）时不补，否则刚摘掉的又被插回来
-        if self._bool_eff("window_drop_tools", sid, False):
+        if self._bool_eff("window_drop_tools", sid, True):
             return 0
         have = set()
         for m in st.messages:
@@ -7393,9 +7803,9 @@ class WindowManager:
         # v4.03（用户 m11947）：决策注记已经是窗口本体里的一条真实消息
         # （commit_decision 一次性写进去），出口只做格式，不再往中间插。
         # 出口统一兜底：窗口里任何一条是 dict 都会让框架 assemble_prompt 崩
-        # v4.92（用户 m13535、m13870）：开关打开时，刚打开、这一轮还没 collect 过，
-        # 出口也得挡住，页面看到的和发出去的才是同一份。默认不挡。
-        if self._bool_eff("window_drop_tools", sid, False):
+        # v4.92（用户 m13535、m13870）：默认开启，刚打开、这一轮还没 collect 过，
+        # 出口也得挡住，页面看到的和发出去的才是同一份。
+        if self._bool_eff("window_drop_tools", sid, True):
             msgs, _gone_tool = drop_tool_rounds(msgs)
         return self._fix_tool_pairs([self._as_openai(m) for m in msgs])
 
@@ -7871,7 +8281,7 @@ class WindowManager:
     def _gif_opts(self, sid: str) -> tuple:
         """动图派生的三个可调参数（用户 m10267 / m30656 / m30982）。
 
-        单帧边长、质量、抽几帧；默认值就是原来写死的 384 / 88 / 9。
+        单帧边长、质量、抽几帧；默认值 256 / 88 / 9。
         静态图压缩不走这里，仍是 1280 / 95。
         """
         return (self._int_eff("gif_tile", sid, _DERIVE_TILE),

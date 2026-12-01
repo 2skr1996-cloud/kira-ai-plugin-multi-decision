@@ -2,15 +2,9 @@
   // 用户 m17375 第 5 条：决策记录后台预取过一次的会话，别重复预取。
   var ctxDecPrefetched = "";
 
-  function decImageFbTip(r){
-    var why = String(r.decision_images_fallback_error || "").trim();
-    var n = Number(r.decision_images_fallback_attempts) || 0;
-    return "带图那次没成功，已退回纯文字重判" +
-      (n ? "（带图试了 " + n + " 次）" : "") + (why ? "：" + why : "");
-  }
 
   // 用户 m07898：主模型失败切备用时，主模型那条真实报错以前会被备用成功的结果盖掉，
-  // 记录页只剩一个「备用」徽标，看不出为什么换。这里把它挂到徽标和理由的 tooltip 上。
+  // 记录页只剩一个「备用」徽标，看不出为什么换。这里把它并进保留的「决策理由」悬停说明。
   function decModelErrTip(r){
     var list = Array.isArray(r.model_errors) ? r.model_errors : [];
     var parts = [];
@@ -25,32 +19,30 @@
     return parts.join("；");
   }
 
-  function decisionFailTip(r){
-    var err = String(r.error || "").trim().slice(0, 300);
-    var tip = "决策没有走通" +
-      (r.decision_reply ? "，已按失败放行继续回复" : "，这一轮没有继续回复") +
-      (err ? "：" + err : "");
-    if(r.decision_images_fallback) tip += "；" + decImageFbTip(r);
-    return tip;
+  // 用户 m17383 图5：失败时把后端留下的真实原因压成一行，写进决策理由 / 回复内容。
+  function failReasonText(r){
+    if(!r || !r.failed) return "";
+    var e = r.error;
+    if(e && typeof e === "object"){
+      try { e = JSON.stringify(e); } catch(_e){ e = String(e); }
+    }
+    return String(e == null ? "" : e).replace(/\s+/g, " ").trim();
   }
 
   function decisionConcl(r){
     if(r.failed){
-      return "<span class='dcon bad' title='" + esc(decisionFailTip(r)) + "'>决策失败</span>";
+      return "<span class='dcon bad'>决策失败</span>";
     }
     if(r.decision_reply){
       // 用户 m35302：建议回复之后没等到回复请求 —— 结论照旧写「建议回复」（那确实是它判的），
       // 后面挂个红标，别让人以为这条回复成功发出去了。分不清失败还是空输出，都算失败。
       var _rs = String(r.reply_state || "");
       if(_rs === "missing"){
-        return "<span class='dcon'>建议回复</span> <span class='tag bad' title='" +
-          esc("建议回复之后，没有等到回复请求：可能没跑起来，也可能跑到一半断了。分不清是失败还是空输出，按失败算。") +
-          "'>失败</span>";
+        return "<span class='dcon'>建议回复</span> <span class='tag bad'>失败</span>";
       }
       // 跑了、但什么都没产出，这是空回复，跟出错分开写。
       if(_rs === "empty"){
-        return "<span class='dcon'>建议回复</span> <span class='tag neutral' title='" +
-          esc("这一轮回复跑完了，但没产出能发出去的内容。") + "'>空回复</span>";
+        return "<span class='dcon'>建议回复</span> <span class='tag neutral'>空回复</span>";
       }
       return "<span class='dcon'>建议回复</span>";
     }
@@ -148,6 +140,21 @@
     if(_fitPadCache && col !== undefined) _fitPadCache[col] = p;
     return p;
   }
+  // 用户 m31994：表头里的 <wbr> 会把 Range 拆成几段，getBoundingClientRect() 只回其中
+  // 一段的宽（「命中预估」量成 24，实际 48），于是那列被判「有余量」不再补给，表头只好折行。
+  // 克隆一份到不可见容器里量，拿到的才是整条表头的自然宽。
+  function _thNaturalW(th, probe){
+    var c = th.cloneNode(true);
+    c.style.whiteSpace = "nowrap";
+    c.style.width = "auto";
+    c.style.minWidth = "0";
+    c.style.maxWidth = "none";
+    c.style.display = "inline-block";
+    probe.appendChild(c);
+    var w = c.getBoundingClientRect().width;
+    probe.removeChild(c);
+    return w;
+  }
   // 每一列所有行里最宽的那条自然宽（含内边距）。量的时候给整张表挂 .measuring，
   // 让所有格子连同里面的小标签（token 格的「N 步」胶囊）都按 nowrap 排：
   // 已经折行的格子直接量出来就是格子宽，看不出「其实装不下」。
@@ -170,6 +177,17 @@
       if(hit && hit.length >= n) return hit.slice(0, n);
     }
     tbl.classList.add("measuring");
+    // 用户 m31994：表头也要算进自然宽——「思考」这类列数据只有「中」一个字，
+    // 只量数据格会把列压到 23px，表头两个汉字只好折行或溢出。
+    var ths = tbl.querySelectorAll("thead th");
+    // 表头单独量：挂个脱离流的容器（见 _thNaturalW），放进 .tbl 里让 padding / 字号照样命中。
+    var probe = null;
+    if(ths.length){
+      var host = (tbl.tagName === "TABLE") ? (tbl.parentNode || document.body) : tbl;
+      probe = document.createElement("div");
+      probe.style.cssText = "position:absolute;left:-99999px;top:0;width:auto;height:auto;visibility:hidden;pointer-events:none;";
+      host.appendChild(probe);
+    }
     for(i = 0; i < n; i++){
       var w = 0;
       for(k = 0; k < rows.length; k++){
@@ -180,8 +198,13 @@
         var m = rg.getBoundingClientRect().width + _padOf(c, i);
         if(m > w) w = m;
       }
+      if(ths[i] && probe){
+        var mh = _thNaturalW(ths[i], probe);
+        if(mh > w) w = mh;
+      }
       need[i] = w;
     }
+    if(probe && probe.parentNode) probe.parentNode.removeChild(probe);
     tbl.classList.remove("measuring");
     if(_fitNeedCache) _fitNeedCache[sig] = need.slice();
     return need;
@@ -418,26 +441,30 @@
       // 时间 / 结果 / 一格说明（决策写理由、回复写正文）/ 模型那一格。
       "<div class='tbl'><table><thead><tr><th>时间</th><th>结果</th><th class='lft'>决策<wbr>理由</th>" +
       "<th class='lft'>渠道</th>" + "<th class='lft'>决策<wbr>模型</th>" +
-      "<th class='lft' title='这一轮决策实际带的思考等级（reasoning_effort）'>推理<wbr>强度</th>" +
+      "<th class='lft'>思考</th>" +
       "<th class='lft'>防抖</th>" +
       "<th class='lft'>用时</th><th class='lft'>窗口<wbr>条数</th>" +
-      "<th class='lft' title='这一次决策调用的输入 / 输出 token'>token<wbr><span class='nw'>（入/出）</span></th>" +
+      "<th class='lft'>token<wbr><span class='nw'>（入/出）</span></th>" +
       "<th class='lft'>体积<wbr>估算</th>" +
       "<th class='lft'>命中<wbr>预估</th><th class='lft'>缓存<wbr>命中</th>" +
-      "<th class='lft' title='这一轮是怎么被叫起来的：概率类写触发概率，@ 或叫昵称写来源'>触发<wbr>类型</th></tr></thead><tbody>";
+      "<th class='lft'>触发<wbr>类型</th></tr></thead><tbody>";
     dShown.forEach(function(r){
       var why = String(r.decision_reason || "").replace(/\s+/g, " ").trim();
       // m01209 图3：决策词不再引导角色说什么，记录页也不再把「打算说」当结论展示。
       // 用户 m07898：切了备用就把主模型的真实报错一起挂在 tooltip 上。
       var fbWhy = decModelErrTip(r);
-      var tip = (why || "（模型没给理由）") + (fbWhy ? "；" + fbWhy : "");
-      var body = (why || "—");
+      // 用户 m17383 图5：失败时理由列改为失败原因；原决策理由若也有就并进悬停。
+      var failWhy = failReasonText(r);
+      var tip = failWhy
+        ? (failWhy + (why ? "；决策理由：" + why : "") + (fbWhy ? "；" + fbWhy : ""))
+        : ((why || "（模型没给理由）") + (fbWhy ? "；" + fbWhy : ""));
+      var body = failWhy || why || "—";
       // 用户 m17519：理由列改成单行省略（跟回复正文列同一套 .ell），不再按字数硬截。
       // 后端 _requests_payload 把 provider:内部 ID 翻成了真名（model_label）；
       // 老记录没有这个字段就退回原来的键。
       var mlabFull = String(r.model_label || r.decision_model || "—");
       // 用户 m16262 图5：以前这里按 26 个字硬截断再折行，长名字被切成两行。
-      // 现在整格只占一行、由 CSS 省略号截尾，这里直接把全名交给 .mn（title 里也是全名）。
+      // 现在整格只占一行、由 CSS 省略号截尾，这里直接把全名交给 .mn。
       // 用户 m00375 第 8 条：走第三方接口时决策模型只有模型名，渠道单独标在模型前面。
       var mch = String(r.model_channel || "").trim();
       var el = Number(r.decision_elapsed) || 0;
@@ -449,17 +476,14 @@
       var ifb = !!r.decision_images_fallback;
       // 用最窄的写法：这一格本来就只有「30 条」几个字，塞个大徽标会把
       // 「结论 / 理由」两列挤窄（真机 1256 宽时会挤到「要回」竖着排）。
-      // v4.65（用户 m36234）：退回纯文字时，把「带图那次」的真实报错和试了几次一起
-      // 挂到 tooltip 上——以前只有一句「没成功」，查不出是超时、上游拒图，还是没按 JSON 回。
-      var fbTip = ifb ? decImageFbTip(r) : "";
+      // v4.65（用户 m36234）：退回纯文字时只在结论旁标「回退」，不再挂悬停说明。
       // 2026-10-31（用户 m05138）：失败只写在结论列，这一格不再塞「决策失败」徽标；
       // 「看图退回」也只在决策成功时作为补充，别把两种结果混在一行。
       var itag;
       if(icnt){
-        itag = " <span class='dim' title='" + esc("这一轮请求里带了 " + icnt + " 张图（含转发实际暴露的、历史里的、待发的）" +
-            (ifb ? "，" + fbTip : "")) + "'>· 图" + icnt + "</span>";
+        itag = " <span class='dim'>· 图" + icnt + "</span>";
       }else{
-        itag = (ifb && !r.failed) ? " <span class='tag warn' title='" + esc(fbTip) + "'>回退</span>" : "";
+        itag = (ifb && !r.failed) ? " <span class='tag warn'>回退</span>" : "";
       }
       // 用户 m05124 第 8 条：决策轮也要看得到防抖——「防抖 7s + 2s」。
       var del = Number(r.decision_debounce) || 0;
@@ -469,15 +493,15 @@
       html += "<td class='res' data-label='结果'>" + decisionConcl(r) + "</td>";
       html += "<td class='lft rtxt' data-label='决策理由' title='" + esc(tip) + "'><span class='ell'>" + esc(body) + "</span></td>";
       // 用户 m15537 第 4 条：渠道单独一列（在模型列左边），模型格只留模型名。
-      // 用户 m02449：渠道列不换行，装不下就省略号截尾，全名挂在 title 上。
-      html += "<td class='chc' data-label='渠道'" + (mch ? " title='" + esc(mch) + "'" : "") + ">" +
-              (mch ? esc(mch) : "<span class='dim'>—</span>") + "</td>";
-      html += "<td class='mdl' data-label='决策模型' title='" + esc("模型：" + mlabFull) + "'>" +
+      // 用户 m02449：渠道列不换行，装不下就省略号截尾。
+      html += "<td class='chc' data-label='渠道' title='" + esc(mch) + "'>" +
+              (mch ? "<span class='chw'>" + esc(mch) + "</span>" : "<span class='dim'>—</span>") + "</td>";
+      html += "<td class='mdl' data-label='决策模型'>" +
               "<span class='mn'><span class='mnt'>" + esc(mlabFull) + "</span>" +
               (r.decision_via === "fallback" ? "<span class='tag pend'" +
-                (fbWhy ? " title='" + esc(fbWhy) + "'" : "") + ">备用</span>" : "") + "</span></td>";
+                ">备用</span>" : "") + "</span></td>";
       // 用户 m06215：模型列后面跟一格思考等级。
-      html += "<td class='eff' data-label='推理强度'>" + effortCellHtml(r.decision_effort) + "</td>";
+      html += "<td class='eff' data-label='思考'>" + effortCellHtml(r.decision_effort) + "</td>";
       // 用户 m13212：防抖单独占一列，用时列只写判定本身，读起来就是「防抖 7s + 3s」。
       html += "<td class='num' data-label='防抖'>" + (del ? fmtDur(del) : "<span class='dim'>—</span>") + "</td>";
       html += "<td class='num' data-label='用时'>" + (el ? fmtDur(el) : "<span class='dim'>—</span>") + "</td>";
@@ -495,21 +519,9 @@
       html += "<td class='num tokc' data-label='token（入/出）'>" + (tk.input
         ? "<span class='tokw'>" + tokText(tk.input) + " / " + tokText(tk.output) + "</span>"
         : "<span class='dim'>—</span>") + "</td>";
-      // v4.41（用户 m21541）：决策的体积估算以前只报文字，带图的轮次看着像没体积。
-      // 现在跟回复表同一套：文 X · 图 Y（没图就写「无图」，一眼能分清）。
-      var pb = Number(r.payload_bytes) || 0;
-      var pdec = payloadInfo(r);
-      var picnt = Number(r.image_count) || 0;
-      var pcellD;
-      if(pdec.known){
-        pcellD = "文 " + fmtBytes(r.text_payload_bytes || pb) +
-          (picnt ? " · 图 " + (pdec.partial ? "≥" : "") + fmtBytes(r.image_base64_estimated_bytes || 0)
-                 : " · <span class='dim'>无图</span>") +
-          (pdec.partial && picnt ? "（" + (r.image_unknown_count || 0) + " 张未知）" : "");
-      } else {
-        pcellD = pb ? fmtBytes(pb) : "<span class='dim'>—</span>";
-      }
-      html += "<td class='num vol' data-label='体积估算'>" + pcellD + "</td>";
+      // 用户 m32260：这一格只写总体积——文字那点体积跟图片比可以忽略，合成一个数、
+      // 按 MB 看更省地方；文 / 图明细与估算口径都挂在 title 上（volCellHtml）。
+      html += "<td class='num vol' data-label='体积估算'>" + volCellHtml(r) + "</td>";
       var est = (r.hit_estimate === null || r.hit_estimate === undefined) ? null : Number(r.hit_estimate);
       html += "<td class='num' data-label='命中预估'>" + (est === null ? "<span class='dim'>—</span>"
         : "<span class='est'>" + est.toFixed(1) + "%</span>") + "</td>";
@@ -575,21 +587,21 @@
   // 用户 m25513：上游没回报缓存、又反推不出来时，别只画一个「—」——直接写清楚是上游没给。
   // 跟「命中预估」不同：预估是我们自己算的，这一格是上游压根没给证据。
   function cacheUnreportedCell(){
-    return "<span class='dim' title='" + esc("这个渠道没回报缓存用量，也反推不出来（它报的是完整 prompt），所以这一格没有数") + "'>上游未报</span>";
+    return "<span class='dim'>上游未报</span>";
   }
   // 用户 m06215：这一轮实际带的思考等级（reasoning_effort）。设置页下拉显示的是英文原值，
-  // 这里用中文短标签，原值挂在 title 上。空串 = 跟随模型自己的设置（没传这个参数）；
+  // 这里只写中文短标签。空串 = 跟随模型自己的设置（没传这个参数）；
   // null = 这条是旧记录（当时还没存这个字段），显示「—」。
   var EFFORT_LABEL = {off: "关", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高"};
   function effortCellHtml(v){
     if(v === null || v === undefined){
-      return "<span class='dim' title='这条是旧记录，当时没存思考等级'>—</span>";
+      return "<span class='dim'>—</span>";
     }
     var raw = String(v).trim().toLowerCase();
     if(!raw){
-      return "<span class='dim' title='没设思考等级：跟随模型自己的设置（不传 reasoning_effort）'>跟随</span>";
+      return "<span class='dim'>跟随</span>";
     }
-    return "<span title='" + esc("reasoning_effort = " + raw) + "'>" + esc(EFFORT_LABEL[raw] || raw) + "</span>";
+    return esc(EFFORT_LABEL[raw] || raw);
   }
 
   // 每步明细（只给 title 用）：「1步 12.3% · 2步 45.6% · …」，超过 6 步只写前 6 步。
@@ -652,16 +664,16 @@
     html += "<div class='tbl'><table><thead><tr><th>时间</th><th>结果</th>" +
             // v4.85（用户 m10425 第 8 条）：跟决策表同一列位置放这一轮的说明——决策那边
             // 是「决策理由」，回复这边是真正发出去的正文。两张表因此都是 14 列（用户 m06215 又加了「推理强度」）。
-            "<th class='lft' title='这一轮真正发出去的文字；多条气泡用「/」连起来，太长只显示前面一段'>回复<wbr>内容</th>" +
+            "<th class='lft'>回复<wbr>内容</th>" +
             // v4.84（用户 m09179 第 10 条）：回复快照也记下这一轮用的渠道与模型。
             // 用户 m00375 第 8 条：这里的「渠道」要的是 API 渠道（供应商实例名），
-            // 不是 IM 平台；列名改成「回复模型」，机器人账号挪到 title 里。
+            // 不是 IM 平台；列名改成「回复模型」。
             "<th class='lft'>渠道</th>" +
-            "<th class='lft' title='这一轮真正发出去的模型'>回复<wbr>模型</th>" +
-            "<th class='lft' title='这一轮回复实际带的思考等级（reasoning_effort）'>推理<wbr>强度</th>" +
+            "<th class='lft'>回复<wbr>模型</th>" +
+            "<th class='lft'>思考</th>" +
             "<th class='lft'>防抖</th>" +
             "<th class='lft'>用时</th><th class='lft'>窗口<wbr>条数</th>" +
-            "<th class='lft' title='这一轮所有步骤的合计；多步（有工具调用）时会把上下文重复计一次'>token<wbr><span class='nw'>（入/出）</span></th>" +
+            "<th class='lft'>token<wbr><span class='nw'>（入/出）</span></th>" +
             "<th class='lft'>体积<wbr>估算</th>" +
             "<th class='lft'>命中<wbr>预估</th>" +
             "<th class='lft'>缓存<wbr>命中</th><th class='lft'>触发<wbr>类型</th></tr></thead><tbody>";
@@ -674,37 +686,40 @@
       html += "<td class='res' data-label='结果'>" + roundResultHtml(r) + "</td>";
       // v4.85（用户 m10425 第 8 条）：这一轮真正发出去的正文。跟决策表的理由列一样只露
       // 前面一段，完整正文挂在 title 上；老快照没有 reply_text，显示「—」。
-      var rtxt = String(r.reply_text || "").replace(/\s+/g, " ").trim();
+      // 用户 m17383 图5：失败时回复内容列改为失败原因，完整原因（和已有正文）留在 title。
+      var failWhy = failReasonText(r);
+      var rtxtFull = String(r.reply_text || "").replace(/\s+/g, " ").trim();
+      var rtxt = failWhy || rtxtFull;
       if(!rtxt){
-        html += "<td data-label='回复内容'><span class='dim' title='这条记录里没有正文：v4.85 之前的旧快照，或者这一轮没发文字'>—</span></td>";
+        html += "<td data-label='回复内容'><span class='dim'>—</span></td>";
       }else{
         // 用户 m13442 图1：正文一长就换行，把整行撑高。改成单行省略，完整正文留在 title 里。
-        html += "<td class='lft rtxt' data-label='回复内容' title='" + esc(rtxt) + "'><span class='ell'>" + esc(rtxt) + "</span></td>";
+        var rtip = failWhy ? (failWhy + (rtxtFull ? "；回复内容：" + rtxtFull : "")) : rtxt;
+        html += "<td class='lft rtxt' data-label='回复内容' title='" + esc(rtip) + "'><span class='ell'>" + esc(rtxt) + "</span></td>";
       }
       // v4.84（用户 m09179 第 10 条）：回复快照也记下这一轮用的渠道与模型。
-      // v4.84 之前写的快照没有这两个键，显示「—」并在 title 里说明，别当成「没用到模型」。
+      // v4.84 之前写的快照没有这两个键，显示「—」，别当成「没用到模型」。
       // 用户 m00375 第 8 条：这一格要的是 API 渠道（供应商实例名）+ 模型名。
       // 以前写的是 IM 平台（QQ / webchat），用户说那不是他要的渠道。
       // reply_provider 是这次新加的键，老快照没有就只显示模型名；
-      // 机器人账号仍留在 title 里，需要时鼠标一停就能看到。
       var rpv = String(r.reply_provider || "").trim();
       var rch = String(r.reply_channel || "").trim();
       var rmd = String(r.reply_model || "").trim();
       // 用户 m15537 第 4 条：渠道单独一列（在模型列左边），模型格只留模型名。
       if(!rpv && !rmd){
-        html += "<td class='chc' data-label='渠道'><span class='dim' title='这条是旧记录，当时没存渠道'>—</span></td>";
-        html += "<td class='mdl' data-label='回复模型'><span class='dim' title='这条是旧记录，当时没存模型'>—</span></td>";
+        html += "<td class='chc' data-label='渠道'><span class='dim'>—</span></td>";
+        html += "<td class='mdl' data-label='回复模型'><span class='dim'>—</span></td>";
       }else{
-        html += "<td class='chc' data-label='渠道'>" + (rpv ? esc(rpv) : "<span class='dim'>—</span>") + "</td>";
-        html += "<td class='mdl' data-label='回复模型' title='" + esc("模型：" + (rmd || "未记录")) + "'>" +
+        html += "<td class='chc' data-label='渠道' title='" + esc(rpv) + "'>" + (rpv ? "<span class='chw'>" + esc(rpv) + "</span>" : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='mdl' data-label='回复模型'>" +
                  "<span class='mn'><span class='mnt'>" + esc(rmd || "—") + "</span></span></td>";
       }
       // 用户 m06215：模型列后面跟一格思考等级。
-      html += "<td class='eff' data-label='推理强度'>" + effortCellHtml(r.reply_effort) + "</td>";
+      html += "<td class='eff' data-label='思考'>" + effortCellHtml(r.reply_effort) + "</td>";
       // 用时（用户 m10749 第 7 条）：改成「流水线总耗时」——跟 ④ 明细里那条同口径，
       // 从请求开始到请求结束（模型思考 + 工具调用都算在内），不含回复慢慢吐字那段。
       // 原来用的是 elapsed_trigger（触发 → 请求结束），把前面的防抖等待也算了进去，
-      // 于是常看到「API 才 5 秒、这里十几秒」；防抖等待现在只写在 title 里。
+      // 于是常看到「API 才 5 秒、这里十几秒」。
       // 用户 m05453：抖动 → 决策 → 回复是三段。这一段只写回复本身（请求开始到结束），
       // 抖动与决策各自单独写，别再把它们混成「防抖 12 秒」。
       var dur = (r.elapsed != null) ? r.elapsed : null;
@@ -739,8 +754,7 @@
       var rimg = Number(r.image_count) || 0;
       var rimgB = Number(r.image_base64_estimated_bytes) || 0;
       var rimgTag = rimg
-        ? " <span class='dim' title='" + esc("这一轮随请求发出 " + rimg + " 张图，base64 " + fmtBytes(rimgB) +
-            "；含转发实际暴露的、历史里的、待发的，只要是请求里真带上的都算") + "'>· 图" + rimg + "</span>"
+        ? " <span class='dim'>· 图" + rimg + "</span>"
         : "";
       html += "<td class='num' data-label='窗口条数'>" + ((wAll || wUser) ? (wAll || wUser) + " 条"
                                      : "<span class='dim'>—</span>") +
@@ -751,28 +765,15 @@
       // 上下文再发一遍，同一个字符数能算出完全不同的 token，所以这里把步数写在格子里，
       // 比率一律按「首步 input」算——那才是这一份上下文真正花掉的 token。
       var stN = Number(r.steps) || 0;
-      var tokTip = "入 / 出 是这一轮所有步骤的合计";
-      if(stN > 1) tokTip += "：这一步数下，第二步起会把前面的上下文再发一遍，所以合计会比单步大；字符只算一次请求的文本，两者不能直接比";
-      html += "<td class='num tokc' data-label='token（入/出）'" + (tokTip ? " title='" + esc(tokTip) + "'" : "") + ">" + (tk.input
+      html += "<td class='num tokc' data-label='token（入/出）'>" + (tk.input
         ? "<span class='tokw'>" + tokText(tk.input) + " / " + tokText(tk.output) +
-          (stN > 1 ? "<span class='stp' title='这一轮走了 " + stN + " 步'>" + stN + " 步</span>" : "") + "</span>"
+          (stN > 1 ? "<span class='stp'>" + stN + " 步</span>" : "") + "</span>"
         : "<span class='dim'>—</span>") + "</td>";
       // v3.63（用户 m18492）：整列「字符」删掉——跟 token 不可比，看分段字数的去请求详情。
       // v3.62（用户 m18059 第 1 条）：字符/token 整列删掉——多步轮的 token 是各步合计、字符只算一次，
       // 这个比率在多步轮上本来就没有可比性，标「1步」也还是容易被读成一整轮的数。
-      var pi = payloadInfo(r);
-      // 整格只留一行（用户 m41961）：文 14.8 KB · 图 3.95 MB。图片张数和口径说明都挂 title，
-      // 不再把「约 3.97 MB」大字单独占一行。
-      // v4.41（用户 m21541）：没图的轮次也把「无图」写出来，不然「文 19.3 KB」看不出
-      // 是「这轮真没图」还是「有图没算进体积」。
-      var rpcnt = Number(r.image_count) || 0;
-      var pcell = pi.known
-        ? "文 " + fmtBytes(r.text_payload_bytes || 0) +
-          (rpcnt ? " · 图 " + (pi.partial ? "≥" : "") + fmtBytes(r.image_base64_estimated_bytes || 0)
-                 : " · <span class='dim'>无图</span>") +
-          (pi.partial && rpcnt ? "（" + (r.image_unknown_count || 0) + " 张未知）" : "")
-        : (pi.total ? pi.label : "<span class='dim'>—</span>");
-      html += "<td class='num vol' data-label='体积估算'>" + pcell + "</td>";
+      // 用户 m32260：跟决策表同口径——格子里只写总体积，文 / 图明细挂在 title 上。
+      html += "<td class='num vol' data-label='体积估算'>" + volCellHtml(r) + "</td>";
       // 命中预估（用户 m41511）：后端按「本轮公共前缀占比」算基准，只在距上一轮
       // 超过 3 小时时打五折（离线 97 轮 MAE 10.1pp）；不再写「（字符）」也不再拿上一轮实测去平均。
       var est = (r.hit_estimate === null || r.hit_estimate === undefined) ? null : r.hit_estimate;
@@ -844,7 +845,7 @@
       // 有几条是攒着还没发出去的；以前只有把鼠标停在「窗口条数」上才看得到这个数。
       var trimPendN = Number(r.trim_pending_count) || 0;
       if(trimPendN > 0 && (r.trim_only || r.trigger_reason === "trim")){
-        rlab += " <span class='tag pend' title='" + esc("这份快照里有 " + trimPendN + " 条是攒着还没发出去的待发消息（打开快照后是带「待发」标记的那几条）") + "'>待发 " + trimPendN + "</span>";
+        rlab += " <span class='tag pend'>待发 " + trimPendN + "</span>";
       }
       html += "<td data-label='触发类型'>" + rlab + "</td></tr>";
       // v3.94：cspan 是详情加载器里的局部变量（renderCtxRounds 里取不到），
@@ -900,6 +901,14 @@
     // 用户 m11361：100 KB 起直接用 MB，少一位数字，体积估算那格才排得下一行。
     if(n < 102400) return (n / 1024).toFixed(1) + " KB";
     return (n / 1048576).toFixed(2) + " MB";
+  }
+  // 用户 m32260：体积估算格只写一个总数——文字那点体积跟图片比可以忽略，
+  // 合成一个数按 MB 看更省地方；文 / 图明细、图片张数、是否估算都保留在 title。
+  function volCellHtml(r){
+    var pi = payloadInfo(r);
+    if(!pi.known && !pi.total) return "<span class='dim'>—</span>";
+    return "<span class='volv' title='" + esc(pi.note) + "'>" +
+      (pi.partial ? "≥ " : "") + fmtBytes(pi.total) + "</span>";
   }
 
   // 时长（秒）→ 人看的短格式：运行状态、消息间隔、请求表「用时」列都用它（v3.19 统一）
@@ -1090,6 +1099,20 @@
     return h + "</div></div>";
   }
 
+  // 用户 m17729：临时注入的最后一轮提醒单独成卡，放在它之前跑完的那一步后面。
+  function traceInjectionsHtml(tr, at){
+    var rows = (tr && tr.injections) || [], h = "";
+    rows.forEach(function(inj){
+      if(Number(inj.after) !== at) return;
+      var body = String(inj.text == null ? "" : inj.text);
+      h += "<div class='tstep tinj'><div class='th'>临时注入 · 最后一轮提醒";
+      h += "<span class='tk'>" + body.length + " 字</span></div>";
+      h += "<div class='tb'><div class='lbl'>注入正文</div>";
+      h += "<div class='think mono'>" + esc(body) + "</div></div></div>";
+    });
+    return h;
+  }
+
   function traceHtml(tr, unreported){
     if(!tr || !(tr.steps || []).length) return "";
     var tot = tr.totals || {};
@@ -1100,6 +1123,7 @@
     var h = "<div class='seqh'><span class='mini' data-fold='trace'>展开</span>④ agent 轨迹";
     h += traceChips(tr, unreported) + "<span class='grow'></span></div>";
     h += "<div data-foldbody='trace' style='display:none'>";
+    h += traceInjectionsHtml(tr, 0);
     steps.forEach(function(s){
       h += "<div class='tstep'><div class='th'>第 " + (s.index || 0) + " 步";
       h += "<span class='tk'>入 " + tokText(s.input_tokens) + " · 出 " + tokText(s.output_tokens) + "</span>";
@@ -1142,6 +1166,7 @@
              esc(outTxt || s.text).replace(/\r/g, "&#13;") + "</div>";
       }
       h += "</div></div>";
+      h += traceInjectionsHtml(tr, Number(s.index || 0));
     });
     h += "</div>";
     // 不重复列“最后实际发出”；模型步骤输出不等于成功发送，实际发送另由 sent 记录。
@@ -1149,9 +1174,20 @@
   }
 
   // 原文模式：agent 执行过程压成纯文本
+  function traceInjectionRaw(tr, at){
+    var out = "";
+    ((tr && tr.injections) || []).forEach(function(inj){
+      if(Number(inj.after) !== at) return;
+      var body = String(inj.text == null ? "" : inj.text);
+      out += "  [临时注入 · 最后一轮提醒] " + body.length + " 字\n" + indent(body) + "\n\n";
+    });
+    return out;
+  }
+
   function traceRawText(tr){
     if(!tr || !(tr.steps || []).length) return "(这一轮没有轨迹记录)";
     var s = "";
+    s += traceInjectionRaw(tr, 0);
     (tr.steps || []).forEach(function(st){
       var head = "第 " + (st.index || 0) + " 步";
       var meta = "入 " + tokText(st.input_tokens) + " · 出 " + tokText(st.output_tokens);
@@ -1169,6 +1205,7 @@
       });
       if(st.text) s += "  [这一步的输出]\n" + indent(st.text) + "\n";
       s += "\n";
+      s += traceInjectionRaw(tr, Number(st.index || 0));
     });
     return s.replace(/\n+$/, "");
   }
@@ -1548,8 +1585,6 @@
       var lv = stateLvl(s);
       var cls = "stripe " + lv;
       if(sp.className !== cls) sp.className = cls;
-      var tt = stateStripeTitle(s, lv);
-      if(sp.getAttribute("title") !== tt) sp.setAttribute("title", tt);
     }
   }
   // 静默 / 休兜 的倒计时：每 1 秒只改那几颗胶囊的文字（用户 m08226 第 2 条）

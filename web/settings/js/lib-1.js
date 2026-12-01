@@ -1333,6 +1333,30 @@ var DM_SPECIAL = { trigger_probability: 1 };
   // 键 mdp_pm_fold，值按页面 kind 分组：{"reply":["pm-xxx","3"],"decision":[...],"jev":[...]}，
   // 元素是 String(module.id || index)——跟卡片折叠用的 foldKey 是同一个写法。
   var PP_FOLD_KEY = "mdp_pm_fold";
+  // 用户 m14129 第 2 条：右侧提示词快照的块也要能折叠，状态同样记在本机浏览器；键 mdp_pp_prev_fold，
+  // 值按页面 kind 分组，元素是预览块里的 id（跟左栏折叠一样，重开设置页照旧收着）。
+  var PP_PREV_FOLD_KEY = "mdp_pp_prev_fold";
+  function ppPrevFoldAll(){
+    try{
+      var raw = localStorage.getItem(PP_PREV_FOLD_KEY);
+      var data = raw ? JSON.parse(raw) : null;
+      return (data && typeof data === "object" && !Array.isArray(data)) ? data : {};
+    }catch(e){ return {}; }
+  }
+  function ppPrevFoldWrite(all){
+    try{ localStorage.setItem(PP_PREV_FOLD_KEY, JSON.stringify(all)); }catch(e){}
+  }
+  function ppPrevFoldLoad(kind){
+    var ids = ppPrevFoldAll()[kind], out = {};
+    if(Array.isArray(ids)) ids.forEach(function(id){ out[String(id)] = 1; });
+    return out;
+  }
+  function ppPrevFoldSave(s){
+    var all = ppPrevFoldAll(), ids = [];
+    Object.keys(s.prevFold || {}).forEach(function(id){ if(s.prevFold[id]) ids.push(String(id)); });
+    all[s.kind] = ids;
+    ppPrevFoldWrite(all);
+  }
   function ppFoldAll(){
     try{
       var raw = localStorage.getItem(PP_FOLD_KEY);
@@ -1378,10 +1402,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(!PP_STATES[key]) PP_STATES[key] = {
       kind:kind, sid:sid, loaded:false, loading:null, layout:null, defaultLayout:null,
       catalog:[], officialReference:null, nativeTemplates:null, referenceOpen:false,
-      toolChoices:[], toolsSelected:[],
+      toolChoices:[], toolsSelected:[], formatCheck:null,
       revision:null, inherited:false, contextSid:"", dirty:false, saving:false,
       editSeq:0, seq:0, timer:0, preview:null, previewPending:false, referencesPending:false, open:Object.create(null),
-      previewError:"", error:"", notice:"", collapsed:ppFoldLoad(kind)
+      previewError:"", error:"", notice:"", collapsed:ppFoldLoad(kind), prevFold:ppPrevFoldLoad(kind)
     };
     return PP_STATES[key];
   }
@@ -1433,6 +1457,27 @@ var DM_SPECIAL = { trigger_probability: 1 };
       c.type === "persona" || c.type === "module" ||
       (c.type === "framework" && String(c.key || "") === "tools");
   }
+  // 用户 m06935 图3：新增下拉不再列出页面上已经有的默认段；用户删掉的默认段会重新出现，方便加回。
+  // 只认新增（forAdd），来源下拉的过滤规则一点不动。
+  function ppAddUsed(s, c){
+    var st = ppState(s.kind);
+    var mods = (st && st.layout && st.layout.modules) || [];
+    if(!mods.length) return false;
+    var ck = String(c.key || ""), cl = String(c.label || "");
+    return mods.some(function(m){
+      if(!m || typeof m !== "object") return false;
+      var mt = String(m.type || ""), mk = String(m.key || ""), ml = String(m.label || "");
+      if(c.type === "framework"){
+        if(mt !== "framework") return false;
+        // 整段输出格式已经拆成 format:* 分块，不能再整段加一份。
+        if(ck === "format") return mk === "format" || mk.indexOf("format:") === 0;
+        return mk === ck;
+      }
+      if(c.type === "decision_format" || c.type === "decision_prompt") return (mt === "text" || mt === c.type) && ml === cl;
+      if(c.skeleton) return mt === "text" && ml === cl;
+      return false;
+    });
+  }
   // 用户 m04343 图5/图6：人格 / 工具 / 身份 / 实时窗 / 系统动态段在页面上各有一块固定的，
   // 换来源也换不出别的东西，来源下拉里不再列它们（新增下拉早就藏了，这次连来源一起藏）。
   function ppFixedPicker(c){
@@ -1444,9 +1489,13 @@ var DM_SPECIAL = { trigger_probability: 1 };
       (c.type === "framework" && String(c.key || "") === "tools");
   }
   function ppRef(s, module){
-    return s.catalog.filter(function(c){
+    var hit = s.catalog.filter(function(c){
       return c.type === module.type && String(c.key || "") === String(module.key || "");
     })[0] || null;
+    // 用户 m01358（A9）：输出格式的 12 个分块目录里没有条目；换来源时 lib-2 靠 ppRef 拿新标题，
+    // 不补一份合成的，换过去会留着上一块的旧名字。
+    if(!hit && String(module.type || "") === "framework") hit = ppFormatPartMeta(module.key);
+    return hit;
   }
   function ppReferenceText(s, module){
     var ref = ppRef(s, module);
@@ -1474,6 +1523,32 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var ref = ppRef(s,module);
     return !!ref && ref.available !== false && typeof ref.text === "string";
   }
+  // 用户 m01358：输出格式整段拆成 12 块，key = 'format:' + suffix，标题由后端给「输出格式 · 中文名」。
+  // 这里只给「来源」下拉补目录还没覆盖到的块，顺序跟后端 FORMAT_PART_ORDER 一致。
+  var PP_FORMAT_PARTS = [["struct", "结构"], ["text", "文本与引用"], ["img", "图片"], ["voice", "语音"],
+    ["emoji", "emoji"], ["poke", "戳一戳"], ["file", "文件"], ["forward", "转发"], ["sticker", "表情包"],
+    ["rules", "使用规则"], ["examples", "示例"], ["input", "输入消息解析"]];
+  // 用户 m01358（A9）：12 个分块目录里没有自己的条目，这里合成一份跟目录同形的——
+  // 来源下拉、换来源后改标题（lib-2 用 ppRef 查新名字）都查同一份，标题才不会留着上一块的旧名。
+  function ppFormatPartMeta(key){
+    var suffix = ppFormatPart(key);
+    for(var i = 0; i < PP_FORMAT_PARTS.length; i++){
+      if(PP_FORMAT_PARTS[i][0] === suffix){
+        // 用户 m15486（G50）：输入说明这一块不再挂「输出格式 · 」前缀。
+        var partLabel = PP_FORMAT_PARTS[i][1];
+        return {type:"framework", key:"format:" + suffix,
+                label:(suffix === "input" ? partLabel : "输出格式 · " + partLabel),
+                available:true, group:"format", suffix:"默认"};
+      }
+    }
+    return null;
+  }
+  // 用户 m15486（G49/G50）、m13081：输出格式的「结构」「文本与引用」「示例」
+  // 「输入消息解析」是固定内容，只读、不能删；输入说明的标题也不再加「输出格式 · 」前缀。
+  function ppFormatLocked(module){
+    var suffix = ppFormatPart(module && module.key);
+    return suffix === "struct" || suffix === "text" || suffix === "examples" || suffix === "input";
+  }
   function ppTypeOptions(s, module, forAdd){
     // 用户 m02159 图3：模块名和下拉必须说的是同一个名字——自写文本这块就用它自己的标题，
     // 下拉第一项写成「什么时候接（自写）」，不会莫名其妙变回「自写文本」。
@@ -1492,6 +1567,14 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 用户 m04617 图7：那一条「自写文本（自定义）」只属于「＋ 新增」下拉；
     // 某一块本来就不是文本（人格 / 工具 / 输出规则）时再列它，等于让人把这一格改成空白文本。
     var refs = [], seen = {};
+    // 用户 m13440：自写文本切成默认模板后，来源下拉里还要留一条原来的自写项，
+    // 否则只剩默认模板，切不回去。备份只用于这里，正文与标题在切走前记下。
+    var textBackup = (!forAdd && !isTextNow && module && typeof module.text_backup === "object") ? module.text_backup : null;
+    if(textBackup && typeof textBackup.content === "string" && textBackup.content){
+      refs.push({type:"text", key:"", label:String(textBackup.label || "").trim() || "自写文本",
+                 available:true, group:"custom", suffix:"自写", restoreText:true});
+      seen["text\n"] = true;
+    }
     if(forAdd || isTextNow){
       if(!forAdd && defHit){
         // 用户 m08755 第 7 条：模板下拉别重复。当前这一块本来就是某份默认模板时，
@@ -1522,9 +1605,14 @@ var DM_SPECIAL = { trigger_probability: 1 };
       if(!ppTypeAllowed(s, c.type) || seen[key]) return;
       if(forAdd && ppAddHidden(c)) return;
       if(!forAdd && ppFixedPicker(c)) return;
+      // 用户 m20154 图3：已经锁定的输出格式块（结构 / 文本与引用 / 示例 / 输入消息解析）不再进来源下拉。
+      if(!forAdd && c.type === "framework" && ppFormatLocked(c)) return;
       // 用户 m04617 图7：目录里那条「自写文本」只给「＋ 新增」用，来源下拉里不再出现；
       // 文本块自己由下面 fallback 那一条代表，名字跟标题一致。
       if(!forAdd && c.type === "text" && String(c.key || "") === "") return;
+      // 用户 m01358（A9）：输出格式已经拆成 12 块，整段那一条不能再当「这一段的来源」——
+      // 选了它等于把整段塞进一块，下次载入又会被拆开，正文会重复注入。
+      if(!forAdd && c.type === "framework" && String(c.key || "").split("#")[0] === "format") return;
       // 用户 m09506：判断规则这块的下拉别混进「动态段」模板——动态段有自己的段位，换不到这里来。
       if(c.type === "dynamic" && module.type !== "dynamic") return;
       if(c.type === "dynamic_marker" && module.type !== "dynamic") return;
@@ -1532,6 +1620,20 @@ var DM_SPECIAL = { trigger_probability: 1 };
       if(isTextNow && String(c.label || "") === headName && !(c.type === "text" && String(c.key || "") === "")) return;
       seen[key] = true; refs.push(c);
     });
+    // 用户 m01358（A9）：目录里只有整段「输出格式」那一条，12 个分块是后端按模板行拆出来的，
+    // 这里补进「来源」下拉——顺序固定，只在来源下拉补（「＋ 新增」下拉不动）；
+    // catalog 将来真带了同 key 的条目也不会重复（上面的 seen 已经记过）。
+    if(!forAdd && ppTypeAllowed(s, "framework")){
+      PP_FORMAT_PARTS.forEach(function(part){
+        var meta = ppFormatPartMeta("format:" + part[0]);
+        if(!meta) return;
+        if(ppFormatLocked(meta)) return;
+        var fkey = "framework\n" + meta.key;
+        if(seen[fkey]) return;
+        seen[fkey] = true;
+        refs.push(meta);
+      });
+    }
     var selected = JSON.stringify([module.type, String(module.key || "")]);
     if(!refs.some(function(c){ return JSON.stringify([c.type,String(c.key || "")]) === selected; })){
       // 当前这块的类型不在目录里（旧布局、或被新增下拉藏起来的固定段）：留一条同名项，
@@ -1543,6 +1645,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
         dynamic:"", framework:"默认", module:"模块"}[module.type] || "自定义");
       refs.push({type:module.type,key:module.key,label:module.label || module.type,group:"custom",suffix:sfx});
     }
+    if(forAdd){ refs = refs.filter(function(c){ return !ppAddUsed(s, c); }); }
     // 用户 m01209 图4：自己的模板一律排前面，默认模板统统排后面。
     function own(c){ return (c.group || "default") === "custom"; }
     refs = refs.filter(own).concat(refs.filter(function(c){ return !own(c); }));
@@ -1550,19 +1653,33 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 又有当前人格，它们后缀已经不同（原段 / 人格），再叠一层 tag 就变成两个括注。
     var counts = {};
     refs.forEach(function(c){ var k = String(c.label || c.type) + '\n' + c.type; counts[k] = (counts[k] || 0) + 1; });
-    return refs.map(function(c){
+    function optionHtml(c){
       var value = c.restoreDefault
         ? JSON.stringify([c.type, String(c.key || ""), "@default"])
-        : JSON.stringify([c.type, String(c.key || "")]);
+        : (c.restoreText
+          ? JSON.stringify([c.type, String(c.key || ""), "@backup"])
+          : JSON.stringify([c.type, String(c.key || "")]));
       var label = String(c.label || c.type);
       // 同一类默认模板有多条（比如好几个人格文件）时带上区分名，否则下拉里全一样。
       if(!own(c) && counts[String(c.label || c.type) + '\n' + c.type] > 1 && c.tag) label += " · " + String(c.tag);
       // 用户 m01209 图2/图4：只有真正的模板才标「默认」；身份/工具/人格/位置/
       // 自己拆的小模块各自标清是什么，下拉一眼能分。
+      // 用户 m18321 第 4 条：只在下拉里标「作者推荐」，左栏行名保持原样。
+      if(label === "强化格式遵守") label += "（作者推荐）";
       var sfxTxt = ppSuffixOf(c);
       var suffix = sfxTxt ? "（" + sfxTxt + "）" : "";
       return "<option value='" + esc(value) + "'" + (selected === value ? " selected" : "") + ">" +
         esc(label + suffix) + (c.available === false ? "（不可用）" : "") + "</option>";
+    }
+    if(!forAdd) return refs.map(optionHtml).join("");
+    // 用户 m06935 图3：新增下拉按来源分组；已经存在的默认段不再列出来。
+    var addGroups = [["自写段", []], ["默认模板", []], ["框架原段", []]];
+    refs.forEach(function(c){
+      var gi = (c.type === "text" && String(c.key || "") === "") ? 0 : (c.type === "framework" ? 2 : 1);
+      addGroups[gi][1].push(optionHtml(c));
+    });
+    return addGroups.map(function(g){
+      return g[1].length ? "<optgroup label='" + g[0] + "'>" + g[1].join("") + "</optgroup>" : "";
     }).join("");
   }
   // 用户 m28586 第 4 条：自定义模块也要出现在「＋ 新增」的下拉里，方便随时加回来。
@@ -1592,15 +1709,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
     return "<button type='button' class='pm-ico' title='" + esc(title) + "' aria-label='" + esc(title) + "'" +
       " data-pm-kind='" + s.kind + "' data-pm-action='" + action + "'" +
       (index === undefined ? "" : " data-pm-index='" + index + "'") + (disabled ? " disabled" : "") + ">" + text + "</button>";
-  }
-  // 用户第 ⑥ 条：折叠按钮带文字，一眼看得出点下去是「折叠」还是「展开」。
-  // 三个 data-pm-* 属性一个都不能少——点击委托靠 [data-pm-action] 找按钮（app.js 的 bindDecisionPage）。
-  function ppFoldBtn(s, collapsed, index){
-    var tip = collapsed ? "展开这一段" : "折叠这一段";
-    return "<button type='button' class='pm-ico pm-foldbtn" + (collapsed ? " pm-foldbtn-folded" : "") + "'" +
-      " title='" + esc(tip) + "' aria-label='" + esc(tip) + "' aria-expanded='" + (collapsed ? "false" : "true") + "'" +
-      " data-pm-kind='" + s.kind + "' data-pm-action='fold' data-pm-index='" + index + "'>" +
-      (collapsed ? "\u25B8 展开" : "\u25BE 折叠") + "</button>";
   }
   function ppSuffixOf(c){
     // 用户 m15846：下拉里的括注只留「默认 / 自定义 / 自写 / 人格 / 只读 / 工具 / 位置」这几种。
@@ -1666,18 +1774,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
   function ppToolBox(s, module, index){
     var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
     var picked = (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String);
-    // 用户 m20823：勾选名单里会留下已经不存在的工具（换插件、关插件之后），
-    // 「已选」只数这一页真能勾到的，别出现「已选 16 / 9」这种大于总数的读数。
-    var pickedOn = ppToolPicked(s), stale = ppToolStale(s);
     if(!list.length) return "<div class='pm-hint'>这个会话没有可用工具，这一段会注入空清单。</div>";
-    // 用户 m02993 图2：工具清单收进一个折叠里，跟别的模板「正文」一样要点开才看。
-    // 没勾任何工具时默认展开——不然会出现「已选 0 / 4」却找不到东西可勾。
-    // 用户 m04343 图3：清单默认折叠，要点开才看（summary 上一直写着「已选 N / M」）。
-    return "<details class='pm-tools-fold'>" +
-      "<summary class='pm-sum'><span>工具清单 " + ppTokenHtml("tools") + "</span>" +
-      "<span class='pm-tools-sum' id='pp-toolsum-" + s.kind + "'" +
-        (stale.length ? " title='另有 " + stale.length + " 个已勾的工具当前不可用：" + esc(stale.join("、")) + "'" : "") +
-        ">已选 " + pickedOn.length + " / " + list.length + "</span></summary>" +
+    // 用户 m9041 第 4 条：原来的 details / summary 整块撤掉——「工具清单」那行已经搬到标题，
+    // 这里只剩面板本体，默认收起；点标题由 app.js 切换 hidden。
+    return "<div class='pm-tools-panel' hidden>" +
       "<div class='pm-tools'><div class='pm-tools-head'>" + (s.kind === "reply"
         ? "勾哪个就把哪个写进这一段，回复链也只挂这几个工具（全不勾＝一个都不挂）。新装插件带的工具会自动勾上。"
         : "勾哪个就把哪个写进这一段，决策链也只挂这几个工具（全不勾＝一个都不挂）。新工具要自己勾。") + "</div>" +
@@ -1687,7 +1787,23 @@ var DM_SPECIAL = { trigger_probability: 1 };
         return "<label class='pm-tool" + (on ? " on" : "") + "' title='" + esc(name + "：" + String(t.description || "")) + "'><input type='checkbox' data-pm-tool='" + esc(name) + "'" +
           (on ? " checked" : "") + "><span class='pm-tool-name'>" + esc(name) + "</span>" +
           "<span class='pm-tool-desc'>" + esc(String(t.description || "")) + "</span></label>";
-      }).join("") + "</div></details>";
+      }).join("") + "</div></div>";
+  }
+
+  // 用户 m9041 第 4 条：「已选 N / M」搬到标题里；勾选后 lib-2 仍按 .pm-tools-sum 和
+  // pp-toolsum-<kind> 就地更新，class 与 id 都没有变。
+  function ppToolSumHtml(s){
+    var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
+    // 用户 m20823：勾选名单里会留下已经不存在的工具（换插件、关插件之后），
+    // 「已选」只数这一页真能勾到的，别出现「已选 16 / 9」这种大于总数的读数。
+    var picked = ppToolPicked(s), stale = ppToolStale(s);
+    // 用户 m15486（G46）：只有「已选 N / M」这一小块能点开清单，整行标题不再拦点击。
+    // 用户 m18321 第 1 条：已选与箭头合成一块按钮，整块都能点；箭头跟着转，不再只让「已选」那一小块拦点击。
+    var tip = "点击展开/收起工具列表" +
+      (stale.length ? "；另有 " + stale.length + " 个已勾的工具当前不可用：" + stale.join("、") : "");
+    return "<button type='button' class='pm-tools-btn' data-pm-tools-toggle='1' id='pp-toolsum-" + s.kind + "'" +
+      " title='" + esc(tip) + "'><span class='pm-tools-sum'>已选 " + picked.length + " / " + list.length + "</span>" +
+      "<span class='pm-tools-caret' aria-hidden='true'>\u25B8</span></button>"
   }
   // 用户 m08755 第 6 条：实时窗改成读真正的窗口内容（只读），右边下拉选哪个群组。
   // 只是「看」和「测试用」：不写进提示词，保存的布局也不含这段正文。
@@ -1746,20 +1862,43 @@ var DM_SPECIAL = { trigger_probability: 1 };
   var PP_TOKEN_OF = {identity:"identity", tools:"tools", system_memory:"memory", system_time:"time"};
   // 用户 m00431 图1：输出格式那一段里的标签清单（message_types / root_tags）也是框架在 assemble
   // 阶段按当前语言与适配器现填的，跟身份 / 工具 / 记忆 / 时间一样算动态注入，卡片上要挂占位符。
+  // 用户 m00954 / m01358：输出格式拆成 12 块后，正文仍按整段口径带 message_types 徽标。
+  function ppFormatPart(key){
+    var k = String(key || "").split("#")[0];
+    return k.indexOf("format:") === 0 ? k.slice(7) : "";
+  }
+  // 用户 m01358（A15）：左栏压成单行后，正文改到右侧预览里编辑。lib-2 用这个判断某一块能不能
+  // 在预览里直接改：只有正文存在布局里的那几种（自写文本、动态模板）。framework / persona /
+  // tools 的正文都是现给的，custom 的正文在模板库，一律只读。
+  var PP_EDITABLE_TYPES = {text:1, dynamic:1};
+  function ppEditableType(type){
+    return !!PP_EDITABLE_TYPES[String(type || "")];
+  }
   function ppTokenOf(typ, key){
     // key 可能是「format#2」（同一段被复制过），只认冒号前面那截。
-    if(String(typ || "") === "framework" && String(key || "").split("#")[0] === "format") return "message_types";
+    if(String(typ || "") === "framework"){
+      if(String(key || "").split("#")[0] === "format") return "message_types";
+      // 用户 m01358（A7）：12 块里各块现填的标签不一样，见 ppTagTokens；正文仍按整段口径带 message_types。
+      return ppFormatPart(key) ? "message_types" : "";
+    }
     return PP_TOKEN_OF[String(typ || "")] || "";
   }
   function ppTokenHtml(typ, key){
     var t = ppTokenOf(typ, key);
     return t ? "<span class='pm-token'>{{" + t + "}}</span>" : "";
   }
-  // 用户 m2618 第 1/2 条：输出格式段有两个框架现填的标签，摘要行要写明「存在2个占位符」并都列出来，
-  // 只读正文里也要能一眼看出这两个位置。花括号分开拼，源码里不出现连写的两对。
+  // 用户 m01358（A7）/ m01996：拆成 12 块以后，root_tags 只在「使用规则」那一块现填；
+  // message_types 只挂在真从 <msg> 标签清单里拆出来的那几块（文本与引用 / 图片 / 语音 / emoji /
+  // 戳一戳 / 文件 / 转发 / 表情包）——结构、示例、输入说明是正文里本来就有的字，不挂徽标。
+  // 旧布局里还没拆的整段 format 照旧两个都挂。
+  var PP_MESSAGE_PARTS = {text:1, img:1, voice:1, emoji:1, poke:1, file:1, forward:1, sticker:1};
   function ppTagTokens(typ, key){
     if(String(typ || "") !== "framework") return [];
-    return String(key || "").split("#")[0] === "format" ? ["message_types", "root_tags"] : [];
+    if(String(key || "").split("#")[0] === "format") return ["message_types", "root_tags"];
+    var part = ppFormatPart(key);
+    if(!part) return [];
+    if(PP_MESSAGE_PARTS[part]) return ["message_types"];
+    return part === "rules" ? ["root_tags"] : [];
   }
   function ppTokenSpan(name){
     var raw = "{" + "{" + String(name || "") + "}" + "}";
@@ -1772,6 +1911,20 @@ var DM_SPECIAL = { trigger_probability: 1 };
       html = html.split(esc(raw)).join("<span class='pm-token'>" + esc(raw) + "</span>");
     }
     return html;
+  }
+  // 用户 m15020 第 3 条：停用的模块不占编号，启用的模块按列表顺序连续编号。
+  // 实时窗口是位置标记，一直不显示编号，也不参与计数。
+  function ppModuleNo(s, index){
+    var list = (s && s.layout && s.layout.modules) || [];
+    var module = list[index];
+    if(!module || String(module.type || "") === "realtime_marker" || module.enabled === false) return "";
+    var n = 0;
+    for(var i = 0; i < index; i++){
+      var prev = list[i] || {};
+      if(String(prev.type || "") === "realtime_marker" || prev.enabled === false) continue;
+      n += 1;
+    }
+    return String(n + 1);
   }
   function ppModuleHtml(s, module, index){
     var typ = String(module.type || "text");
@@ -1790,6 +1943,8 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var isModule = typ === "module";
     // 用户 m20722：别的插件注入的段——自动建卡，只读、可关、位置可挪。
     var isPluginSeg = typ === "plugin_seg";
+    // 用户 m8xxx：最后一轮提醒——消息层的一段，只能改正文 / 开关，不能删、不能换来源。
+    var isFinalHint = typ === "final_hint";
     // 用户 m23037：注入在 user_prompt 里的那批（Alife 的记忆块）也建卡，但它拼在本轮
     // 消息里、不在系统提示词里——位置固定，只能开关。
     var isPluginSegUser = isPluginSeg && String(module.location || "") === "user";
@@ -1800,7 +1955,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 所以它不再算锁定段；真正锁死的只有人格 / 身份 / 工具 / 实时窗 / 系统动态段。
     // 用户 m05124 图1：「强化格式遵守」这块是锁定的（标「锁定」，没有 ✕），正文照旧能改。
     // 用户 m26048：位置也能挪了，只是不能越过实时窗口——它注入的是聊天记录末尾。
-    var locked = isPersona || isIdentity || isRealtime || isTools || isSystemDyn || isDynamic || isPlugin || isModule || isPluginSeg;
+    // 用户 m15486（G52）：动态段（强化格式遵守）不再锁定——行尾改回「删除」。
+    // 输出格式的示例 / 输入说明两块仍是固定内容，只读、不可删（G49/G50）。
+    var formatLocked = typ === "framework" && ppFormatLocked(module);
+    var locked = isPersona || isIdentity || isRealtime || isTools || isSystemDyn || isPlugin || isModule || isPluginSeg || isFinalHint || formatLocked;
     // 用户 m04343 第 3 条：动态段「不锁定也不固定」，只是位置被钉在实时窗口下面、
     // 系统动态段上面——所以它不留删除键，也不挂锁标，只把 ↑↓ 变灰。
     // 用户 m04617 图3：只有实时窗是「固定」（位置钉死），别的都只是「锁定」（不能随便删）。
@@ -1816,16 +1974,13 @@ var DM_SPECIAL = { trigger_probability: 1 };
       : isPluginSegUser ? "插件注入：这一段拼在本轮消息里（不在系统提示词），位置固定；不能删，只能关。"
       : isPluginSeg ? "插件注入：正文由别的插件在请求时现给，这里只决定它放在哪；不能删。"
       : isPluginCtx ? "记忆插件 · 本轮上下文：每轮现算，这里只决定它放在哪；不能删。"
+      : formatLocked ? "这一段是输出格式的固定内容（结构 / 文本与引用 / 示例 / 输入说明），只读，不能删。"
       : "系统动态段是框架自己拼在 system 末尾的那些动态内容，只标位置，不能删。";
-    // 用户 m02993 图1：实时窗口与动态段标的是「位置」，位置由框架钉死（系统提示词下面、最后一段），
-    // 所以上下移一律禁用，只留启用/停用。用户 m25796：记忆段 / 时间段不再跟着钉死——
-    // 它们只是「锁定」（不能删、不能改），位置可以挪。
-    // 用户 m04617 图8：动态段能上下挪（默认还是排在实时窗下面、系统动态段上面）。
-    // 用户 m26048：「强化格式遵守」也不再钉死位置，只剩实时窗口是固定的。
-    var fixedPos = isRealtime || isPluginSegUser;
+    // 用户 m01358：左栏每行的整行上下移按钮与移动按钮容器整个撤掉，位置不再在左栏提供按键；
+    // 锁定 / 复制 / 删除改放进 .pm-end 里的 .pm-acts。
     // 用户 m27528 第 5 条：角色扮演（人格）这一段锁死——只能看，不能在这儿改，
     // 换人设请用右上角的下拉。以前它能改，一改就悄悄复制成一份「我的副本」。
-    var ro = isIdentity || isSystemDyn || isPersona || isPlugin || isModule || isPluginSeg;
+    var ro = isIdentity || isSystemDyn || isPersona || isPlugin || isModule || isPluginSeg || isFinalHint;
     // 用户 m04617 图6：选了人格以后，卡片上的字数得跟真正注入的那一段一致，
     // 不能再显示目录里那份预览（60 字的空骨架），否则看着像「选了反而没注入」。
     // 用户 m05691：动态段默认不含正文（跟着默认模板走），字数与正文都按真正注入的那段显示。
@@ -1833,9 +1988,12 @@ var DM_SPECIAL = { trigger_probability: 1 };
       : isSystemTime ? ppRenderedPart(s, "system_time")
       : isSystemDyn ? ppRenderedPart(s, "system_dynamic")
       : isPersona ? ppRenderedPart(s, "persona")
+      // 用户 m05290 图4：工具段的字数要等于真正注入的工具说明正文——预览里抓得到就用它，抓不到再退回目录原文。
+      : isTools ? ppRenderedPart(s, "tools")
       : isModule ? ppRenderedPart(s, module.key)
       : isPluginSeg ? ppRenderedPart(s, module.key)
       : isPlugin ? ppRenderedPart(s, typ)
+      : (typ === "framework" && ppFormatPart(module.key)) ? ppRenderedPart(s, module.key)
       : isDynamic ? ppRenderedPart(s, "dynamic") : null;
     // 用户 m14457 图1：停用的模块以前照样把整段正文铺在卡上（只是变淡），
     // 看着像「关了右边预览还留着」——那其实是左边卡片。停用就明说，不再铺全文。
@@ -1850,11 +2008,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 用户 m2450：身份 / 人格 / 工具 / 记忆 / 时间这几段是插件自己填的，卡片里只显示占位符，
     // 不再把整段真实内容铺出来。字数仍按真实注入的那段算，右边预览照旧是完整内容。
     var realBody = body;
-    var token = ppTokenOf(typ, module.key);
     var tagTokens = ppTagTokens(typ, module.key);
-    var tokenOn = !!(token && String(realBody || "").trim());
-    // 用户 m00431：框架原段（输出格式）的正文就是模板本身，不能换成占位符——只在摘要行挂标签。
-    if(tokenOn && typ !== "framework"){ body = "{{" + token + "}}"; }
     // 2026-11-18（J，用户 m12261）：标题后面那个橙色「自定义」小标撤掉——来源下拉已经写了「（自定义）」。
     // 用户 m03879 图3/图7：不会变的那些段标题不需要改，描述直接写在标题右边就够了。
     var editableTitle = (typ === "text" || typ === "custom");
@@ -1862,17 +2016,21 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 实时窗那句「只标位置 · 不注入」搬进正文区右边，跟可编辑框同一行。
     var headDesc = isPersona ? (module.key ? ("人格：" + String(module.key))
         : ((s.kind === "reply") ? "空人格 · 用框架原文" : "空人格 · 不注入"))
-      : (isTools ? "勾选注入"
+      // 用户 m9041 第 4 条：工具段标题已经是「工具清单」，原来那句「勾选注入」不再写。
+      : (isTools ? ""
         // 用户 m10962 第 1 条：动态段标题右边那句「拼在聊天记录最后」也去掉，位置标签已经说明清楚。
         : (isDynamic ? ""
-          : (isModule ? "模块现给"
-            : (isPluginSegUser ? "插件现给 · 本轮消息"
-            : (isPluginSeg ? "插件现给"
-            : (isPlugin ? (isPluginMem ? "插件现给" : "每轮现算")
-              : (typ === "framework" ? "原段" : (typ === "custom" ? "自定义" : ""))))))));
+          : (isFinalHint ? "消息层"
+            : (isModule ? "模块现给"
+            : (isPluginSegUser ? "插件注入"
+            : (isPluginSeg ? "插件注入"
+            : (isPlugin ? (isPluginMem ? "插件注入" : "每轮现算")
+              : (typ === "framework" ? "原段" : (typ === "custom" ? "自定义" : "")))))))));
     // 用户 m04343 第 4 条：框架原段（系统模板）也挂「系统段」标签，跟系统动态段一个样。
     var isSysSeg = isSystemDyn || isIdentity || isTools || typ === "framework" || isPluginMem;
-    var posLabel = isRealtime ? "实时窗" : (isModule ? "模块段" : ((isPlugin || isPluginSeg) ? "插件段" : (isSysSeg ? "系统段" : (isDynamic ? "动态段" : ""))));
+    // 用户 m9041 第 2 条：实时窗 / 动态段 / 插件段的位置文字标识都撤掉（系统段本来就不显示），
+    // 只有还需要说明的「模块段」保留；字符数、锁定文字、按钮一律不动。
+    var posLabel = isModule ? "模块段" : "";
     var posCls = isRealtime ? "pm-pos-rt" : ((isPlugin || isModule || isPluginSeg) ? "pm-pos-plugin" : (isSysSeg ? "pm-pos-sys" : "pm-pos-dyn"));
     var source, note = ref && ref.note ? String(ref.note) : "";
     if(isPersona){
@@ -1899,6 +2057,8 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }else if(isPlugin){
       source = isPluginMem ? "记忆插件注入：正文由插件在请求时现给，这里只决定它放在哪"
         : "记忆插件 · 本轮上下文：每轮现算，这里只决定它放在哪";
+    }else if(isFinalHint){
+      source = "只在最后一步发给模型：替换框架自带的收尾提示，不进系统提示词";
     }else if(isModule){
       source = "模块段：正文由注册的模块现给，这里只决定它放在哪";
     }else if(isDynamic){
@@ -1908,15 +2068,8 @@ var DM_SPECIAL = { trigger_probability: 1 };
         : (typ === "custom" ? "自定义模板：保存的固定文本"
           : (ref ? String(ref.source || "引用当前原文") : "目录中没有此引用"));
     }
-    var chars = String(realBody ? realBody.length : 0);
-    // 用户 m23323 图3：系统段「不允许往下」——排在实时窗口上面那一条的下移键直接禁掉。
-    var nextType = (index + 1 < s.layout.modules.length) ? String((s.layout.modules[index + 1] || {}).type || "") : "";
-    var nextIsRt = nextType === "realtime_marker";
-    var open = !!(s.open && s.open[index]);
-    // 用户 m09986 第 8 条：每张卡都能折叠，折叠后只留第一行（标题那行）。
-    // 折叠只是看的时候收起来，不影响保存的布局，也不改启用状态。
-    var foldKey = String(module.id || index);
-    var collapsed = !!(s.collapsed && s.collapsed[foldKey]);
+    // 用户 m11500：占位符与「正文 均拆分自占位符」说明都只放在右侧预览块标题行，左栏不再显示。
+    // 用户 m01358（A15）：左栏每块只留一行，折叠与正文区整个撤掉——正文改到右侧预览里编辑。
     var tip = source + (note ? " · " + note : "");
     var foot = "";
     if(isPersona){
@@ -1926,36 +2079,33 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }
     // 来源下拉：只有还能换内容的段才给（人格 / 框架原段 / 自写）；位置段与身份段没得选。
     // 用户 m04617 图8：动态段也要有下拉——它本身就是一段模板，能换成别的写法。
-    var hasSelect = !(isIdentity || isTools || isRealtime || isSystemDyn || isPlugin || isModule || isPluginSeg);
+    var hasSelect = !(isIdentity || isTools || isRealtime || isSystemDyn || isPlugin || isModule || isPluginSeg || isFinalHint || formatLocked);
+    // 用户 m06935 图2：「原段」不再挤在标题后面，改到整行最右、字数右边。
+    var descAtEnd = (headDesc === "原段" && !hasSelect && !isPlugin && !isPluginSeg);
     // 用户 m28586 第 3 条：右边那个「编辑（存成我的模板）」按钮撤掉。规则就一句话——
     // 直接在下面的正文框里改字，改完自动复制一份存进模板库（名字变成「原名·复制（自写）」），
     // 默认模板一个字都不动。这里只剩「自定义模板」那块去模板库改正文的入口。
     var convert = (typ === "custom" && module.key) ? ppButton(s,"edit_tpl","改这个模板",index,false) : "";
-    // 用户 m20722：插件注入段这轮没抓到正文时，卡片退回上一次抓到的文字（或者干脆还没有），
-    // 得明说一句，不然空着像坏了。
+    // 用户 m20722：插件注入段这轮没抓到正文时，卡片得明说一句，不然空着像坏了。
+    // 用户 m01358：两条「插件未回传正文」提示（默认模板版 / 上次抓取版）撤掉，其余提示保留。
+    // 用户 m9041 第 1 条：插件段那句「这一段注入在本轮消息里…」撤掉，这一行只剩标题 / 描述 / 字数。
     var noteText = isPersona ? ""
-      : (note || (isPlugin && rendered && rendered.sample_only
-          ? "插件这轮没回传正文，下面显示的是默认模板（不会注入）。" : "")
-        || (isPluginSeg && rendered && rendered.sample_only
-          ? "插件这轮没回传正文，下面显示的是上一次抓到的文字（不会注入）。" : "")
+      : (note
         || (isPluginSeg && !rendered
           ? "还没抓到正文：等这个插件下一次发请求时就会显示。" : "")
-        || (isPluginSegUser
-          ? "这一段注入在本轮消息里，不在系统提示词；关掉就从这一轮消息里摘掉。" : "")
-        || ((!custom && !isTools && !isPlugin && !isModule && !isPluginSeg && (!ref || ref.available === false)) ? "这个引用现在没内容，预览会给警告。" : ""));
-    // 用户 m09986 第 1 条：插件注入段原来「说明」和「正文 N 字符」各占一行，太占地方——
-    // 说明并进下面那行摘要里，卡片少一行。
-    var sumNote = isPluginSeg ? noteText : "";
-    if(sumNote) noteText = "";
+        || "");
     // 用户 m04343 第 4 条：来源下拉搬到标题右边同一行（标题照旧能改名）；下面那行只留说明和按钮。
     var picker = hasSelect
       ? "<select class='dipt pm-src' aria-label='模块来源' title='换这一段用哪个模板' data-pm-field='type'" +
         " data-pm-index='" + index + "'>" +
         (isPersona ? ppPersonaOptions(s, module) : ppTypeOptions(s, module)) + "</select>"
       : "";
+    // 用户 m15486（G47）：实时窗的下拉跟普通行同列；条数 / 字数 / 刷新放在下拉左侧。
     var rtPick = rtLive
-      ? "<span class='pm-rtpick'><label>读取</label><select class='dipt' data-rt-sid='1' aria-label='选择读取哪个群组的实时窗'>" +
-        ppRtOptions(s) + "</select><span class='pm-rtinfo'>" + esc(String(s.rtInfo || "")) + "</span>" +
+      ? "<select class='dipt pm-src' data-rt-sid='1' aria-label='选择读取哪个群组的实时窗'>" + ppRtOptions(s) + "</select>"
+      : "";
+    var rtMeta = rtLive
+      ? "<span class='pm-rtmeta'><span class='pm-rtinfo'>" + esc(String(s.rtInfo || "")) + "</span>" +
         "<button type='button' class='dmini' data-rt-reload='1'>刷新</button></span>"
       : "";
     var metaHtml = (noteText || convert)
@@ -1964,84 +2114,66 @@ var DM_SPECIAL = { trigger_probability: 1 };
         (convert ? "<span class='pm-convert'>" + convert + "</span>" : "") + "</div>"
       : "";
     var modNoticeHtml = ppModNoticeHtml(s, module, index);
-    return "<section class='pm-module" + (locked ? " pm-locked" : "") + (isRealtime ? " pm-realtime" : "") +
-      (isDynamic ? " pm-dynamic-mod" : "") + (isSystemDyn ? " pm-sysdyn" : "") + ((isPlugin || isPluginSeg) ? " pm-plugin" : "") + (collapsed ? " pm-collapsed" : "") +
+    // 用户 m01358：系统段（isSysSeg）不再渲染「系统段」位置标签，改给整行挂 pm-sys 类。
+    return "<section class='pm-module" + (locked ? " pm-locked" : "") + (isPersona ? " pm-persona" : "") + (isRealtime ? " pm-realtime" : "") +
+      (isDynamic ? " pm-dynamic-mod" : "") + (isSystemDyn ? " pm-sysdyn" : "") +
+      // 用户 m9041 第 5 条：时间段明明是动态段，别跟着系统段涂绿——单独挂 pm-dynseg 交给样式覆盖。
+      (isSystemTime ? " pm-dynseg" : "") +
+      // 用户 m9041 第 7 条：用户自己写的正文段挂 pm-custom，跟默认段在颜色上分开。
+      ((typ === "text" || typ === "custom") ? " pm-custom" : "") +
+      ((isPlugin || isPluginSeg) ? " pm-plugin" : "") +
+      (isSysSeg ? " pm-sys" : "") +
       "' data-pm-module='" + index + "'>" +
-      "<div class='pm-module-head'><span class='pm-idx'>" + (index + 1) + "</span>" +
-        "<label class='pm-enabled'><input type='checkbox' data-pm-field='enabled' data-pm-index='" + index + "'" +
-        (module.enabled !== false ? " checked" : "") + ">启用</label>" +
+      "<div class='pm-module-head'><span class='pm-idx" + (isRealtime ? " pm-idx-static" : "") + "'" + (isRealtime ? "" : " title='按住拖动排序'") + ">" + (isRealtime ? "" : "<span class='pm-grip' aria-hidden='true'>⠿</span>") + "<span class='pm-num'>" + ppModuleNo(s, index) + "</span></span>" +
+        // 用户 m05290 图1/图4：行首 ⠿ + 编号是「按住可拖」的暗示，编号紧挨启用勾选框。
+        // 「启用」两个字撤掉，普通行只留勾选框；实时窗永远开着，勾选框按选中 + 锁定输出，不能改。
+        (isRealtime
+          ? "<label class='pm-rtcheck' title='实时窗口始终启用（锁定）'><input type='checkbox' checked disabled aria-label='实时窗口始终启用（锁定）'></label>"
+          : "<label class='pm-enabled' title='启用这一段'><input type='checkbox' data-pm-field='enabled' data-pm-index='" + index + "'" +
+            (module.enabled !== false ? " checked" : "") + " aria-label='启用这一段'></label>") +
         "<div class='pm-head-main'>" +
-        (editableTitle
-          ? "<input class='pm-label' aria-label='模块名称' data-pm-field='label' data-pm-index='" + index + "'" +
-            " value='" + esc(module.label || "") + "'>"
-          : "<span class='pm-title' title='" + esc(module.label || "") + "'>" + esc(module.label || "") + "</span>" +
-            ((headDesc && !hasSelect) ? "<span class='pm-desc' title='" + esc(headDesc) + "'>" + esc(headDesc) + "</span>" : "")) +
+        (isTools
+          // 用户 m9041 第 4 条：工具段直接用「工具清单」当名字，后面跟 {{tools}} 与「已选 N / M」；
+          // 点这一行就能展开 / 收起下面的勾选面板（app.js 按 data-pm-tools-toggle 处理）。
+          ? "<span class='pm-title pm-tools-title'>工具清单 " +
+            ppTokenHtml("tools") + "</span>" +
+            ppToolSumHtml(s)
+          : (editableTitle
+            ? "<input class='pm-label' size='1' aria-label='模块名称' data-pm-field='label' data-pm-index='" + index + "'" +
+              " value='" + esc(module.label || "") + "'><span class='pm-pen' title='这个标题可以改'>🖊</span>"
+            : "<span class='pm-title' title='" + esc(module.label || "") + "'>" + esc(module.label || "") + "</span>" +
+              // 用户 m08763：人格行的「不可修改 · 读取自人设」挪到右侧对应块的标题栏，左栏不再重复。
+              ((headDesc && !hasSelect && !isPlugin && !isPluginSeg && !descAtEnd) ? "<span class='pm-desc' title='" + esc(headDesc) + "'>" + esc(headDesc) + "</span>" : ""))) +
+        // 用户 m15486（G48）：插件注入的字数放在「插件现给」左边，整组靠右；「· 本轮消息」撤掉。
+        ((isPlugin || isPluginSeg)
+          ? "<span class='pm-plugin-meta'><span class='pm-desc pm-plugin-desc'>" + (isPluginCtx ? "每轮现算" : "插件注入") + "</span></span>"
+          : "") +
+        (rtLive ? rtMeta : "") +
         "</div>" +
         // 用户 m05124 第 1 条：下拉列只在真有「模块来源」可选时占位；身份 / 工具 / 实时窗 /
         // 动态段 这些钉死来源的段，那一格留给标题和描述，别空一块把字挤成「勾选…」。
-        (rtLive ? "<div class='pm-pick pm-pick-rt'>" + rtPick + "</div>"
-                : (picker ? "<div class='pm-pick'>" + picker + "</div>" : "")) +
+        // 用户 m01358：来源下拉外层保留 pm-pick，再加 pm-pick-short（新样式按它限宽 96px）。
+        (rtLive ? "<div class='pm-pick pm-pick-short'>" + rtPick + "</div>"
+                : (picker ? "<div class='pm-pick pm-pick-short'>" + picker + "</div>" : "")) +
         "<div class='pm-end'>" +
-        (posLabel ? "<span class='pm-pos " + posCls + "' title='这一段注入在框架钉好的位置上'>" + posLabel + "</span>"
-                  : "<span class='pm-pos pm-pos-none'>·</span>") +
-        "<span class='pm-chars' title='正文 " + esc(chars) + " 字符'>" + esc(chars) + " 字</span>" +
-        "<div class='pm-move'>" + ppFoldBtn(s, collapsed, index) + ppIcon(s,"up","\u2191","上移",index,
-          fixedPos || index === 0 ||
-          ((isDynamic || isPluginCtx) && index > 0 && String((s.layout.modules[index - 1] || {}).type || "") === "realtime_marker")) +
-        ppIcon(s,"down","\u2193","下移",index,fixedPos || nextIsRt || index === s.layout.modules.length - 1) + (locked
+        // 用户 m01358：系统段不显示位置文字（「系统段」撤掉），靠 section 的 pm-sys 区分；用户 m05290（A52）保留一个空的位置槽，所有行的来源下拉才能对齐。
+        (isSysSeg ? "<span class='pm-slot' aria-hidden='true'></span>"
+          : (posLabel ? "<span class='pm-pos " + posCls + "' title='这一段注入在框架钉好的位置上'>" + posLabel + "</span>"
+            : "<span class='pm-pos pm-pos-none'>·</span>")) +
+        (descAtEnd ? "<span class='pm-desc pm-desc-end' title='" + esc(headDesc) + "'>" + esc(headDesc) + "</span>" : "") +
+        // 用户 m01358：整行上下移按钮与移动按钮容器撤掉；锁定 / 删除收进 .pm-acts。
+        // 用户 m05290 图1：未锁定的行不再给 ✕ / ⧉ 图标，只留一个「删除」文字按钮。
+        "<span class='pm-acts'>" + (locked
           ? (lockText ? "<span class='pm-lock' title='" + esc(lockTip) + "'>" + lockText + "</span>" : "")
-          : ppIcon(s,"remove","\u2715","删除",index) + ppIcon(s,"dup","\u29c9","复制一段出来",index)) + "</div></div></div>" +
+          : "<button type='button' class='pm-lock pm-remove' title='删除这一段' data-pm-kind='" + s.kind +
+            "' data-pm-action='remove' data-pm-index='" + index + "'>删除</button>") +
+        "</span></div></div>" +
       modNoticeHtml +
       metaHtml +
-      (isTools ? ppToolBox(s, module, index) :
-      "<details class='pm-body'" + (open ? " open" : "") + " data-pm-open='" + index + "'>" +
-        "<summary class='pm-sum'>" + (isPersona ? "人格正文 " : "正文 ") +
-        (tagTokens.length
-          ? "存在" + tagTokens.length + "个占位符 · " + tagTokens.map(ppTokenSpan).join(" ") + " · "
-          : (tokenOn ? ppTokenSpan(token) + " · " : "")) + esc(chars) + " 字符" +
-        // 用户 m10866：动态段那句「拼在聊天记录最后」删掉，位置标签已经说明清楚。
-        (isDynamic ? "（动态段 · 可编辑）"
-          : (isRealtime ? "（真实实时窗 · 只读）"
-            : (isPluginSegUser ? "（插件注入 · 只读，位置固定）"
-            : (isPluginSeg ? "（插件注入 · 只读，位置可挪）"
-            : (isPlugin ? "（插件注入 · 只读，位置可挪）"
-              : (custom ? "（可编辑）" : (isPersona ? "（只读 · 换人设请用右上角的下拉）"
-                : (ro ? "（框架自动填写，只能看不能改）" : "（引用原文，只读）")))))))) +
-        // 用户 m09986 第 1 条：说明并进摘要行后，来源说明（tip）挂到这一行的 title 上，别丢。
-        (sumNote ? "<span class='pm-sum-note' title='" + esc(tip) + "'>" + esc(sumNote) + "</span>" : "") + "</summary>" +
-        "<div class='pm-body-row'>" +
-        // 用户 m2618 第 2 条：输出格式段只读，正文里那两个占位符要能看出来——textarea 上不了色，
-        // 这一段换成 pre，把两个 token 包成小标签高亮。
-        (tagTokens.length
-          ? "<pre class='pm-pre' aria-label='输出格式（只读）'>" + ppTagBodyHtml(body, tagTokens) + "</pre>"
-          : (
-        // 用户 m23323 图3：<textarea> 后面紧跟的第一个换行会被 HTML 解析吃掉，
-        // 正文以空行开头时回填一次就少一行、越编辑越少。这里先自己补一个换行。
-        "<textarea class='darea pm-content' rows='5' aria-label='" +
-        (custom ? "模块文本"
-          : (isPersona ? "人格正文（只读）"
-            : (isIdentity ? "你的身份（只读）"
-              : (isSystemMem ? "记忆段（只读）"
-                : (isSystemTime ? "时间段（只读）"
-                  : (isSystemDyn ? "系统动态段（只读）"
-                    : (isRealtime ? "实时窗口说明"
-                      : (isPluginSeg ? "插件注入（只读）"
-                      : (isPlugin ? (isPluginMem ? "记忆插件注入（只读）" : "记忆插件 · 本轮上下文（只读）")
-                        : "改这里会自动存成你自己的模板"))))))))) +
-        "' data-pm-field='content' data-pm-index='" + index + "'" +
-        (rtLive ? " readonly" : (custom || isRealtime || isDynamic ? "" : (ro ? " readonly" : " data-pm-promote='1'"))) + ">\n" + esc(body) + "</textarea>")) +
-        // 用户 m05124 图1：这句「只标位置」挪到上面第二行（正文摘要）去了，正文行里不再重复。
-        "</div>" +
-        (isRealtime ? (rtLive
-          ? ("<div class='pm-hint'>这里显示的是框架里那个会话的真实窗口内容，只读：上面的「读取」可以换会话。" +
-            "测试窗只留「用户发的纯文字」，bot 自己的话、工具往返、图片都过滤掉了，只取最近 10 条。" +
-            (s.kind === "jev" ? "点下面的「测试」就用它跑一次 JEV 判断。" : "点下面的「测试」用的也是它。") +
-            "它不会写进提示词，保存的布局里也没有这段正文。</div>")
-          : "<div class='pm-hint'>这段只是给模型标出「聊天记录长这样、放在这里」，不会当成指令执行；想更像真记录就往下多写两行。</div>") : "") +
-        (isPersona ? "<div class='pm-hint'>人格正文只能看不能改：要动人设，去人设文件里改，或者用右上角的下拉换一份。在这里敲字不会被存下来。</div>" : "") +
-        (!custom && !ro && !isRealtime ? "<div class='pm-hint'>直接在这里改：改完自动存成一份「" + esc(String(module.label || "这一段")) +
-          "·复制（自写）」，算你自己的；默认模板不会被改。</div>" : "") +
-        foot + "</details>") +
+      // 用户 m01358（A15）：正文区整块搬去右侧预览，左栏每块只剩上面那一行。
+      // 工具段下面的勾选清单是控件、不是正文（别处没有勾工具的地方），留着。
+      (isTools ? ppToolBox(s, module, index) : "") +
+      foot +
 
       (!custom && !isPersona && !isTools && ref && ref.available === false && !body && ref.template ?
         "<details class='pseg pm-reference'><summary><span class='psn'>未渲染的引用模板（只读参考）</span></summary>" +

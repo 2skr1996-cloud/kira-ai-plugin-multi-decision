@@ -1144,7 +1144,7 @@
   function gifFramesDesc(k, tile){
     var t = parseInt(tile, 10);
     if(!isFinite(t) || t <= 0) t = parseInt((configCache || {}).gif_tile, 10);
-    if(!isFinite(t) || t <= 0) t = 384;
+    if(!isFinite(t) || t <= 0) t = 256;
     if(k === 0){
       // 用户 m13967：自动档按动图内容去重后自己决定拼几格，这里只报上限。
       // 用户 m15110：说明压成一行，别在右栏折成两行。
@@ -1166,7 +1166,7 @@
   function gifTokenDesc(k, tile, q){
     var t = parseInt(tile, 10);
     if(!isFinite(t) || t <= 0) t = parseInt((configCache || {}).gif_tile, 10);
-    if(!isFinite(t) || t <= 0) t = 384;
+    if(!isFinite(t) || t <= 0) t = 256;
     var qq = parseInt(q, 10);
     if(!isFinite(qq) || qq <= 0 || qq > 100) qq = gifQualityNow();
     if(k === 0){
@@ -1192,8 +1192,10 @@
   // 用户 m04711：这一行也当成正常选项行——挂 .setrow，跟别的行同高、同样有悬停高亮；
   // 它成了组里最后一个 .setrow，上一行「动图质量」的 border-bottom 正好当分割线。
   function gifFramesNoteHtml(){
+    // 用户 m24259（G21）：「消耗预估」后面加「效果预览」，点开就是下面这块面板。
     return "<div class='setrow inline'><div class='nm'>消耗预估</div>" +
-      "<div class='ds' data-giftokendesc='1'>" + esc(gifTokenDesc(gifFramesNow())) + "</div></div>";
+      "<div class='ds' data-giftokendesc='1'>" + esc(gifTokenDesc(gifFramesNow())) + "</div>" +
+      "<div class='ctl'><button type='button' class='mini' data-gifpv-toggle>效果预览</button></div></div>";
   }
   // 用户 m15110：质量改了要能当场重算 token 预估，所以允许把新质量直接传进来
   // （change 事件里 configCache 还没更新，读它只会拿到旧值）。
@@ -1204,18 +1206,20 @@
     var el2 = document.querySelector("#settings [data-giftokendesc]");
     if(el2) el2.textContent = gifTokenDesc(k, tile, q);
   }
-  // 用户 m31535：单帧边长改成几个性价比档位——256 省 token、320 偏省、384 均衡、512 高质量。
+  // 用户 m31535 / m07588：单帧边长做成性价比档位——160 最省、192 很省、256 默认、320 偏省、384 细节最多。
+  // 用户 m09722：砍掉 512 这一档，384 做顶档（384 已经很够看，512 几乎没人用）。
   // 边长只是上限：超了才缩，没超就按原样拆；合成超过 600 万像素时后端会自动降级，
-  // 降级值不一定落在档位里（比如 25 帧配 512 会降到 482），说明里会写出来。
+  // 降级值不一定落在档位里，说明里会写出来。
   var GIF_TILES = [
-    { v: 256, t: "256", d: "每帧最长边 256 像素，最省 token，细节最少。" },
+    { v: 160, t: "160", d: "每帧最长边 160 像素，最省 token，脸会变软。" },
+    { v: 192, t: "192", d: "每帧最长边 192 像素，很省 token，25 格仍清楚。" },
+    { v: 256, t: "256", d: "每帧最长边 256 像素，默认，省 token 且细节够看。" },
     { v: 320, t: "320", d: "每帧最长边 320 像素，偏省 token。" },
-    { v: 384, t: "384", d: "每帧最长边 384 像素，均衡，默认。" },
-    { v: 512, t: "512", d: "每帧最长边 512 像素，最清楚，最费 token。" }
+    { v: 384, t: "384", d: "每帧最长边 384 像素，细节最多，最费 token。" }
   ];
   function gifTileNow(){
     var v = parseInt((configCache || {}).gif_tile, 10);
-    if(!isFinite(v) || v <= 0) return 384;
+    if(!isFinite(v) || v <= 0) return 256;
     return v;
   }
   function gifTileDesc(v){
@@ -1231,7 +1235,7 @@
     for(var i = 0; i < list.length; i++) if(list[i].v === cur) hit = true;
     if(!hit) list.push({ v: cur, t: String(cur), d: gifTileDesc(cur) });
     return "<div class='setrow inline' data-row='gif_tile'>" +
-      "<div class='nm'>单帧边长<i class='dfv'>默认 384 像素</i></div>" +
+      "<div class='nm'>单帧边长<i class='dfv'>默认 256 像素</i></div>" +
       "<div class='ds' data-giftiledesc='1'>" + esc(gifTileDesc(cur)) + "</div>" +
       "<div class='ctl'><span class='seg'>" + list.map(function(o){
         return "<button type='button' class='segbtn" + (o.v === cur ? " on" : "") +
@@ -1260,6 +1264,399 @@
     // 用户 m03889 图2：拼图预算的说明单独一行，放在「动图质量」下面。
     h += gifFramesNoteHtml();
     return h;
+  }
+
+  // ── 动图「效果预览」（用户 m24259，G21 / G22）──────────────────────────────
+  // 素材不随插件发：刚装好一张都没有，点「下载示例」才从仓库拉进插件数据目录。
+  // 左边三张循环播，右边同一张图按 9 / 16 / 25 现拼；拼图直接走后端 _grid_jpeg，
+  // 单帧边长和质量取当前设置，所以预览看到的就是真发出去那份（A25）。
+  // 用户 m09425：换一张图只该刷新被换的那一槽，别的槽不能跟着重载。所以缓存版本号按槽存（stamps），
+  // 格数也按槽作废（ready 里为 false 的那槽先不铺格子，其余槽照旧显示）。
+  var GIFPV = { open: false, status: null, counts: null, countsReady: false, countsSig: "", countsBusy: false, prefetched: false, loading: false, err: "", stamp: "", stamps: {}, slotSigs: {}, ready: {} };
+  var GIFPV_WANTS = [9, 16, 25];
+
+  var GIFPV_SEQ = 0;
+  function gifPvStamp(){ GIFPV_SEQ += 1; return String(Date.now()) + "." + GIFPV_SEQ; }
+
+  // 这一槽的缓存版本号：只有真变过的槽才换号，没换的槽 URL 一模一样，浏览器不会重新下载。
+  function gifPvSlotStamp(n){ return GIFPV.stamps[n] || GIFPV.stamp || ""; }
+
+  function gifPvSlotSig(s){
+    return [s && s.source, s && s.frames, s && s.width, s && s.height, s && s.seconds].join(":");
+  }
+
+  function gifPvBumpSlot(n){ GIFPV.stamps[n] = gifPvStamp(); }
+
+  // 拿新状态跟上一轮的签名比，只给真变了的槽换号，返回变了的槽号。
+  function gifPvBumpChanged(){
+    var slots = (GIFPV.status && GIFPV.status.slots) || [];
+    var out = [];
+    slots.forEach(function(s){
+      var n = String((s && s.slot) || "");
+      if(!n || n === "undefined") return;
+      var sig = gifPvSlotSig(s);
+      if(GIFPV.slotSigs[n] !== sig){
+        GIFPV.slotSigs[n] = sig;
+        gifPvBumpSlot(n);
+        out.push(Number(n));
+      }
+    });
+    return out;
+  }
+
+  function gifPvEnsureStyle(){
+    if(document.getElementById("gifpv-css")) return;
+    var st = document.createElement("style");
+    st.id = "gifpv-css";
+    st.textContent =
+      // 用户 m05556：要「居中弹出一个页面」，不要内联展开；弹层挂 body，整页重画也冲不掉。
+      ".gifpv-mask{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:28px;background:rgba(15,23,42,.46);}" +
+      ".gifpv-mask[hidden]{display:none;}" +
+      "body.gifpv-lock{overflow:hidden;}" +
+      ".gifpv-dlg{--gph:min(90vh,1160px);height:var(--gph);width:calc(var(--gph) / 1.4142);max-width:94vw;display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.38);overflow:hidden;}" +
+      ".gifpv-head{position:relative;display:flex;flex-direction:row;align-items:center;gap:10px;padding:8px 46px 8px 16px;border-bottom:1px solid var(--line);text-align:left;}" +
+      ".gifpv-head .nm{font-size:14px;color:var(--text);text-align:left;flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}" +
+      ".gifpv-head .nm .dfv{margin-left:8px;}" +
+      ".gifpv-ops{display:flex;gap:8px;flex:0 0 auto;align-items:center;justify-content:flex-end;}" +
+      ".gifpv-x{position:absolute;right:12px;top:50%;transform:translateY(-50%);width:30px;height:30px;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--muted);font-size:18px;line-height:1;cursor:pointer;}" +
+      ".gifpv-x:hover{color:var(--text);background:var(--bg);}" +
+      ".gifpv-scroll{padding:8px 10px 8px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;-ms-overflow-style:none;}" +
+      ".gifpv-scroll::-webkit-scrollbar{width:0;height:0;display:none;}" +
+      ".gifpv-note{font-size:12px;color:var(--muted);margin:0 0 5px;line-height:1.55;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}" +
+      ".gifpv-body{display:flex;flex-direction:column;gap:5px;}" +
+      ".gifpv-row{width:100%;max-width:100%;margin:0 auto;padding:7px;border:1px solid var(--line);border-radius:14px;background:var(--bg);}" +
+      ".gifpv-stage{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;align-items:start;}" +
+      ".gifpv-right{display:contents;}" +
+      ".gifpv-gif{display:block;width:100%;aspect-ratio:1 / 1.4142;height:auto;object-fit:contain;border:1px solid var(--line);border-radius:10px;background:var(--card);box-sizing:border-box;}" +
+      ".gifpv-gif.empty{display:none;}" +
+      ".gifpv-th{position:relative;display:block;width:100%;aspect-ratio:1 / 1.4142;height:auto;padding:0;border:1px solid var(--line);border-radius:10px;background:var(--card);overflow:hidden;box-sizing:border-box;cursor:zoom-in;transition:border-color .15s ease;}" +
+      ".gifpv-th:hover{border-color:var(--accent);}" +
+      ".gifpv-th img{display:block;width:100%;height:100%;object-fit:contain;}" +
+      ".gifpv-th .gifpv-thk{position:absolute;left:5px;top:5px;padding:1px 5px;border-radius:6px;background:rgba(0,0,0,.55);color:#fff;font-size:10.5px;}" +
+      ".gifpv-th.none{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:11.5px;cursor:default;}" +
+      // 用户 m08564：跟上一档格数一样的那档直接不显示（25 跟 16 一样时 25 没意义）。
+      ".gifpv-th[hidden]{display:none;}" +
+      ".gifpv-foot{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:4px;padding-top:4px;border-top:1px dashed var(--line);text-align:center;}" +
+      ".gifpv-meta{font-size:11px;color:var(--muted);line-height:1.4;text-align:center;}" +
+      ".gifpv-acts{display:flex;gap:6px;flex:0 0 auto;justify-content:center;}" +
+      ".gifpv-zoom{position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(8,12,22,.84);}" +
+      ".gifpv-zoom img{max-width:100%;max-height:100%;border-radius:10px;background:#fff;}" +
+      ".gifpv-zoom-x{position:absolute;right:22px;top:18px;width:34px;height:34px;padding:0;border:1px solid rgba(255,255,255,.35);border-radius:10px;background:rgba(0,0,0,.45);color:#fff;font-size:20px;line-height:1;cursor:pointer;}" +
+      ".gifpv-zoom-x:hover{background:rgba(0,0,0,.72);}" +
+      "@media (max-height:980px){.gifpv-scroll{padding:6px 8px 6px;}.gifpv-note{font-size:11px;margin:0 0 2px;line-height:1.45;}.gifpv-body{gap:4px;}.gifpv-row{padding:5px;}.gifpv-foot{margin-top:2px;padding-top:2px;}}" +
+      "@media (max-height:820px){.gifpv-note{display:none;}.gifpv-scroll{padding:4px 5px 5px;}.gifpv-body{gap:1px;}.gifpv-row{padding:2px;}.gifpv-foot{margin-top:0;padding-top:0;}}" +
+      "@media (max-width:820px){.gifpv-dlg{height:auto;width:94vw;max-height:92vh;}.gifpv-stage{grid-template-columns:repeat(2,minmax(0,1fr));}}" +
+      "@media (max-width:520px){.gifpv-stage{grid-template-columns:minmax(0,1fr);}}" ;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  function gifPvRowHtml(n){
+    var th = GIFPV_WANTS.map(function(w){
+      return "<button type='button' class='gifpv-th' data-gifpv-zoom='" + n + ":" + w + "'" +
+        " title='点开放大看 " + w + " 格'>" +
+        "<img data-gifpv-grid='" + n + ":" + w + "' alt='" + w + " 格拼图'>" +
+        "<span class='gifpv-thk'>" + w + " 格</span></button>";
+    }).join("");
+    return "<div class='gifpv-row' data-gifpv-row='" + n + "'>" +
+      "<div class='gifpv-stage'>" +
+        "<img class='gifpv-gif empty' data-gifpv-img='" + n + "' alt=''>" +
+        "<div class='gifpv-right'>" + th + "</div>" +
+      "</div>" +
+      "<div class='gifpv-foot'>" +
+        "<div class='gifpv-meta' data-gifpv-meta='" + n + "'>还没放图</div>" +
+        "<div class='gifpv-acts'>" +
+          "<button type='button' class='mini' data-gifpv-pick='" + n + "'>换成我的图</button>" +
+          "<button type='button' class='mini' data-gifpv-reset='" + n + "' hidden>恢复示例</button>" +
+          "<input type='file' accept='image/gif,image/webp,image/png,image/jpeg' data-gifpv-file='" + n + "' hidden>" +
+        "</div>" +
+      "</div>" +
+    "</div>";
+  }
+
+  function gifPvPanelHtml(){
+    return "<div class='gifpv-mask' data-gifpv hidden>" +
+      "<div class='gifpv-dlg' role='dialog' aria-modal='true' aria-label='效果预览'>" +
+        "<div class='gifpv-head'>" +
+          "<div class='nm'>效果预览<i class='dfv'>左边是你的动图，右边是发出去的样子</i></div>" +
+          "<div class='gifpv-ops'>" +
+            "<button type='button' class='mini' data-gifpv-download>下载示例</button>" +
+            "<button type='button' class='gifpv-x' data-gifpv-close title='关闭'>×</button>" +
+          "</div>" +
+        "</div>" +
+        "<div class='gifpv-scroll'>" +
+          "<div class='gifpv-note' data-gifpv-note></div>" +
+          "<div class='gifpv-body' data-gifpv-body>" +
+            [1, 2, 3].map(gifPvRowHtml).join("") +
+          "</div>" +
+        "</div>" +
+      "</div>" +
+    "</div>";
+  }
+
+  function gifPvSlotOf(st, n){
+    var slots = (st && st.slots) || [];
+    for(var i = 0; i < slots.length; i++) if(Number(slots[i].slot) === n) return slots[i];
+    return null;
+  }
+
+  function gifPvPaint(){
+    // 弹层挂在 body 上，查询根用 document：整页重画只换 #settings 的内容，不会把面板冲掉。
+    var box = document.querySelector("[data-gifpv]");
+    if(!box) return;
+    gifPvEnsureStyle();
+    box.hidden = !GIFPV.open;
+    document.body.classList.toggle("gifpv-lock", !!GIFPV.open);
+    if(!GIFPV.open) return;
+    var st = GIFPV.status || {};
+    var note = box.querySelector("[data-gifpv-note]");
+    var any = false;
+    var pending = false;
+    for(var n = 1; n <= 3; n++){
+      var s = gifPvSlotOf(st, n) || { slot: n, source: "none" };
+      var on = !!(s.source && s.source !== "none");
+      if(on) any = true;
+      var img = box.querySelector("[data-gifpv-img='" + n + "']");
+      if(img){
+        if(on){
+          var isrc = API + "/gif-preview/image?slot=" + n + "&v=" + gifPvSlotStamp(n);
+          if(img.getAttribute("src") !== isrc) img.src = isrc;
+          img.classList.remove("empty");
+        }else{
+          img.removeAttribute("src");
+          img.classList.add("empty");
+        }
+      }
+      var meta = box.querySelector("[data-gifpv-meta='" + n + "']");
+      if(meta){
+        meta.textContent = on
+          ? ((s.source === "user" ? "我的图" : "示例") + " · " + (s.width || "?") + "×" + (s.height || "?") +
+             " · " + (s.frames || 1) + " 帧" + (s.seconds ? " / " + s.seconds + "s" : ""))
+          : "还没放图";
+      }
+      var rst = box.querySelector("[data-gifpv-reset='" + n + "']");
+      if(rst) rst.hidden = (s.source !== "user");
+      // 用户 m08564：三档实际格数由后端算（选帧要解码整张图），跟上一档一样多格的那档不显示。
+      var cnt = (GIFPV.counts && GIFPV.counts[String(n)]) || null;
+      var prevK = null;
+      GIFPV_WANTS.forEach(function(w){
+        var th = box.querySelector("[data-gifpv-zoom='" + n + ":" + w + "']");
+        var gi = box.querySelector("[data-gifpv-grid='" + n + ":" + w + "']");
+        if(!th || !gi) return;
+        var k = cnt ? Number(cnt[String(w)] || 0) : 0;
+        var dup = !!(on && cnt && prevK !== null && k > 0 && k === prevK);
+        if(on && !dup && k > 0) prevK = k;
+        var slotReady = !!(GIFPV.countsReady && GIFPV.ready[n] !== false);
+        if(on && !slotReady) pending = true;
+        if(on && !dup && slotReady){
+          th.hidden = false;
+          th.classList.remove("none");
+          gi.style.display = "";
+          var gsrc = API + "/gif-preview/grid?slot=" + n + "&want=" + w +
+            "&tile=" + gifTileNow() + "&quality=" + gifQualityNow() + "&v=" + gifPvSlotStamp(n);
+          // 同一个地址别重复赋值，不然换别的槽时这张图也会被浏览器重新跑一遍。
+          if(gi.getAttribute("src") !== gsrc) gi.src = gsrc;
+          var badge = th.querySelector(".gifpv-thk");
+          if(badge) badge.textContent = (k > 0 && k !== w) ? (k + " 格") : (w + " 格");
+          th.title = "点开放大看 " + w + " 格" + (k > 0 && k !== w ? "（实际 " + k + " 格）" : "");
+        }else{
+          th.hidden = true;
+          th.classList.add("none");
+          gi.style.display = "none";
+          gi.removeAttribute("src");
+        }
+      });
+    }
+    if(note){
+      note.textContent = GIFPV.err ? GIFPV.err
+        : (!any ? "还没有素材。点「下载示例」从仓库拉三张示例动图，或者直接换成你自己的图。"
+        : ((!GIFPV.countsReady || pending) ? "正在算格数，稍等一下…"
+        : "拼图按当前设置现拼：单帧 " + gifTileNow() + " 像素、质量 " + gifQualityNow() +
+          "%。点缩略图可以放大看；跟上一档格数相同的那档不显示。"));
+    }
+  }
+
+  // 用户 m09425：换一张图只刷新被换的那一槽——传了槽号就只给这一槽换版本号、只作废它的格数，
+  // 其余两槽的 URL 原样不动，浏览器不用重新下载，看起来就不会「整页刷新」。
+  function gifPvLoad(one){
+    if(GIFPV.loading) return;
+    var only = (typeof one === "number" && one >= 1 && one <= 3) ? one : null;
+    GIFPV.loading = true;
+    // 不清 err：下载失败的原因刚写进去，这里一清用户就看不见了（m05556 之后实测）。
+    fetch(API + "/gif-preview", { credentials: "same-origin" })
+      .then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function(d){
+        GIFPV.status = d || {};
+        GIFPV.stamp = gifPvStamp();
+        GIFPV.loading = false;
+        // 只清「读不出来」这类拉取错误，下载失败的原因留着让 note 显示。
+        if(GIFPV.err && GIFPV.err.indexOf("读不出预览素材") === 0) GIFPV.err = "";
+        // 用户 m08993：格数没到之前先别铺格子，否则 25 格会先冒出来再消失。
+        var changed = gifPvBumpChanged();
+        if(only !== null && changed.indexOf(only) < 0){ gifPvBumpSlot(only); changed.push(only); }
+        var sig = gifPvCountsSig(GIFPV.status);
+        if(GIFPV.countsReady && GIFPV.counts){
+          // 格数算过就只作废变了的槽，别的槽接着显示，不闪也不用重算。
+          changed.forEach(function(cn){ delete GIFPV.counts[String(cn)]; GIFPV.ready[cn] = false; });
+        }else{
+          GIFPV.counts = null; GIFPV.countsReady = false; GIFPV.ready = {};
+        }
+        gifPvPaint();
+        gifPvLoadCounts(sig);
+      })
+      .catch(function(e){
+        GIFPV.loading = false;
+        GIFPV.err = "读不出预览素材：" + ((e && e.message) || e);
+        gifPvPaint();
+      });
+  }
+
+  // 用户 m08993：格数没到之前不铺格子，免得 25 格先冒出来再消失；算过一次就记住，重开面板直接用。
+  function gifPvCountsSig(st){
+    var slots = (st && st.slots) || [];
+    return slots.map(function(s){
+      return [s.slot, s.source, s.frames, s.width, s.height, s.seconds].join(":");
+    }).join("|");
+  }
+
+  function gifPvLoadCounts(sig){
+    if(GIFPV.countsBusy) return;
+    GIFPV.countsBusy = true;
+    fetch(API + "/gif-preview/counts", { credentials: "same-origin" })
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){
+        GIFPV.countsBusy = false;
+        var now = gifPvCountsSig(GIFPV.status);
+        if(sig !== now){ gifPvLoadCounts(now); return; }   // 期间换了图，这份结果作废，按新图再算
+        GIFPV.counts = (d && d.counts) || {};
+        GIFPV.countsSig = sig || "";
+        GIFPV.countsReady = true;
+        GIFPV.ready = {};
+        gifPvPaint();
+      })
+      .catch(function(){
+        // 算不出来就按「三档都显示」处理，别让格子一直空着。
+        GIFPV.countsBusy = false;
+        GIFPV.countsReady = true;
+        GIFPV.ready = {};
+        gifPvPaint();
+      });
+  }
+
+  function gifPvToggle(open){
+    GIFPV.open = (typeof open === "boolean") ? open : !GIFPV.open;
+    if(GIFPV.open) GIFPV.err = "";   // 重新打开时清掉上一次的提示
+    if(GIFPV.open) gifPvMount();
+    gifPvPaint();
+    if(GIFPV.open) gifPvLoad();
+  }
+
+  // 弹层只在第一次打开时挂到 body：设置页整页重画只换 #settings 的内容，挂在外面的节点不受影响。
+  function gifPvMount(){
+    gifPvEnsureStyle();
+    var root = document.getElementById("gifpv-root");
+    if(root) return root;
+    root = document.createElement("div");
+    root.id = "gifpv-root";
+    root.innerHTML = gifPvPanelHtml();
+    document.body.appendChild(root);
+    // 点遮罩空白处关闭；点对话框内部不关。
+    root.addEventListener("click", function(e){
+      var t = e.target;
+      if(t && t.classList && t.classList.contains("gifpv-mask")) gifPvToggle(false);
+    });
+    document.addEventListener("keydown", function(e){
+      if(e.key === "Escape" && GIFPV.open) gifPvToggle(false);
+    });
+    return root;
+  }
+
+  // 整页重画（改设置会触发）之后把面板恢复成刚才的样子，别让用户点开又被合上。
+  function gifPvAfterRender(){
+    if(!GIFPV.open){
+      // 面板没开也先把状态和格数取回来，点开时直接就是算好的样子（用户 m08993）。
+      if(!GIFPV.prefetched){ GIFPV.prefetched = true; gifPvLoad(); }
+      return;
+    }
+    if(!document.getElementById("gifpv-root")) gifPvMount();
+    gifPvPaint();
+  }
+
+  function gifPvPost(path, payload){
+    return fetch(API + path, {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {})
+    }).then(function(r){ return r.json(); });
+  }
+
+  function gifPvSay(text){
+    var note = document.querySelector("[data-gifpv-note]");
+    if(note) note.textContent = text;
+  }
+
+  function gifPvDownload(){
+    gifPvSay("正在从仓库下载示例动图…");
+    gifPvPost("/gif-preview/download", {})
+      .then(function(d){
+        var bad = ((d && d.results) || []).filter(function(x){ return !x.ok; });
+        GIFPV.err = bad.length
+          ? ("有 " + bad.length + " 张没下到（仓库里可能还没放）：" +
+             bad.map(function(x){ return "第 " + x.slot + " 张"; }).join("、"))
+          : "";
+        GIFPV.status = null;
+        gifPvLoad();
+      })
+      .catch(function(e){
+        GIFPV.err = "下载失败：" + ((e && e.message) || e);
+        gifPvPaint();
+      });
+  }
+
+  function gifPvUpload(n, file){
+    if(!file) return;
+    gifPvSay("正在保存第 " + n + " 张…");
+    var fr = new FileReader();
+    fr.onload = function(){
+      gifPvPost("/gif-preview/upload", { slot: n, data: String(fr.result || ""), name: file.name || "" })
+        .then(function(d){
+          if(!d || d.ok === false){
+            GIFPV.err = "换图失败：" + ((d && (d.error || d.detail)) || "未知原因");
+            gifPvPaint();
+            return;
+          }
+          GIFPV.err = ""; GIFPV.status = null; gifPvLoad(n);
+        })
+        .catch(function(e){
+          GIFPV.err = "换图失败：" + ((e && e.message) || e);
+          gifPvPaint();
+        });
+    };
+    fr.onerror = function(){ GIFPV.err = "读不了这个文件"; gifPvPaint(); };
+    fr.readAsDataURL(file);
+  }
+
+  function gifPvReset(n){
+    gifPvPost("/gif-preview/reset", { slot: n })
+      .then(function(){ GIFPV.err = ""; GIFPV.status = null; gifPvLoad(n); })
+      .catch(function(e){ GIFPV.err = "恢复失败：" + ((e && e.message) || e); gifPvPaint(); });
+  }
+
+  function gifPvZoom(n, w){
+    var old = document.getElementById("gifpv-zoom");
+    if(old && old.parentNode) old.parentNode.removeChild(old);
+    var d = document.createElement("div");
+    d.id = "gifpv-zoom";
+    d.className = "gifpv-zoom";
+    d.innerHTML = "<button type='button' class='gifpv-zoom-x' data-gifpv-zoomx='1'>×</button>" +
+      "<img alt='放大预览' src='" + API + "/gif-preview/grid?slot=" + n + "&want=" + w +
+      "&tile=768&quality=" + gifQualityNow() + "&v=" + gifPvStamp() + "'>";
+    d.addEventListener("click", function(e){
+      var t = e.target;
+      if(t === d || (t && t.getAttribute && t.getAttribute("data-gifpv-zoomx"))){
+        if(d.parentNode) d.parentNode.removeChild(d);
+      }
+    });
+    document.body.appendChild(d);
   }
   // 框架的图片压缩只能走框架自己的接口：整份读回来 → 改 bot_config.image_compression → 整份写回去。
   // 插件配置接口（PUT /config）改不到 system_config.json，混进去只会被后端丢掉。
@@ -1641,6 +2038,10 @@
   // pricingPanQueue 是还没走的格数（正 = 往后翻），pricingPanBusy 表示当前这一格还在走。
   var pricingPanQueue = 0, pricingPanBusy = false, pricingWheelAcc = 0;
   var pricingTrend = null, pricingTrendSeq = 0, pricingTrendAt = 0, pricingTrendRangeLoaded = "";
+  // 用户 m26146 图4：默认窗口按月缓存一次每日数据，翻窗口只在本地切片，
+  // 不再每走几天就等一次 /pricing/trend（约 150ms，连滚时会停一格）。
+  var pricingTrendPad = null;
+  var pricingTrendPadLoading = null;
   // 用户 m06116：三张饼，一张饼一个指标。
   // 用户 m06437：每张饼里改成左右两个饼——左边按功能、右边按模型，sub 只在数据没到时露一下。
   var pricingPies = [
@@ -1882,15 +2283,18 @@
   }
 
   // 用户 m20864 图1：插件数据是 0 的子行不写——一列里全是「Alife 0.0%」既没信息也把列撑歪。
-  // 子行前加一个 ↳ 缩进标记，让「主行 + 插件行」的两级对齐看上去是刻意的（用户嫌对齐不好看）。
+  // 用户 m27354 图2：插件行左侧写名字、右侧百分比单独对齐；父行没有名字，百分比也落在同一条线上。
   function hitRateCellHtml(r){
     var plugs = rowPlugins(r).filter(function(p){ return (Number(p.cached) || 0) > 0; });
-    if(!plugs.length) return hitRateHtml(r);
-    var out = "<span class='puc'><span class='pl'>" + hitRateHtml(ownTokens(r)) + "</span>";
+    // 用户 m26146 图1：插件有 input 没有 cached 时，不能把它的输入并进父行——父行永远只算我们自己的。
+    if(!plugs.length) return hitRateHtml(ownTokens(r));
+    var own = ownTokens(r);
+    var out = "<span class='puc puc-hit'><span class='pl'><span class='pln'></span><span class='plv'>" + hitRateHtml(own) + "</span></span>";
     for(var i = 0; i < plugs.length; i++){
       var p = plugs[i];
       out += "<span class='pl pplug' title='" + esc(String(p.plugin_id || "")) + "'>" +
-        esc(String(p.plugin_name || p.plugin_id || "")) + " " + hitRateHtml(p) + "</span>";
+        "<span class='pln'>" + esc(String(p.plugin_name || p.plugin_id || "")) + "</span>" +
+        "<span class='plv'>" + hitRateHtml(p) + "</span></span>";
     }
     return out + "</span>";
   }
@@ -2024,7 +2428,8 @@
   // 点一下选起、再点一下选止，然后「应用」。
   function pricingCalMonthHtml(y, mo, s, e, todayTxt, navL, navR){
     var first = new Date(y, mo, 1);
-    var lead = (first.getDay() + 6) % 7;
+    // 用户：日历改成周日起始——周末两天分列左右两侧，左起第一格是周日。
+    var lead = first.getDay();
     var dim = new Date(y, mo + 1, 0).getDate();
     var cells = [];
     for(var i = 0; i < lead; i++) cells.push(0);
@@ -2046,8 +2451,8 @@
     return "<div class='pcal'>" +
       "<div class='pcal-h'>" + (navL || "<span></span>") +
       "<b>" + y + " 年 " + (mo + 1) + " 月</b>" + (navR || "<span></span>") + "</div>" +
-      "<div class='pcal-w'><span>一</span><span>二</span><span>三</span><span>四</span>" +
-      "<span>五</span><span>六</span><span>日</span></div>" +
+      "<div class='pcal-w'><span>日</span><span>一</span><span>二</span><span>三</span>" +
+      "<span>四</span><span>五</span><span>六</span></div>" +
       "<div class='pcal-g'>" + body + "</div>" +
       "</div>";
   }

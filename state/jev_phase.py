@@ -579,7 +579,7 @@ def options_from_config(get) -> JevOptions:
         fail_switch=_bool("jev_fail_switch", True),
         # 用户 m10202：冷却默认 30 分钟（1800 秒），范围 1 分钟 ~ 24 小时。
         cooldown=float(_int("jev_fallback_cooldown", 1800, 60, 86400)),
-        timeout=float(_int("watchdog_seconds", 180, 30, 600)),
+        timeout=float(_int("watchdog_seconds", 200, 30, 600)),
         fail_action=str(get("decision_fail_action", "allow") or "allow").strip().lower(),
         # 用户 m08123：接口来源与自定义接口的三个参数；密钥不从这里读，
         # 由插件在读取时补进来（它单独落盘，不进配置、不回页面）。
@@ -1077,7 +1077,7 @@ class JevPhase:
         return compat.direct_client(client), ""
 
     async def _one_call(self, key: str, state_text: str, instructions: str,
-                        timeout: float) -> dict:
+                        timeout: float, sid: str = "") -> dict:
         """发一次 choice()。返回 {ok, error, probabilities, choice, confidence, usage, model...}。"""
         started = time.time()
 
@@ -1091,6 +1091,11 @@ class JevPhase:
         client, why = self._client_for(key)
         if client is None:
             return _fail(why)
+        # 用户 m19406：JEV 也是真实 API 请求，provider 超时按当前会话看门狗现算。
+        try:
+            self.plugin.apply_provider_timeout(client, sid)
+        except Exception:
+            logger.debug("[multi-decision] 设置 JEV 模型超时失败（已忽略）", exc_info=True)
         identity = {}
         try:
             actual = getattr(client, "model", None)
@@ -1150,7 +1155,7 @@ class JevPhase:
         return out
 
     async def _custom_call(self, opt: JevOptions, state_obj: dict,
-                           target: dict = None) -> dict:
+                           target: dict = None, sid: str = "") -> dict:
         """打一次自定义接口。target 给了就用它（多页签），否则用 opt 的老字段。"""
         started = time.time()
         target = target if isinstance(target, dict) else {
@@ -1209,12 +1214,16 @@ class JevPhase:
                 },
             }
         try:
+            provider_timeout = float(self.plugin.watchdog_provider_timeout(sid))
+        except Exception:
+            provider_timeout = float(opt.timeout)
+        try:
             status, raw = await asyncio.wait_for(
-                asyncio.to_thread(_http_post_json, url, payload, api_key, opt.timeout),
+                asyncio.to_thread(_http_post_json, url, payload, api_key, provider_timeout),
                 timeout=float(opt.timeout) + 5.0,
             )
         except asyncio.TimeoutError:
-            return _fail("自定义接口超时（%d 秒）" % int(opt.timeout))
+            return _fail("自定义接口超时（%d 秒）" % int(provider_timeout))
         except urllib.error.HTTPError as exc:  # 4xx/5xx：URL 也有，只是状态码不对
             detail = ""
             try:
@@ -1304,7 +1313,7 @@ class JevPhase:
         return {"kind": "host", "key": text, "provider": pid, "model": mid}, ""
 
     async def _chain_custom(self, opt: JevOptions, state_obj: dict,
-                            target: dict = None) -> dict:
+                            target: dict = None, sid: str = "") -> dict:
         """自定义接口这条路：重试（没有「备用模型」概念，备用是另一个键的事）。"""
         attempts = 0
         tgt = target if isinstance(target, dict) else {
@@ -1322,7 +1331,7 @@ class JevPhase:
         usage_all = []
         for t in range(tries):
             attempts += 1
-            got = await self._custom_call(opt, state_obj, tgt)
+            got = await self._custom_call(opt, state_obj, tgt, sid=sid)
             got["attempts"] = attempts
             got["via"] = "custom"
             usage_all.extend(got.get("usage") or [])
@@ -1347,7 +1356,7 @@ class JevPhase:
         return last
 
     async def _chain(self, state_text: str, instructions: str, opt: JevOptions,
-                     state_obj: dict = None) -> dict:
+                     state_obj: dict = None, sid: str = "") -> dict:
         """主模型 → 重试 → 备用模型；跟普通决策同一套重试 / 冷却参数。
 
         用户 m09981：主模型与备用各自可以是宿主模型或某一页自定义接口，
@@ -1389,10 +1398,10 @@ class JevPhase:
             for t in range(tries):
                 attempts += 1
                 if target.get("kind") == "custom":
-                    got = await self._custom_call(opt, state_obj or {}, target)
+                    got = await self._custom_call(opt, state_obj or {}, target, sid=sid)
                 else:
                     got = await self._one_call(target["key"], state_text, instructions,
-                                               opt.timeout)
+                                               opt.timeout, sid=sid)
                 got["attempts"] = attempts
                 got["via"] = kind
                 # 2026-11-18 审查 M08：重试 / 备用换手时用量也要累加，别只留最后一次。
@@ -1503,7 +1512,7 @@ class JevPhase:
         state_obj = None
         if want_custom:
             state_obj = self._custom_state(persona_text or persona, body, dyn, context_parts)
-        got = await self._chain(state_text, instructions, opt, state_obj)
+        got = await self._chain(state_text, instructions, opt, state_obj, sid=sid)
         backend = "custom" if str(got.get("backend") or "") == "custom" else "framework"
         lower, upper = opt.bounds()
         usage = list(got.get("usage") or [])

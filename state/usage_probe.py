@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import os
 import queue
 import sys
@@ -30,6 +31,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 try:  # 宿主里走 core.logging_manager；单独跑测试时退回标准库
@@ -53,6 +55,8 @@ _MAX_FRAME_DEPTH = 24
 # 用一个透明代理把调用转给真正的调用方，自己从不发模型请求。它的帧夹在
 # 探针和真正调用方之间，不能算作这次调用的归属，扫描时直接跳过。
 _TRANSPARENT_PLUGINS = frozenset({"kira_accelerator"})
+# 价目表合并探针账本时也要认得这批插件：它们不是调用方，不能单独挂归属。
+TRANSPARENT_PLUGINS = _TRANSPARENT_PLUGINS
 _SCAN_INTERVAL = 30.0
 _STOP = object()
 
@@ -672,12 +676,92 @@ def _record_chat_sdk(resp, args, kwargs, started=None) -> None:
                         "cached_tokens": cached},
                  model=str(model or ""))
 
+def _field_of(obj, name, default=None):
+    """同时兼容 OpenAI 的 pydantic 事件和测试里的 SimpleNamespace/dict。"""
+    try:
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
+async def _close_stream_quietly(stream) -> None:
+    """桥接流的 finally 里关闭上游流；关不掉也不影响原调用。"""
+    for attr in ("aclose", "close"):
+        fn = getattr(stream, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            result = fn()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            logger.debug("[multi-decision] 用量探针关闭上游流失败（已忽略）", exc_info=True)
+        return
+
+
+async def _iter_bridged_usage(stream):
+    """原样转发事件，并在需要时补一个 choices=[] 的 usage-only 事件。
+
+    用户 m28133 要的是治本：WorkBuddy 与 DS官 把 usage 放在最后一个 choices
+    非空的块里，宿主只在 choices 为空时读 usage，所以流式调用一直拿不到 token。
+    这里只在探针自己的调用深度里补事件，宿主现有解析逻辑不用改。
+    """
+    seen_usage_only = False
+    pending_usage = None
+    try:
+        async for event in stream:
+            choices = _field_of(event, "choices") or []
+            usage = _field_of(event, "usage")
+            if usage is not None:
+                if not choices:
+                    seen_usage_only = True
+                else:
+                    pending_usage = usage
+            yield event
+        if pending_usage is not None and not seen_usage_only:
+            yield SimpleNamespace(choices=[], usage=pending_usage)
+    finally:
+        await _close_stream_quietly(stream)
+
+
+class _BridgedUsageStream:
+    """给外部保留原流的属性与 close/aclose，同时把迭代器换成桥接版。"""
+
+    def __init__(self, stream):
+        self._mdp_stream = stream
+        self._mdp_iter = _iter_bridged_usage(stream)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._mdp_iter.__anext__()
+
+    async def aclose(self):
+        try:
+            await self._mdp_iter.aclose()
+        except Exception:
+            logger.debug("[multi-decision] 用量探针关闭桥接流失败（已忽略）", exc_info=True)
+
+    def __getattr__(self, name):
+        return getattr(self._mdp_stream, name)
+
+
+def _bridge_stream_usage(stream):
+    """只包装异步流；同步/非流对象原样返回，绝不影响调用方。"""
+    if stream is None or not hasattr(stream, "__aiter__"):
+        return stream
+    return _BridgedUsageStream(stream)
+
 
 def _install_chat_patch() -> bool:
     """传输层兜底：openai 的 Chat Completions（用户本轮第 ③ 条）。
 
-    客户端类那层已经记过的（_DEPTH > 0）直接透传，避免双算；流式响应是异步
-    迭代器，包了会破坏调用方，所以 stream=True 也直接透传。
+    客户端类那层已经记过的（_DEPTH > 0）直接透传，避免双算。stream=True 时
+    只在探针记录的调用里补一个 usage-only 事件：WorkBuddy 与 DS官 把 usage
+    放在最后一个 choices 非空的块里，宿主原逻辑读不到，补事件后就能记上。
     """
     try:
         import openai  # noqa: F401
@@ -690,7 +774,16 @@ def _install_chat_patch() -> bool:
         return False
 
     async def wrapper(self, *args, **kwargs):
-        if _DEPTH.get() > 0 or kwargs.get("stream"):
+        if kwargs.get("stream"):
+            if _DEPTH.get() <= 0:
+                return await orig(self, *args, **kwargs)
+            stream = await orig(self, *args, **kwargs)
+            try:
+                return _bridge_stream_usage(stream)
+            except Exception:
+                logger.debug("[multi-decision] 用量探针桥接流失败（已忽略）", exc_info=True)
+                return stream
+        if _DEPTH.get() > 0:
             return await orig(self, *args, **kwargs)
         started = time.perf_counter()
         try:
@@ -959,6 +1052,28 @@ def available() -> bool:
         except Exception:
             continue
     return False
+
+
+def register_openai_retry_logging():
+    """把 OpenAI SDK 的重试日志接进宿主日志（用户 m18831）。
+
+    只开 INFO：SDK 的 DEBUG 会在 Request options 里带完整请求体，
+    图片走 base64 后会很大，不能写进 log.log；INFO 只有
+    Retrying request to ... in ... seconds，够判断重试有没有触发。
+    """
+    try:
+        # 调用时再取，测试里可以注入假的 core.logging_manager。
+        from core.logging_manager import get_logger as host_get_logger
+
+        retry_logger = host_get_logger("openai._base_client", "blue")
+        retry_logger.setLevel(logging.INFO)
+        return retry_logger
+    except Exception as exc:
+        try:
+            logger.debug("[multi-decision] 注册 openai 重试日志失败：%s", exc)
+        except Exception:
+            pass
+        return None
 
 
 def install(plugin=None, data_dir=None, enabled=True) -> Dict[str, Any]:

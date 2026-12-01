@@ -1244,6 +1244,75 @@ class RequestLog:
             out.append({"role": "user", "content": body, "tag": "incoming"})
         return out
 
+    @staticmethod
+    def _late_merge_text(content, text):
+        """把新正文塞回多模态 content，保留图片等非文本 part。"""
+        if isinstance(content, str):
+            return text
+        if isinstance(content, (list, tuple)):
+            out = []
+            placed = False
+            for part in content:
+                if isinstance(part, dict) and str(part.get("type") or "") == "text":
+                    if not placed:
+                        item = dict(part)
+                        item["text"] = text
+                        out.append(item)
+                        placed = True
+                    continue
+                if isinstance(part, str):
+                    if not placed:
+                        out.append(text)
+                        placed = True
+                    continue
+                out.append(part)
+            if not placed:
+                out.insert(0, {"type": "text", "text": text})
+            return out
+        return text
+
+    @staticmethod
+    def _late_patch_rows(rows, system_text, incoming_text=None, native=False):
+        """只替换 assembled 里的 system / incoming 正文，保留行标记与图片引用。
+
+        incoming_text=None 表示这一轮 user 侧没有最终 request 可重建，只补 system；
+        空串表示最终请求里已经没有 incoming 行，要把它删掉。
+        """
+        if not isinstance(rows, list):
+            return rows
+        out = list(rows)
+        last_user = -1
+        for i, row in enumerate(out):
+            if isinstance(row, dict) and str(row.get("role") or "") == "user":
+                last_user = i
+        sys_done = False
+        inc_done = False
+        for i, row in enumerate(out):
+            if not isinstance(row, dict):
+                continue
+            tag = str(row.get("tag") or "")
+            role = str(row.get("role") or "")
+            if not sys_done and (tag == "system" or role == "system"):
+                row["content"] = (RequestLog._late_merge_text(row.get("content"), system_text)
+                                  if native else system_text)
+                sys_done = True
+                continue
+            if incoming_text is not None and not inc_done and (
+                    tag == "incoming" or (i == last_user and role == "user")):
+                row["content"] = (RequestLog._late_merge_text(row.get("content"), incoming_text)
+                                  if native else incoming_text)
+                inc_done = True
+        if not sys_done and system_text:
+            out.insert(0, {"role": "system", "content": system_text, "tag": "system"})
+        if incoming_text is not None:
+            if not inc_done and incoming_text:
+                out.append({"role": "user", "content": incoming_text, "tag": "incoming"})
+            elif not inc_done and not incoming_text:
+                out = [r for r in out if not (
+                    isinstance(r, dict) and (str(r.get("tag") or "") == "incoming"
+                                             or str(r.get("role") or "") == "user"))]
+        return out
+
     def stage(
         self,
         sid: str,
@@ -1706,6 +1775,8 @@ class RequestLog:
         try:
             self._late[(sid, str(event_id or ""))] = {
                 "ts": now,
+                # 用户 m04433：响应时要按最终 request 重建 user 段，不能只留 system 的 Prompt 列表。
+                "request": request,
                 "prompts": list(raw_list),
                 "dynamic_position": dynamic_position,
                 "memory_position": memory_position,
@@ -1833,12 +1904,18 @@ class RequestLog:
         return None
 
     def late_render(self, sid: str, event_id: str = "") -> bool:
-        """模型回话时把 system 段再渲染一遍，补上框架后填的值（用户 m24756）。
+        """模型回话时按最终 request 重建快照的提示词部分。
 
-        快照是在 ON_LLM_REQUEST 那一刻 `to_string()` 定格的，而框架在钩子之后
-        才往 format 段塞 `message_types` / `root_tags`（assemble 阶段）。Prompt
-        的 `to_string()` 不缓存，所以只要还握着同一批对象，晚一点再渲染就能拿到
-        模型真正看到的那份文本。这里只换文本，不动 ②/③ 的切分与其它字段。
+        用户 m24756：快照是在 ON_LLM_REQUEST 那一刻 to_string() 定格的，而框架在
+        钩子之后才往 format 段塞 message_types / root_tags。Prompt 的 to_string()
+        不缓存，所以只要还握着同一批对象，晚一点再渲染就能拿到模型真正看到的那份
+        文本。
+
+        用户 m04433：排在咱们后面跑的插件（Alife 2.22.25 重装后）会把记忆追加到
+        request.user_prompt，钩子那一刻 stage() 已经拍完，原来的 late_render 只补
+        system，user 侧就永远缺这一段。这里改成响应时用同一个 request 重新取
+        system_prompt / user_prompt，system 与 user 一起重算；record 里的 messages、
+        usage、trace、窗口等字段原样保留，不重跑 stage 的缓存前缀记账。
         """
         key = (str(sid or ""), str(event_id or ""))
         late = self._late.pop(key, None)
@@ -1847,6 +1924,7 @@ class RequestLog:
         record = self._pending.get(key)
         if not isinstance(record, dict):
             return False
+        req = late.get("request")
         dynamic_position = str(late.get("dynamic_position") or "latest_user")
         memory_position = str(late.get("memory_position") or "system")
         static_names: list[str] = []
@@ -1856,11 +1934,14 @@ class RequestLog:
         sys_parts: list[dict] = []
         errors: list[str] = []
         parts: list[str] = []
-        for idx, p in enumerate(late.get("prompts") or []):
+        names: list[str] = []
+        raw_prompts = list(getattr(req, "system_prompt", None) or late.get("prompts") or [])
+        for idx, p in enumerate(raw_prompts):
             try:
                 nm = getattr(p, "name", "") or ""
             except Exception:
                 nm = "?"
+            names.append(nm)
             try:
                 to_string = getattr(p, "to_string", None)
                 text = to_string() if callable(to_string) else str(p)
@@ -1876,29 +1957,97 @@ class RequestLog:
             else:
                 static_names.append(nm)
                 static_parts.append(text)
-        tail_body = [(str(nm), str(t)) for nm, t in (late.get("tail_body") or [])]
+
+        user_ready = req is not None
+        up_parts: list[tuple[str, str]] = []
+        up_dynamic: list[tuple[str, str]] = []
+        up_seq: list[tuple[str, str]] = []
+        user_prompt = ""
+        if user_ready:
+            try:
+                for p in getattr(req, "user_prompt", None) or []:
+                    to_string = getattr(p, "to_string", None)
+                    text = to_string() if callable(to_string) else str(p)
+                    nm = getattr(p, "name", "") or ""
+                    up_seq.append((nm, text))
+                    if (nm in TAIL_MARK_NAMES or nm in DYNAMIC_PROMPT_NAMES
+                            or nm == MEMORY_PROMPT_NAME or nm == DYNAMIC_TAIL_NAME):
+                        up_dynamic.append((nm, text))
+                    else:
+                        up_parts.append((nm, text))
+                        user_prompt += text
+            except Exception:
+                user_ready = False
+                up_parts, up_dynamic, up_seq, user_prompt = [], [], [], ""
+        if user_ready:
+            tail_body = [(nm, t) for nm, t in up_dynamic if nm not in TAIL_MARK_NAMES]
+        else:
+            tail_body = [(str(nm), str(t)) for nm, t in (late.get("tail_body") or [])]
+
         for nm, text in tail_body:
             if nm not in relocated_names:
                 relocated_names.append(nm)
             sys_parts.append({"name": nm, "chars": len(text), "relocated": True})
         system_text = "".join(parts)
-        old_text = str(record.get("system_prompt") or "")
-        if system_text == old_text:
-            return False
         static_text = "".join(static_parts)
         relocated_text = _join_reloc_blocks([t for _, t in tail_body] + relocated_parts)
+        old_system = str(record.get("system_prompt") or "")
+        old_user = str(record.get("user_prompt") or "")
+        new_user = user_prompt if user_ready else old_user
+        if system_text == old_system and new_user == old_user:
+            return False
+
         record["system_prompt"] = system_text
+        record["system_prompt_names"] = names
+        record["system_prompt_count"] = len(names)
+        record["system_prompt_errors"] = errors
         record["system_static"] = static_text
         record["system_static_names"] = static_names
         record["system_relocated"] = relocated_text
         record["system_relocated_names"] = relocated_names
         record["system_parts"] = sys_parts
-        record["system_prompt_errors"] = errors
-        # 用户 m24756：标一下这份快照是模型回话之后补渲染的，不是钩子那一刻的定格。
-        record["late_bound"] = True
-        record["late_bound_at"] = time.time()
+        if user_ready:
+            record["user_prompt"] = user_prompt
+            record["user_prompt_parts"] = [{"name": nm, "text": text} for nm, text in up_parts]
+            pos = record.get("prompt_positions")
+            if isinstance(pos, dict):
+                pos["actual"] = "tail" if up_dynamic else "head"
+
+        incoming_text = None
+        if user_ready:
+            new_assembled = self._assemble(
+                static_text, record.get("messages") or [], relocated_text,
+                up_parts, bool(up_dynamic), up_seq)
+            incoming_text = ""
+            for row in new_assembled:
+                if isinstance(row, dict) and str(row.get("tag") or "") == "incoming":
+                    incoming_text = str(row.get("content") or "")
+                    break
+            if isinstance(record.get("assembled"), list):
+                record["assembled"] = self._late_patch_rows(
+                    record["assembled"], system_text, incoming_text, False)
+            else:
+                record["assembled"] = new_assembled
+            if isinstance(record.get("assembled_with_native"), list):
+                record["assembled_with_native"] = self._late_patch_rows(
+                    record["assembled_with_native"], system_text, incoming_text, True)
+        else:
+            if isinstance(record.get("assembled"), list):
+                record["assembled"] = self._late_patch_rows(
+                    record["assembled"], system_text, None, False)
+            if isinstance(record.get("assembled_with_native"), list):
+                record["assembled_with_native"] = self._late_patch_rows(
+                    record["assembled_with_native"], system_text, None, True)
+
         sections = record.get("sections")
         if isinstance(sections, list):
+            incoming_chars = None
+            if user_ready:
+                incoming_msgs = record.get("incoming_messages")
+                if isinstance(incoming_msgs, list) and record.get("history_messages") is not None:
+                    incoming_chars = sum(_msg_chars(r) for r in incoming_msgs)
+                else:
+                    incoming_chars = sum(len(t) for _, t in up_parts)
             for sec in sections:
                 if not isinstance(sec, dict):
                     continue
@@ -1906,16 +2055,13 @@ class RequestLog:
                     sec["chars"] = len(static_text)
                 elif sec.get("key") == "relocated":
                     sec["chars"] = len(relocated_text)
+                elif sec.get("key") == "incoming" and incoming_chars is not None:
+                    sec["chars"] = incoming_chars
             record["total_chars"] = sum(
                 int(s.get("chars") or 0) for s in sections if isinstance(s, dict))
-        for field in ("assembled", "assembled_with_native"):
-            rows = record.get(field)
-            if not isinstance(rows, list):
-                continue
-            for row in rows:
-                if isinstance(row, dict) and str(row.get("role") or "") == "system":
-                    row["content"] = system_text
-                    break
+
+        record["late_bound"] = True
+        record["late_bound_at"] = time.time()
         try:
             record["payload_bytes"] = len(json.dumps(
                 [{"role": a.get("role"), "content": a.get("content")}
@@ -1923,11 +2069,20 @@ class RequestLog:
                 ensure_ascii=False).encode("utf-8"))
         except Exception:
             pass
+        try:
+            source = ("assembled_with_native" if isinstance(
+                record.get("assembled_with_native"), list) else "assembled")
+            metrics = payload_metrics({source: record.get(source)})
+            for mk, mv in metrics.items():
+                record[mk] = mv
+        except Exception:
+            logger.debug("[multi-decision] 快照重建后重估体积失败（已吞掉）", exc_info=True)
         self._save_inflight(sid, event_id, record)
         logger.info(
-            "[multi-decision] %s 快照补渲染：system %d → %d 字符（框架后填的段已补上）",
-            sid or "?", len(old_text), len(system_text))
+            "[multi-decision] %s 快照按最终请求重建：system %d → %d，user %d → %d",
+            sid or "?", len(old_system), len(system_text), len(old_user), len(new_user))
         return True
+
     # ------------------------------------------------------- 在飞记录（热重载兜底）
 
     def _inflight_path(self, sid: str, event_id: str) -> Path:
@@ -3385,6 +3540,15 @@ class RequestLog:
             if mtime > newest:
                 newest = mtime
         return (len(entries), newest)
+
+    def records_sig(self, sid: str) -> tuple:
+        """对外暴露的目录指纹（文件数 + 最新 mtime_ns），给记录页每秒探测用。
+
+        用户 m3394 图2：记录页原来每 5 秒整轮拉一次正文，新记录最坏要等 5 秒多才
+        出现。前端改成每秒问一次这个指纹，变了才拉正文；这里只 scandir 一次目录，
+        不读文件内容。
+        """
+        return self._rounds_sig(sid)
 
     def list_rounds_cached(self, sid: str, limit: int = 20, light: bool = False) -> list:
         """list_rounds 的缓存版：目录指纹没变就直接复用上次算好的摘要行。

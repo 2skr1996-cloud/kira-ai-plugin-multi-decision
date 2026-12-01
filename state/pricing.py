@@ -406,7 +406,10 @@ class Pricing:
                 cached += c
                 is_peak, missing_time = _event_period(peak, event.get("ts"))
                 unknown_time = unknown_time or missing_time
-                approximate = approximate or missing_time or event.get("timestamp_source") != "request_start"
+                # 用户 m03716：峰价没启用时，事件时间只影响能不能判断时段，
+                # 不影响单价；历史事件时间不精确不能把整行标成近似。
+                approximate = approximate or (bool(peak.get("enabled")) and (
+                    missing_time or event.get("timestamp_source") != "request_start"))
                 rate_in, rate_out = pin, pout
                 rate_cache = pcache if pcache > 0 else pin
                 if is_peak:

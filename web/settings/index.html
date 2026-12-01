@@ -35,6 +35,36 @@
   if(th) e.setAttribute("data-theme", th);
   function release(){ e.classList.remove("booting"); }
   window.__releaseBoot = release;
+
+  // 用户 m29525 第 3 条：设置页同理。但「首页」方向要先走草稿确认与 flushPendingSave，
+  // 早到的点击只排队并显示加载态，等 app.js 绑定 onclick 后由 __mdpTakePendingHome() 补一次。
+  var earlyHomePending = false;
+  function earlyHomeBtn(){ return d.getElementById("btn-home"); }
+  function earlyHomeBusy(on){
+    var b = earlyHomeBtn();
+    if(!b) return;
+    if(on){ b.setAttribute("aria-busy", "true"); b.style.cursor = "progress"; b.style.opacity = ".65"; }
+    else { b.removeAttribute("aria-busy"); b.style.cursor = ""; b.style.opacity = ""; }
+  }
+  window.__mdpTakePendingHome = function(){
+    if(!earlyHomePending) return false;
+    earlyHomePending = false;
+    earlyHomeBusy(false);
+    return true;
+  };
+  d.addEventListener("click", function(ev){
+    if(ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    var b = ev.target && ev.target.closest ? ev.target.closest("#btn-home") : null;
+    if(!b || b.onclick) return;
+    if(d.getElementById("btn-settings")) return;   // 首页的「首页」是当前页签，不接管
+    ev.preventDefault();
+    if(earlyHomePending) return;
+    earlyHomePending = true;
+    earlyHomeBusy(true);
+    setTimeout(function(){
+      if(earlyHomePending){ earlyHomePending = false; earlyHomeBusy(false); }
+    }, 10000);
+  }, true);
   setTimeout(release, 1500);
   try{
     var p = window.parent;
@@ -279,14 +309,15 @@ html.booting *,html.booting *::before,html.booting *::after{transition:none!impo
 .chip b{cursor:pointer;color:var(--muted);font-weight:400;}
 .chip b:hover{color:var(--bad);}
 #check-bar{margin-bottom:12px;}
-/* 用户 m24700 第 ③⑤ 条：兼容自检条——通过时安静一行，有问题变琥珀色并把跳过项写出来 */
-.compatbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px;padding:7px 12px;
-  border:1px solid var(--line);border-radius:9px;background:var(--soft);color:var(--muted);
-  font-size:12px;line-height:1.5;}
+/* 用户 m24700 第 ③⑤ 条：兼容自检条——通过时安静一行，有问题变琥珀色并把跳过项写出来。
+   用户 m26146 图3：挪到「首页/设置」下面一行，外观对齐首页的运行状态条（.hbar）。 */
+.compatbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 4px;padding:8px 12px;
+  border:1px solid rgba(16,185,129,.45);border-radius:10px;background:rgba(16,185,129,.10);color:var(--muted);
+  font-size:12.5px;line-height:1.5;}
 .compatbar[hidden]{display:none;}
-.compatbar .cb-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:none;}
-.compatbar.warn{border-color:rgba(245,158,11,.38);}
-.compatbar.warn .cb-dot{background:var(--warn);}
+.compatbar .cb-dot{width:8px;height:8px;border-radius:50%;background:#10b981;flex:0 0 auto;}
+.compatbar.warn{border-color:rgba(245,165,36,.55);background:rgba(245,165,36,.12);}
+.compatbar.warn .cb-dot{background:#f5a524;}
 .compatbar b{color:var(--text);font-weight:600;}
 .compatbar .cb-skip{color:var(--warn);}
 /* v3.73（用户 m24918 澄清第 1 条）：只留一行，文字靠左；要的是行内垂直居中，不是水平居中。 */
@@ -1581,6 +1612,10 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .ptable .pt .pl .plt-hit{color:#10b981;}
   .ptable .pt .pl .plt-out{color:#8b5cf6;}
   .ptable .ph{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;}
+  .ptable .puc-hit{display:inline-grid;grid-template-columns:max-content max-content;column-gap:10px;align-items:baseline;justify-content:start;text-align:left;}
+  .ptable .puc-hit .pl{display:contents;}
+  .ptable .puc-hit .pln{color:var(--accent);font-weight:400;}
+  .ptable .puc-hit .plv{display:block;text-align:right;font-variant-numeric:tabular-nums;}
   .ptable .ph .pdim{color:var(--muted);font-weight:400;}
   /* 用户本轮：第 8 列「费用」——当前区间这一行花了多少钱；数字写法与顶部总计同一套（数字 + 小号单位）。 */
   .ptable .pcostc{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}
@@ -1589,9 +1624,10 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .ptable .pcostc .pdim{color:var(--muted);font-weight:400;}
   /* 用户 m19461 图7：命中率与费用两列里「插件名 + 数值」那几行，跟请求列一样用强调色。 */
   .ptable .ph .pl.pplug,.ptable .pcostc .pl.pplug{color:var(--accent);font-weight:400;}
-  /* 用户 m20864 图1：插件子行缩进一格加个小箭头，跟主行一眼分得开，也对得齐。 */
-  .ptable .ph .pl.pplug,.ptable .pcostc .pl.pplug{padding-left:9px;}
-  .ptable .ph .pl.pplug::before,.ptable .pcostc .pl.pplug::before{content:"↳";margin-right:2px;opacity:.55;}
+  /* 用户 m20864 图1：费用列的插件子行缩进一格加个小箭头，跟主行一眼分得开，也对得齐。
+     用户 m27354 图2：缓存命中列不再用箭头，改成两列网格——左边插件名，右边百分比单独右对齐。 */
+  .ptable .pcostc .pl.pplug{padding-left:9px;}
+  .ptable .pcostc .pl.pplug::before{content:"↳";margin-right:2px;opacity:.55;}
   /* 用户 m00153：两个开关各占一列，单元格里只放勾选框，含义由列头说明。 */
   .ptable .psw{text-align:center;}
   .ptable .psw input[type=checkbox]{width:15px;height:15px;margin:0;cursor:pointer;accent-color:var(--accent);}
@@ -1737,8 +1773,10 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
 @keyframes ppan{from{transform:translateX(var(--pdx,0px));}to{transform:none;}}
 /* 用户 m20864 图5：换纵轴量程时曲线从旧高度缓缓升降到新高度（--pdy 由 lib-4.js 写），
    只动曲线和它的价格标签，柱子和坐标轴直接是新高度。 */
-.plinewrap.settle{animation:plineSettle .28s cubic-bezier(.22,.7,.3,1) both;}
-@keyframes plineSettle{from{transform:translateY(var(--pdy,0px));opacity:.45;}to{transform:none;opacity:1;}}
+.plinewrap.settle{animation:plineSettle var(--psdur,.28s) cubic-bezier(.22,.7,.3,1) both;}
+/* 用户 m32065：去掉透明度那一段——每重画一次曲线都从 45% 淡回来，快滚时连着闪，看着像曲线在跳。 */
+/* 只留纵向的升降就够了。 */
+@keyframes plineSettle{from{transform:translateY(var(--pdy,0px));}to{transform:none;}}
 /* 用户 m18000：pad 天是「离开窗口」的那几天，跟可见窗口画在同一层，滑完整组推出裁切框，
    边上不会留半根柱子；整块只有一层，也就没有「重叠画面」。 */
 .ppad{animation:ppadOut var(--pdur,.18s) linear both;}
@@ -1746,14 +1784,14 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
 /* 用户 m19461 第 4 条：周末 / 法定节假日给柱图垫一层底色，跟柱子一起平移；
    调休上班的那天按工作日画，不垫。 */
 .pband{pointer-events:none;}
-.pband.wk{fill:rgba(100,116,139,.14);}
+.pband.wk{fill:rgba(139,92,246,.13);}
 .pband.hd{fill:rgba(245,158,11,.20);stroke:rgba(245,158,11,.45);stroke-width:1;}
-html[data-theme="dark"] .pband.wk{fill:rgba(148,163,184,.16);}
+html[data-theme="dark"] .pband.wk{fill:rgba(167,139,250,.17);}
 html[data-theme="dark"] .pband.hd{fill:rgba(245,158,11,.24);stroke:rgba(245,158,11,.50);}
 /* 用户 m20864 图2：图例里给「周末 / 节假日」两枚色块说明，颜色跟柱子后面的底色对得上。 */
-.pbl-s.wk{background:rgba(100,116,139,.30);}
+.pbl-s.wk{background:rgba(139,92,246,.30);}
 .pbl-s.hd{background:rgba(245,158,11,.42);box-shadow:inset 0 0 0 1px rgba(245,158,11,.55);}
-html[data-theme="dark"] .pbl-s.wk{background:rgba(148,163,184,.34);}
+html[data-theme="dark"] .pbl-s.wk{background:rgba(167,139,250,.36);}
 html[data-theme="dark"] .pbl-s.hd{background:rgba(245,158,11,.46);}
 /* 用户 m20864 图4：天数太多自动简化时，卡头日期后面挂一枚小标记。 */
 .pchart-auto{margin-left:6px;padding:0 6px;height:18px;line-height:18px;border-radius:6px;
@@ -1781,10 +1819,10 @@ html[data-theme="dark"] .pbl-s.hd{background:rgba(245,158,11,.46);}
   .pcal-d:hover{background:var(--soft);}
   .pcal-d.mute{background:transparent;cursor:default;}
 /* 用户 m20864 图2：日历里也分得出周末、法定节假日、调休上班（补班按工作日画虚线）。 */
-.pcal-d.we{background:rgba(100,116,139,.12);color:var(--muted);}
+.pcal-d.we{background:rgba(139,92,246,.14);color:var(--muted);}
 .pcal-d.ho{background:rgba(245,158,11,.18);color:#b45309;font-weight:600;}
 .pcal-d.wo{box-shadow:inset 0 0 0 1px rgba(100,116,139,.35);}
-html[data-theme="dark"] .pcal-d.we{background:rgba(148,163,184,.14);}
+html[data-theme="dark"] .pcal-d.we{background:rgba(167,139,250,.18);}
 html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24;}
 .pcal-d.in{background:rgba(59,130,246,.18);}
   html[data-theme="dark"] .pcal-d.in{background:rgba(96,165,250,.24);}
@@ -1810,7 +1848,10 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   .ppie-svg + .ppie-svg{margin-left:2px;}
   /* 用户 m19461 图6：点饼心放大这张卡——卡片独占一行、饼从 124 放到 200，右侧模型图例
      不再并成「其他 N 个」，全部展开；再点一下饼心还原。 */
-  .ppie-hit{cursor:zoom-in;}
+  /* 用户 m32065：放大光标只给卡片里的饼。弹层里是同一套 svg，原规则没限定作用域，
+     弹层中间那只饼鼠标过去还是放大镜，可在那儿点它什么也不会发生。 */
+  .pchart-pie .ppie-hit{cursor:zoom-in;}
+  .ppie-modal .ppie-hit{cursor:default;}
   .pchart-pie.zoomed{grid-column:1/-1;}
   .pchart-pie.zoomed .ppie-wrap{max-width:920px;height:auto;min-height:236px;padding:6px 0;}
   .pchart-pie.zoomed .pleg-right{flex:0 0 auto;max-width:none;}
@@ -1821,7 +1862,7 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   .ppie-mask{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;
     padding:24px;background:rgba(15,23,42,.46);overscroll-behavior:contain;}
   html[data-theme="dark"] .ppie-mask{background:rgba(2,6,23,.62);}
-  .ppie-modal{position:relative;width:min(940px,100%);max-height:min(84vh,760px);overflow:auto;
+  .ppie-modal{position:relative;width:min(1120px,100%);max-height:min(84vh,760px);overflow:auto;
     background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:16px;
     box-shadow:0 24px 64px rgba(15,23,42,.28);padding:14px 20px 18px;}
   html[data-theme="dark"] .ppie-modal{box-shadow:0 24px 64px rgba(0,0,0,.55);}
@@ -1831,12 +1872,14 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   .ppie-mx{margin-left:auto;border:0;background:transparent;color:var(--muted);font-size:20px;line-height:1;
     cursor:pointer;padding:0 6px 3px;border-radius:8px;}
   .ppie-mx:hover{background:var(--soft);color:var(--text);}
-  /* 用户 m20864 图5：弹窗改成「上面两个饼、下面并排两栏明细」——饼不带图例和引线，
-     明细表才写名字与占比，三套东西不再挤在同一个横向区域里互相压字。 */
-  .ppie-mbody{display:flex;flex-direction:column;gap:14px;}
-  .ppie-mpie{display:flex;align-items:center;justify-content:center;gap:26px;flex-wrap:wrap;min-width:0;}
+  /* 用户 m20864 图5：弹窗改成「中间两个饼、左右各一栏明细」——饼不带图例和引线，
+     明细表才写名字与占比，三套东西不再挤在同一个横向区域里互相压字。
+     用户 m27354：明细回到饼图两侧，中间只留两个饼。 */
+  .ppie-mbody{display:grid;grid-template-columns:minmax(0,1fr) 402px minmax(0,1fr);gap:20px;align-items:start;}
+  .ppie-mbody.solo{display:flex;flex-direction:column;gap:14px;}
+  .ppie-mpie{display:flex;align-items:center;justify-content:center;gap:26px;flex-wrap:wrap;min-width:0;align-self:center;}
   .ppie-mwrap .ppie-wrap{height:auto;min-height:0;max-width:none;gap:8px;}
-  .ppie-mlists{display:grid;grid-template-columns:1fr 1fr;gap:24px;border-top:1px solid var(--line);padding-top:12px;}
+  .ppie-mside{min-width:0;align-self:start;}
   .ppie-mlist{display:flex;flex-direction:column;min-width:0;}
   .ppie-mlt{font-size:12px;color:var(--muted);margin:0 0 6px;}
   .ppie-mrow{display:grid;grid-template-columns:8px minmax(0,1fr) auto 48px;align-items:center;gap:8px;
@@ -1846,11 +1889,17 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   .ppie-mn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .ppie-mv{font-variant-numeric:tabular-nums;}
   .ppie-mp{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;}
+  @media(max-width:960px){
+    .ppie-mbody{grid-template-columns:minmax(0,1fr);}
+    .ppie-mpie{grid-row:1;align-self:auto;}
+    .ppie-mside.ppie-mleft{grid-row:2;}
+    .ppie-mside.ppie-mright{grid-row:3;}
+  }
   /* 图2：区间弹层里的小图例（周末 / 节假日 / 调休上班），跟日历格子一个颜色。 */
   .pcal-mk{display:flex;gap:12px;margin:8px 2px 0;font-size:11px;color:var(--muted);}
   .pcal-mk span{display:inline-flex;align-items:center;gap:4px;}
   .pcal-mk i{width:9px;height:9px;border-radius:3px;display:inline-block;}
-  .pcal-mk i.we{background:rgba(100,116,139,.34);}
+  .pcal-mk i.we{background:rgba(139,92,246,.36);}
   .pcal-mk i.ho{background:rgba(245,158,11,.62);}
   .pcal-mk i.wo{background:transparent;border:1px dashed rgba(100,116,139,.7);}
   /* 用户 m19461 图6：点饼心放大这张卡（旧放大档的样式保留，别再新增使用）。 */
@@ -2162,7 +2211,14 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 .pp-prev-h{display:flex;align-items:center;gap:8px;margin:-10px -12px 0;padding:8px 12px;border-bottom:1px solid var(--line);}
 .pp-prev-h h4{margin:0;font-size:12.5px;font-weight:600;}
 .pp-prev-h .pp-h4s{font-size:11px;font-weight:400;color:var(--muted);}
-.pp-prev-acts{margin-left:auto;display:flex;gap:3px;}
+/* 用户 m20154 图2：标题行右侧统计正文字符数与固定 / 动态占比；实时窗口不计入分母。 */
+.pp-prev-h .pp-prev-stats{flex:0 1 auto;min-width:0;font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pp-prev-h .pp-prev-stats:empty{display:none;}
+.pp-prev-acts{margin-left:6px;display:flex;gap:3px;}
+/* 用户 m03644：恢复默认挪到预览卡标题行，排在复制 / 放大图标左边。 */
+.pp-prev-h .dmini[data-pm-action="inherit"]{flex:none;margin-left:auto;height:20px;line-height:18px;padding:0 8px;
+  font-size:10.5px;border-radius:7px;border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;}
+.pp-prev-h .dmini[data-pm-action="inherit"]:hover{border-color:var(--accent);background:var(--accent-soft2);}
 /* 用户 m15201：复制 / 放大改成两个图标，紧凑靠右（以前是文字按钮，占得宽）。 */
 .pp-prev-acts .pm-ico{width:22px;min-width:0;padding:0;font-size:13px;height:22px;}
 .pp-prev-acts .pm-ico.ok{color:var(--ok);}
@@ -2215,6 +2271,63 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 .pp-prev.big .pp-prev-box.sys{flex:1 1 auto;min-height:0;}
 .pp-prev.big .psegbox{max-height:26vh;}
 .pp-prev.big .pm-dyn{max-height:32vh;}
+/* 用户 m01358：右侧预览改成按模块分块——一块一张卡，自写文本块可直接在块里编辑（不自动保存）。 */
+/* 用户 m01987：右侧预览回到直接展开——块里不滚，只有这一层滚；块的正文与编辑框都按内容长高。 */
+/* 用户 m18118：块列表原来用 flex 纵排，空间不够时子块会被压扁成一两行；改成普通块流，块只按内容长高。 */
+.pp-blocks{flex:1 1 auto;min-height:0;overflow:auto;display:block;margin:8px -12px 0;padding:0 12px 8px;scrollbar-width:thin;}
+.pp-blocks>.pp-blk+.pp-blk{margin-top:6px;}
+.pp-blocks::-webkit-scrollbar{width:8px;height:8px;}
+.pp-blocks::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px;}
+.pp-blocks::-webkit-scrollbar-track{background:transparent;}
+.pp-blk{flex:0 0 auto;border:1px solid var(--line);border-radius:8px;background:rgba(127,127,127,.03);overflow:hidden;}
+.pp-blk-h{display:flex;align-items:center;gap:4px;padding:4px 8px 4px 4px;background:rgba(127,127,127,.05);border-bottom:1px solid var(--line);}
+/* 用户 m14129 第 2 条：右侧快照每块标题栏最前面的折叠按钮，不是实时块才给。 */
+.pp-blk-fold{flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:16px;padding:0 3px;border:0;border-radius:4px;background:transparent;color:var(--muted);font-size:10px;line-height:1;white-space:nowrap;cursor:pointer;}
+.pp-blk-fold:hover{background:var(--soft);color:var(--text);}
+/* 用户 m17383 图2：实时窗口没有折叠按钮，用一块同宽占位把它后面的序号顶到与其它块同一列。 */
+.pp-blk-fold-ghost{flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:16px;padding:0 3px;font-size:10px;line-height:1;white-space:nowrap;visibility:hidden;pointer-events:none;}
+.pp-blk.folded > :not(.pp-blk-h){display:none;}
+.pp-blk.folded > .pp-blk-h{border-bottom-color:transparent;}
+/* 用户 m17383 图1：序号格原来固定 18px，两位数左边空出一截，把「折叠」到序号的距离撑大了；收窄到刚好放两位数。 */
+/* 用户 m1899：「展开」按钮自带 3px 内边距，负 2px 抵掉后，字到序号的净距正好 5px。 */
+.pp-blk-n{flex:none;width:13px;font-size:10.5px;color:var(--muted);text-align:left;margin-left:-2px;}
+.pp-blk-t{min-width:0;font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pp-blk-tag{flex:none;font-size:10px;line-height:15px;padding:0 6px;border-radius:999px;border:1px solid var(--line);color:var(--muted);}
+.pp-blk-tag.dyn{color:var(--accent);border-color:rgba(59,130,246,.45);}
+.pp-blk-tag.edt{color:var(--ok);border-color:rgba(52,199,123,.4);}
+.pp-blk-tag.lock{color:var(--muted);border-color:var(--line);background:var(--soft);}
+/* 用户 m19866（A84）：root_tags 当前为空，标题里的令牌旁加一句小字，说明不是模板没展开。 */
+.pp-blk-tag.rtempty{color:#f59e0b;border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.10);}
+.pp-blk-c{margin-left:auto;flex:none;font-size:10.5px;color:var(--muted);white-space:nowrap;}
+.pp-blk-pre{margin:0;padding:6px 9px 8px;max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11.5px;line-height:1.65;color:var(--text);}
+.pp-blk-edit{display:block;width:100%;box-sizing:border-box;border:0;background:transparent;color:var(--text);padding:6px 9px 8px;min-height:46px;max-height:none;resize:none;overflow:hidden;font-family:inherit;font-size:11.5px;line-height:1.65;outline:none;}
+.pp-blk-edit:focus{background:rgba(59,130,246,.06);}
+/* 用户 m18321 第 7/8 条：正文里的占位符与根标签高亮；可编辑块用一层同步高亮垫在 textarea 下面。 */
+.pp-blk-pre .pp-hl{background:rgba(245,158,11,.38);color:var(--text);white-space:nowrap;border-radius:3px;box-shadow:inset 0 -2px 0 rgba(245,158,11,.95);}
+.pp-edit-wrap{position:relative;}
+.pp-edit-hl{position:absolute;inset:0;padding:6px 9px 8px;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:11.5px;line-height:1.65;color:transparent;pointer-events:none;overflow:hidden;}
+.pp-edit-hl .pp-hl{color:transparent;background:rgba(245,158,11,.38);border-radius:3px;box-shadow:inset 0 -2px 0 rgba(245,158,11,.95);}
+.pp-edit-wrap .pp-blk-edit{position:relative;z-index:1;overflow-wrap:anywhere;}
+.pp-blk.isrt{border-color:rgba(59,130,246,.45);background:rgba(59,130,246,.07);}
+.pp-blk.isrt .pp-blk-h{border-bottom:0;}
+.pp-blk-h>.pp-blk-rtinfo{margin-left:auto;flex:none;font-size:10.5px;color:var(--muted);white-space:nowrap;height:18px;line-height:18px;}
+.pp-blk-rt{display:flex;align-items:center;gap:8px;padding:6px 9px 8px;font-size:11.5px;color:var(--muted);}
+.pp-blk-rtn{font-weight:600;color:var(--accent);}
+.pp-blk-empty{padding:12px;color:var(--muted);font-size:12px;text-align:center;}
+/* 用户 m03644：「系统默认 / 插件 / 动态段」三种底色图例挂在左卡「模型设置」这一行，颜色与左栏行一致。 */
+.pm-toolbar .pm-legend{display:inline-flex;align-items:center;gap:10px;margin-left:auto;flex:none;font-size:10.5px;
+  color:var(--muted);white-space:nowrap;}
+.pm-toolbar .pm-legend-i{display:inline-flex;align-items:center;gap:5px;}
+.pm-toolbar .pm-legend-dot{width:10px;height:10px;border-radius:3px;flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18);}
+.pm-toolbar .pm-legend-dot.sys{background:#38b28c;}
+.pm-toolbar .pm-legend-dot.plug{background:#e0a52e;}
+.pm-toolbar .pm-legend-dot.dyn{background:#a06bff;}
+.pp-prev-h .pp-prev-status{flex:1 1 auto;min-width:0;text-align:right;font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:16px;}
+.pp-prev-h .pp-prev-status:empty{display:none;}
+.pp-blk-h .pp-blk-save{flex:none;height:20px;line-height:18px;padding:0 7px;font-size:10px;margin-left:2px;}
+
+.pp-prev.big .pp-blocks{overflow:auto;min-height:0;}
+.pp-prev.big .pp-blk-pre,.pp-prev.big .pp-blk-edit{max-height:none;}
 @media (max-width:1180px){.pp-pane{grid-template-columns:1fr;}.pp-right{position:static;}}
 
 /* Shared prompt layout editor（v4.10 紧凑版）：一行一个模块，正文默认折叠。 */
@@ -2277,6 +2390,8 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 .pm-updnotice-t{flex:1 1 auto;min-width:0;}
 .pm-updnotice-x{flex:0 0 auto;border:0;background:none;padding:0 2px;font-size:14px;line-height:1.2;color:var(--muted);cursor:pointer;}
 .pm-updnotice-x:hover{color:var(--accent);border-color:transparent;}
+.pm-fmtcheck{display:flex;align-items:flex-start;gap:8px;margin:0 0 8px;padding:6px 10px;border:1px solid rgba(245,158,11,.45);border-left:3px solid #f59e0b;border-radius:8px;background:rgba(245,158,11,.10);font-size:11.5px;line-height:1.55;color:#ffd48a;}
+.pm-fmtcheck-t{flex:1 1 auto;min-width:0;}
 .pm-modnotice{display:flex;align-items:center;gap:8px;margin:2px 0 6px;padding:4px 8px;border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:7px;background:rgba(59,130,246,.07);font-size:11.5px;line-height:1.5;color:var(--text);}
 .pm-modnotice-t{flex:1 1 auto;min-width:0;}
 .pm-modnotice-go{flex:0 0 auto;}
@@ -2312,6 +2427,12 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 .pp-right .dpre.tall{max-height:min(46vh,430px);}
 .pp-prev .psegbox{max-height:22vh;}
 .panel.pp-panel{overflow:visible;}
+/* 用户 m14129 第 1 条：提示词页自己按窗口算高，底部不需要 .wrap 的 40px 内边距和最后一组
+   16px 外边距。留着会让整页比窗口高 56px，刷新时 Chrome 恢复滚动位置，快照卡跟着跳一下。 */
+@media (min-width:1181px){
+  body.pg-prompt .wrap{padding-bottom:0;}
+  body.pg-prompt #settings > .setgrp:last-child{margin-bottom:0;}
+}
 /* 用户 m14864：1024–1180 这段宽度下左右两栏已经叠成一列（见下面 .pp-pane 的 1180 断点），
    但「整页不滚、左右各自滚」的定高布局还在，两栏各被压到一百多像素高，预览卡里的系统提示词
    盒子被挤成 0 高、正文溢出盖到下面的动态段上，看起来像两版提示词叠在一起。
@@ -2459,6 +2580,12 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 .ptpl-mini.on{border-color:var(--accent);background:rgba(59,130,246,.10);color:var(--text);}
 .ptpl-mini b{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
 .ptpl-mini .ptpl-n{margin-left:auto;}
+.ptpl-item{position:relative;min-width:0;}
+.ptpl-item .ptpl-mini{padding-right:50px;}
+.ptpl-pen{flex:none;font-size:10px;line-height:1;opacity:.62;position:relative;top:-1px;}
+.pm-pen{flex:none;font-size:10px;line-height:1;opacity:.62;position:relative;top:-1px;}
+.ptpl-del{position:absolute;right:6px;top:50%;transform:translateY(-50%);height:19px;padding:0 6px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--muted);font:inherit;font-size:10px;line-height:17px;cursor:pointer;z-index:1;}
+.ptpl-del:hover{color:var(--bad);border-color:var(--bad);}
 .ptpl-detail{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;margin-top:8px;}
 .ptpl-detail .ptpl-card{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;margin:0;overflow:hidden;}
 .ptpl-detail .ptpl-self{flex:1 1 auto;min-height:0;resize:none;}
@@ -2490,7 +2617,6 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 .pm-dynamic .pm-enabled{margin:0;flex:none;font-size:11px;}
 .pm-lock{flex:none;min-width:48px;text-align:center;font-size:10.5px;color:var(--muted);border:1px solid var(--line);
   border-radius:999px;padding:0 6px;margin-left:0;}
-.pm-locknote{font-size:11px;color:var(--muted);}
 .pm-hint{margin:4px 0 0;font-size:11px;color:var(--muted);line-height:1.5;}
 .pm-module-head{gap:4px;}
 .pm-meta{padding-bottom:4px;}
@@ -2525,8 +2651,8 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
   /* 用户 m02993 图1：实时窗口 / 动态段用颜色分开——一个是「位置」，一个是真注入的动态模板。 */
   /* 用户 m04617 图5：这几块的彩色左条以前是 border-left，占 3px 宽，会把标题挤得比别的行右移 2px；
      改成内阴影，颜色照旧、宽度不占，所有行的名字才在同一条竖线上。 */
-  .pm-module.pm-realtime{box-shadow:inset 3px 0 0 #4f7cff;background:linear-gradient(90deg,rgba(79,124,255,.07),rgba(79,124,255,0) 62%);}
-  .pm-module.pm-dynamic-mod{box-shadow:inset 3px 0 0 #a06bff;background:linear-gradient(90deg,rgba(160,107,255,.09),rgba(160,107,255,0) 62%);}
+  .pm-module.pm-realtime{background:linear-gradient(90deg,rgba(79,124,255,.07),rgba(79,124,255,0) 62%);}
+  .pm-module.pm-dynamic-mod{background:linear-gradient(90deg,rgba(160,107,255,.09),rgba(160,107,255,0) 62%);}
   .pm-module.pm-realtime .pm-idx,.pm-module.pm-dynamic-mod .pm-idx{font-weight:600;}
   .pm-cta{border-color:#4f7cff !important;color:#5b86ff !important;font-weight:600;}
   .pm-cta:hover{background:rgba(79,124,255,.16);}
@@ -2596,10 +2722,10 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     .pm-module-head .pm-src{flex:1 1 100%;max-width:none;}
   }
   /* 用户 m03879：系统动态段（框架自己拼的那些动态内容）单独一个颜色。 */
-  .pm-module.pm-sysdyn{box-shadow:inset 3px 0 0 #38b28c;background:linear-gradient(90deg,rgba(56,178,140,.08),rgba(56,178,140,0) 62%);}
+  .pm-module.pm-sysdyn{background:linear-gradient(90deg,rgba(56,178,140,.08),rgba(56,178,140,0) 62%);}
   .pm-module.pm-sysdyn .pm-idx{font-weight:600;color:#7fd6bd;}
   /* 用户 m23028：记忆插件注入的两段用金色标出来——它们不是框架自己的段，正文由插件现给。 */
-  .pm-module.pm-plugin{box-shadow:inset 3px 0 0 #e0a52e;background:linear-gradient(90deg,rgba(224,165,46,.10),rgba(224,165,46,0) 62%);}
+  .pm-module.pm-plugin{background:linear-gradient(90deg,rgba(224,165,46,.10),rgba(224,165,46,0) 62%);}
   .pm-module.pm-plugin .pm-idx{font-weight:600;color:#f2c14e;}
   .pm-pos-plugin{color:#f2c14e;background:rgba(224,165,46,.16);border-color:rgba(224,165,46,.36);}
   .pm-plugin .pm-meta .pm-src-note{color:#e8c07a;}
@@ -2647,11 +2773,14 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
   .pm-module-head .pm-end .pm-pos{width:50px;text-align:center;padding:0;}
   .pm-module-head .pm-end .pm-pos-none{visibility:hidden;}
   .pm-module-head .pm-chars{width:46px;}
-  /* 用户 m25796：↑↓ + 锁定三个按钮要 94px，原来定宽 62px 装不下，箭头被压进「N 字」里。
-     用户 m09986 第 8 条：最前面又加了一个折叠键，再放宽到 116px。 */
-  .pm-module-head .pm-move{width:auto;min-width:116px;justify-content:flex-end;}
-  .pm-module-head .pm-lock{width:40px;}
+  /* 用户 m01358：↑↓ 与 .pm-move 已整体移除，行尾只留锁定/复制/删除，宽度随内容。 */
   .pm-module-head .pm-desc{max-width:34%;}
+/* 用户 m01358（A7）：输出格式分块的摘要（含 {{ root_tags }}）放在标题区外，给足宽度，别缩成省略号。 */
+.pm-module-head > .pm-split-desc{flex:0 0 auto;max-width:38%;min-width:0;margin-left:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pm-module-head > .pm-split-desc{display:flex;align-items:center;min-width:0;}
+.pm-split-desc .pm-split-text{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.pm-split-desc .pm-split-tok{flex:none;white-space:nowrap;}
+.pm-module-head .pm-title{flex:0 0 auto;max-width:none;}
   @media (max-width:820px){
     .pm-module-head{flex-wrap:wrap;}
     .pm-module-head .pm-pick{flex:1 1 100%;width:auto;}
@@ -2676,6 +2805,53 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     .pm-module-head .pm-desc{max-width:none;}
     .pm-module-head .pm-end .pm-pos{width:auto;min-width:40px;padding:0 6px;}
     .pm-module-head .pm-chars{width:auto;min-width:34px;}
+  }
+
+  /* 用户 m01358：提示词左栏改成单行紧凑排序条——去掉 ↑↓，来源下拉限宽 6 字，系统默认用颜色区分。 */
+  .pm-module{position:relative;container-type:inline-size;}
+  .pm-module.pm-sys:not(.pm-plugin):not(.pm-sysdyn){background:linear-gradient(90deg,rgba(56,178,140,.12),rgba(56,178,140,.035) 46%,var(--soft) 84%);border-color:rgba(56,178,140,.28);}
+  .pm-module.pm-sys:not(.pm-plugin):not(.pm-sysdyn) .pm-idx{color:#7fd6bd;font-weight:600;}
+  .pm-module-head{display:flex;align-items:center;flex-wrap:nowrap;gap:5px;padding:3px 5px 2px 3px;cursor:grab;}
+  .pm-module-head:active{cursor:grabbing;}
+  .pm-module-head input,.pm-module-head select,.pm-module-head button,.pm-module-head label{cursor:auto;}
+  .pm-module-head .pm-idx{flex:none;width:18px;margin:0;text-align:left;font-size:10.5px;line-height:22px;font-variant-numeric:tabular-nums;}
+  .pm-module-head .pm-head-main{flex:1 1 0;min-width:56px;min-height:24px;overflow:hidden;}
+  .pm-module-head .pm-head-main .pm-title{flex:1 1 auto;min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .pm-module-head .pm-head-main .pm-label{flex:1 1 auto;min-width:0;width:100%;}
+  .pm-module-head .pm-pick,.pm-module-head .pm-pick-short{flex:0 0 96px;width:96px;min-width:0;}
+  .pm-module-head .pm-pick .pm-src{width:100%;min-width:0;}
+  /* 用户 m01358：实时窗口的来源列不是类型下拉，要保留弹性宽度；否则会被上面 96px 的
+     .pm-pick 规则一起压窄。 */
+  .pm-module-head .pm-pick.pm-pick-rt{flex:1 1 auto;width:auto;min-width:0;}
+  .pm-module-head .pm-pick.pm-pick-rt .pm-rtpick select{flex:0 1 220px;min-width:120px;}
+  .pm-module-head .pm-end{flex:none;gap:3px;margin-left:0;white-space:nowrap;}
+  .pm-module-head .pm-end .pm-pos{width:auto;max-width:52px;text-align:center;padding:0 2px;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  /* 用户 m08763：行尾宽度以前随内容（锁定 / 删除+复制）变化，把 96px 下拉一列挤歪；固定下来即可对齐。 */
+  .pm-module-head .pm-end{flex:0 0 112px;width:112px;}
+  .pm-module-head .pm-chars{width:auto;min-width:38px;text-align:right;font-variant-numeric:tabular-nums;}
+  .pm-module-head .pm-acts{display:inline-flex;align-items:center;gap:2px;flex:none;}
+  .pm-module-head .pm-acts .pm-ico{width:22px;height:22px;}
+  .pm-module-head .pm-lock{width:auto;min-width:30px;font-size:10px;}
+  .pm-module-head .pm-desc{max-width:26%;}
+  .pm-module-head > .pm-split-desc{flex:0 1 auto;max-width:34%;min-width:0;margin-left:2px;}
+  .pm-module-head .pm-split-desc .pm-split-text{flex:0 1 auto;min-width:0;}
+  .pm-module-head .pm-split-desc .pm-split-tok{flex:none;}
+  body.pm-drag-body{user-select:none;cursor:grabbing;}
+  body.pm-drag-body *{cursor:grabbing!important;}
+  .pm-module.pm-dragging{opacity:.35;}
+  .pm-drag-ghost{position:fixed;z-index:100000;pointer-events:none;margin:0;opacity:.96;box-shadow:0 14px 36px rgba(0,0,0,.35);transform:scale(1.01);}
+  .pm-drag-ghost.pm-sys{background:var(--soft);}
+  .pm-drop-ph{flex:none;border:1px dashed rgba(59,130,246,.55);background:rgba(59,130,246,.08);border-radius:9px;}
+  .pm-modules.pm-drag-on .pm-module{transition:transform .14s cubic-bezier(.2,.8,.2,1);}
+  @container (max-width:560px){
+    .pm-module-head .pm-split-desc{display:none;}
+    .pm-module-head .pm-desc{max-width:38%;}
+  }
+  @container (max-width:430px){
+    .pm-module-head{flex-wrap:wrap;row-gap:3px;}
+    .pm-module-head .pm-head-main{flex:1 1 100%;order:1;}
+    .pm-module-head .pm-pick{flex:0 0 96px;width:96px;order:2;}
+    .pm-module-head .pm-end{flex:1 1 auto;order:3;justify-content:flex-end;}
   }
   /* 用户 m05124 图2：底部那两行（按钮 + 说明）并成一段，左边缘跟「新增模块」卡对齐。 */
   .pm-foot{padding:0;margin-top:8px;border-top:1px solid var(--line);padding-top:7px;
@@ -2863,6 +3039,90 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     .cachebox .ctable td[colspan]::before{content:none;}
     .cachebox .ctable .cpair{justify-content:flex-start;}
   }
+/* 用户 m03817：四项图例（系统默认 / 自定义段 / 插件注入 / 动态注入）、实时窗分隔线、动态注入配色。 */
+/* 用户 m13081：角色扮演那一行单独描边，跟系统默认的绿色和自定义的蓝色区分开。 */
+/* 用户 m19840：左侧角色扮演行和右侧对应的块用同一套琥珀描边。 */
+.pm-module.pm-persona,.pp-blk.persona{border-color:rgba(224,165,46,.55);box-shadow:0 0 0 1px rgba(224,165,46,.16);}
+.pm-toolbar .pm-legend-dot.cust{background:#3d9bd6;}
+.pm-module.pm-custom:not(.pm-sys):not(.pm-plugin):not(.pm-sysdyn){background:linear-gradient(90deg,rgba(61,155,214,.09),rgba(61,155,214,0) 62%);border-color:rgba(61,155,214,.22);}
+.pm-module.pm-custom .pm-idx{color:#7cc4ef;font-weight:600;}
+.pm-module.pm-sysdyn.pm-dynseg{background:linear-gradient(90deg,rgba(160,107,255,.10),rgba(160,107,255,0) 62%);border-color:rgba(160,107,255,.24);}
+.pm-module.pm-sysdyn.pm-dynseg .pm-idx{color:#c8a6ff;}
+.pm-module.pm-realtime{background:transparent;border-color:transparent;box-shadow:none;border-top:1px dashed rgba(79,124,255,.42);border-radius:0;}
+.pm-module.pm-realtime .pm-idx{color:#4f7cff;font-weight:600;}
+/* 工具清单：标题就是摘要，点标题展开勾选清单 */
+.pm-tools-toggle{display:inline-flex;align-items:center;gap:4px;min-width:0;cursor:pointer;}
+.pm-tools-toggle .pm-tools-sum{flex:none;}
+.pm-tools-toggle .pm-tools-caret{flex:none;display:inline-block;font-size:9px;color:var(--muted);transition:transform .12s;}
+.pm-module.pm-tools-open .pm-tools-caret{transform:rotate(90deg);}
+.pm-tools-panel{margin:0 6px 5px 26px;}
+.pm-tools-panel .pm-tools{margin:0;border:0;background:transparent;padding:0;}
+.pm-tools-panel[hidden]{display:none;}
+/* 右栏格式块：来源说明与点击定位高亮 */
+.pp-blk-note{flex:none;font-size:10px;line-height:15px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:0 6px;white-space:nowrap;}
+.pp-blk-h .pm-token{flex:none;line-height:15px;}
+.pp-blk{transition:box-shadow .18s;}
+.pp-blk.is-focus{box-shadow:0 0 0 2px rgba(79,124,255,.55),0 0 18px rgba(79,124,255,.18);}
+.pm-toolbar [data-pm-save="order"]{flex:none;margin-left:0;}
+  /* 用户 m05290（A52/A53/A54/A56）：左栏行头收紧、实时窗同卡片、右栏块头文字同基线。 */
+  .pm-module.pm-realtime{background:var(--soft);border:1px solid rgba(79,124,255,.55);box-shadow:0 0 0 1px rgba(79,124,255,.18);border-top:1px solid rgba(79,124,255,.55);border-radius:9px;}
+  .pm-module.pm-realtime .pm-idx{color:var(--muted);font-weight:600;}
+  /* 用户 m1899：序号框原来固定 52px，框内空当让序号离勾选框 30px；改成按内容自适应、右侧不留白，字到勾选框正好 5px。 */
+  .pm-module-head .pm-idx{display:inline-flex;align-items:center;justify-content:flex-start;flex:none;width:auto;height:22px;padding:0 0 0 4px;gap:5px;border-radius:6px;cursor:grab;}
+  .pm-module-head .pm-idx.pm-idx-static{padding-left:4px;cursor:default;}
+  .pm-module-head .pm-idx.pm-idx-static::before{content:"⠿";font-size:18px;line-height:1;letter-spacing:0;visibility:hidden;}
+  .pm-module.pm-realtime .pm-module-head,.pm-module.pm-realtime .pm-module-head:active{cursor:default;}
+  .pm-module-head .pm-idx:hover{background:var(--soft);}
+  .pm-module-head .pm-idx .pm-grip{font-size:18px;line-height:1;letter-spacing:0;opacity:.62;}
+  .pm-module-head .pm-idx .pm-num{font-size:10.5px;line-height:1;font-variant-numeric:tabular-nums;}
+  .pm-module-head .pm-idx .pm-num:empty::after{content:"0";visibility:hidden;}
+  .pm-module-head .pm-enabled{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;min-width:14px;height:22px;margin:0;padding:0;gap:0;cursor:pointer;}
+  .pm-module-head .pm-enabled input{width:14px;height:14px;margin:0;}
+  .pm-module-head .pm-rtcheck{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;min-width:18px;height:22px;margin:0;padding:0;cursor:default;}
+  .pm-module-head .pm-rtcheck input{-webkit-appearance:none;appearance:none;box-sizing:border-box;width:14px;height:14px;margin:0;border:1px solid #111;border-radius:3px;opacity:1;cursor:not-allowed;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.6 5.1l2.1 2.1 4.7-4.7' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"),linear-gradient(#111,#111);background-position:center,center;background-size:10px 10px,100% 100%;background-repeat:no-repeat,no-repeat;}
+  .pm-module-head .pm-chars{order:2;flex:0 0 46px;width:46px;min-width:46px;text-align:right;font-size:10.5px;color:var(--muted);line-height:22px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+  .pm-module-head .pm-desc.pm-desc-end{order:3;flex:0 0 auto;max-width:none;margin:0;white-space:nowrap;overflow:visible;text-overflow:clip;line-height:22px;}
+  .pm-module-head .pm-pick,.pm-module-head .pm-pick-short{order:3;flex:0 0 104px;width:104px;min-width:0;}
+  .pm-module-head .pm-pick-short{position:relative;}
+  .pm-module-head .pm-pick-short .pm-src{-webkit-appearance:none;appearance:none;padding-right:17px;}
+  .pm-module-head .pm-pick-short::after{content:"";position:absolute;right:1px;top:1px;bottom:1px;width:16px;pointer-events:none;border-radius:0 6px 6px 0;background:var(--bg,#fff);z-index:1;}
+  .pm-module-head .pm-pick-short::before{content:"";position:absolute;right:6px;top:50%;width:5px;height:5px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:translateY(-70%) rotate(45deg);pointer-events:none;z-index:2;}
+  .pm-module-head .pm-end{display:contents;}
+  .pm-module-head .pm-end .pm-pos{order:1;flex:0 0 12px;width:12px;max-width:12px;margin-left:0;text-align:right;white-space:nowrap;}
+  .pm-module-head .pm-end .pm-slot{order:1;flex:0 0 12px;width:12px;max-width:12px;}
+  .pm-module-head .pm-acts{order:4;display:inline-flex;align-items:center;justify-content:flex-end;gap:2px;flex:0 0 36px;width:36px;}
+  .pm-module-head .pm-end .pm-acts:first-child{margin-left:auto;}
+  .pm-module-head .pm-end .pm-lock{flex:0 0 36px;width:36px;min-width:0;height:20px;margin:0;padding:0;font:inherit;font-size:10px;line-height:18px;text-align:center;border-radius:999px;}
+  .pm-module-head button.pm-lock.pm-remove{min-width:30px;height:20px;padding:0 7px;margin:0;font:inherit;font-size:10px;line-height:18px;color:var(--muted);background:var(--card);border:1px solid var(--line);border-radius:999px;text-align:center;cursor:pointer;}
+  .pm-module-head button.pm-lock.pm-remove:hover{color:var(--bad);border-color:var(--bad);}
+  .pp-blk-h>.pp-blk-n,.pp-blk-h>.pp-blk-t,.pp-blk-h>.pp-blk-c{height:18px;line-height:18px;}
+  .pp-blk-h>.pp-blk-t{font-size:11.5px;position:relative;top:1px;}
+  .pp-blk-h>.pp-blk-tag{position:relative;top:1px;}
+  .pp-blk-h>.pp-blk-c{font-size:10.5px;}
+  .pp-blk-h .pp-blk-copy{flex:none;height:20px;line-height:18px;padding:0 7px;font-size:10px;margin-left:2px;}
+  /* 用户 m15486（G43–G48）：模块名按内容自适应；工具清单只点「已选」；实时窗元信息靠在下拉左边；
+     插件注入的字数在「插件现给」左边、整组靠右。 */
+  .pm-module-head .pm-head-main .pm-label{field-sizing:content;flex:0 0 auto;width:auto;min-width:4em;max-width:100%;}
+  .pm-module-head .pm-tools-toggle{flex:1 1 auto;width:100%;cursor:default;}
+  .pm-module-head .pm-tools-sum{cursor:pointer;border-radius:999px;padding:0 3px;}
+  .pm-module-head .pm-tools-sum:hover{background:var(--soft);}
+  .pm-module-head .pm-tools-caret{margin-left:0;font-size:14px;line-height:1;padding-left:0;flex:none;}
+  .pm-module-head .pm-tools-title{flex:0 1 auto;min-width:0;cursor:inherit;}
+  .pm-module-head .pm-tools-chars{order:0;flex:0 0 auto;width:auto;min-width:38px;text-align:right;font-size:10.5px;color:var(--muted);line-height:22px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+  .pm-module-head .pm-tools-btn{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;height:22px;padding:0 7px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--text);font:inherit;font-size:10.5px;line-height:20px;cursor:pointer;transition:border-color .12s,background .12s;}
+  .pm-module-head .pm-tools-btn:hover{border-color:var(--accent);background:var(--accent-soft);}
+  .pm-module-head .pm-tools-btn .pm-tools-sum{margin-left:0;padding:0;border-radius:0;color:var(--text);font-size:10.5px;line-height:20px;cursor:pointer;}
+  .pm-module-head .pm-tools-btn .pm-tools-sum:hover{background:transparent;}
+.pm-module:has([data-pm-tools-toggle]) .pm-end .pm-pos,.pm-module:has([data-pm-tools-toggle]) .pm-end .pm-slot,.pm-module.pm-plugin .pm-end .pm-pos,.pm-module.pm-plugin .pm-end .pm-slot{display:none;}
+  .pm-module-head .pm-plugin-meta{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex:0 0 auto;min-width:0;}
+  .pm-module-head .pm-plugin-meta .pm-chars{order:0;flex:none;width:auto;min-width:38px;text-align:right;}
+  .pm-module-head .pm-plugin-desc{font-size:14px;color:var(--muted);white-space:nowrap;max-width:none;}
+  .pm-module.pm-plugin .pm-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .pm-module-head .pm-rtmeta{margin-left:auto;display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;min-width:0;font-size:10.5px;color:var(--muted);white-space:nowrap;}
+  .pm-module.pm-realtime .pm-end .pm-pos{display:none;}
+  .pm-module-head .pm-rtmeta .pm-rtinfo{overflow:hidden;text-overflow:ellipsis;min-width:0;line-height:20px;}
+  .pm-module-head .pm-rtmeta .dmini{height:20px;line-height:18px;padding:0 8px;font-size:10.5px;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent);}
+  .pm-module-head .pm-rtmeta .dmini:hover{background:var(--accent-soft2);border-color:var(--accent);color:var(--accent);}
 </style>
 </head>
 <body>
@@ -2887,14 +3147,167 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     <span class="grow"></span>
   </header>
 
+  <!-- 用户 m24700 第 ③⑤ 条：宿主版本、兼容探测、私有补丁准入结果，一行小字。
+       用户 m26146 图3：放在「首页/设置」下面一行，不再排在页签和范围卡之后。 -->
+  <!-- 用户 m30814 第 7 项：宿主状态条不再静态摆一句检查中提示，先隐藏；有上次结果就由下面这段脚本首帧画出来。 -->
+  <div class="compatbar" id="compat-bar" role="status" aria-live="polite" hidden></div>
+<script id="compat-cache">
+  /* 用户 m30814 第 7 项：切到设置页时，宿主状态条原来先摆一句检查中提示、等 /health 回来再闪成结果。
+     这段脚本紧跟在 #compat-bar 后面同步执行：先读 localStorage 里上次成功的 /health 结果
+     （带结构版本 + 时间戳）直接画出来；没有缓存（首次访问）就保持隐藏，等 app.js 的
+     /health 回来再显示，不显示假的「运行正常」；旧结构 / 损坏 / 过期的缓存一律当没有。
+     app.js 的 /health 请求时机和失败处理没变：loadCompatBar() 里照旧 get(API + "/health")，
+     拿到结果转给这里的 renderLive() 刷新并写缓存，失败转给 renderError() 显示同一句错误。 */
+  (function(){
+    "use strict";
+    var VER = 1;
+    var TTL = 7 * 24 * 60 * 60 * 1000;   // 一周没刷新过就不拿旧结果充数
+    var KEY = (function(){
+      var id = "";
+      try{
+        var m = /\/page\/plugin\/([^\/]+)/.exec(String(location.pathname || ""));
+        if(m) id = decodeURIComponent(m[1]);
+      }catch(e){ id = ""; }
+      return "mdp_compat:" + (id || "kira-ai-plugin-multi-decision");
+    })();
+    function esc(s){
+      return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){
+        return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+      });
+    }
+    function num(v){
+      var n = Number(v);
+      return isFinite(n) ? n : 0;
+    }
+    function fmtTime(ts){
+      try{
+        var d = new Date(ts), pad = function(n){ return (n < 10 ? "0" : "") + n; };
+        return (d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+      }catch(e){ return ""; }
+    }
+    // /health 响应 -> 状态条模型；老后端没有 compat / patch_gate 时返回 null（保持隐藏）
+    function model(d){
+      var compat = (d && d.compat) || {};
+      if(!compat || typeof compat !== "object" || Object.prototype.toString.call(compat) === "[object Array]") compat = {};
+      var keys = Object.keys(compat);
+      var gate = (d && d.patch_gate) || {};
+      var entries = (Object.prototype.toString.call(gate && gate.entries) === "[object Array]") ? gate.entries : [];
+      if(!keys.length && !entries.length) return null;
+      var skipped = (Object.prototype.toString.call(gate.skipped) === "[object Array]") ? gate.skipped : [];
+      var host = String((d && d.host) || "");
+      if(host && host.charAt(0) !== "v") host = "v" + host;
+      var okCount = keys.filter(function(k){ return !!compat[k]; }).length;
+      var tips = keys.map(function(k){ return k + "：" + (compat[k] ? "有" : "缺"); });
+      var names = [];
+      skipped.forEach(function(it){
+        it = it || {};
+        var label = String(it.label || it.name || "");
+        names.push(label);
+        tips.push("跳过 " + label + "：" + String(it.reason || ""));
+      });
+      return {host: host, keys: keys.length, ok: okCount, applied: num(gate.applied), total: num(gate.total),
+              skipped: names, tips: tips, bad: names.length > 0 || okCount < keys.length};
+    }
+    function html(m){
+      return "<span class='cb-dot'></span>" +
+        "<span>宿主 <b>" + esc(m.host || "未知") + "</b></span>" +
+        "<span>兼容 <b>" + m.ok + "/" + m.keys + "</b></span>" +
+        "<span>私有补丁 <b>" + m.applied + "/" + m.total + "</b></span>" +
+        (m.skipped.length
+          ? "<span class='cb-skip'>跳过 " + m.skipped.map(function(n){ return esc(n); }).join("、") + "</span>"
+          : "");
+    }
+    function clear(bar){
+      if(!bar) return;
+      bar.hidden = true;
+      bar.className = "compatbar";
+      bar.title = "";
+      bar.innerHTML = "";
+    }
+    function apply(bar, m){
+      if(!bar || !m) return;
+      bar.className = "compatbar" + (m.bad ? " warn" : "");
+      bar.title = m.tips.join("\n");
+      bar.innerHTML = html(m);
+      bar.hidden = false;
+    }
+    function strList(v, cap){
+      if(Object.prototype.toString.call(v) !== "[object Array]" || v.length > cap) return null;
+      for(var i = 0; i < v.length; i++){
+        if(typeof v[i] !== "string" || v[i].length > 300) return null;
+      }
+      return v.slice();
+    }
+    // 缓存只存画这一行需要的字段；结构版本对不上、字段类型不对、放太久都当没有
+    function read(){
+      try{
+        var raw = localStorage.getItem(KEY);
+        if(!raw) return null;
+        var c = JSON.parse(raw);
+        if(!c || typeof c !== "object" || Object.prototype.toString.call(c) === "[object Array]") return null;
+        if(c.v !== VER) return null;                                    // 结构版本变了：旧缓存不认
+        if(typeof c.at !== "number" || !isFinite(c.at) || c.at <= 0) return null;
+        var age = Date.now() - c.at;
+        if(age < 0 || age > TTL) return null;                           // 时钟回拨 / 放太久：不拿旧结果充数
+        if(typeof c.host !== "string") return null;
+        var n = [c.keys, c.ok, c.applied, c.total];
+        for(var i = 0; i < n.length; i++){
+          if(typeof n[i] !== "number" || !isFinite(n[i]) || n[i] < 0) return null;
+        }
+        if(n[1] > n[0]) return null;
+        var skipped = strList(c.skipped, 50), tips = strList(c.tips, 100);
+        if(!skipped || !tips || typeof c.bad !== "boolean") return null;
+        return {host: c.host, keys: n[0], ok: n[1], applied: n[2], total: n[3],
+                skipped: skipped, tips: tips.concat(["上次检查：" + fmtTime(c.at)]), bad: c.bad};
+      }catch(e){ return null; }                                         // 损坏缓存：当作没有
+    }
+    function save(d){
+      var m = model(d);
+      if(!m){
+        try{ localStorage.removeItem(KEY); }catch(e){}
+        return null;
+      }
+      try{
+        localStorage.setItem(KEY, JSON.stringify({
+          v: VER, at: Date.now(), host: m.host, keys: m.keys, ok: m.ok,
+          applied: m.applied, total: m.total, skipped: m.skipped, tips: m.tips, bad: m.bad
+        }));
+      }catch(e){}
+      return m;
+    }
+    function renderLive(bar, d){
+      var m = save(d);
+      if(!m){ clear(bar); return; }
+      apply(bar, m);
+    }
+    function renderError(bar){
+      if(!bar) return;
+      bar.className = "compatbar warn";
+      bar.title = "";
+      bar.innerHTML = "<span class='cb-dot'></span><span>兼容自检读取失败</span>";
+      bar.hidden = false;
+    }
+    function firstPaint(){
+      var bar = document.getElementById("compat-bar");
+      if(!bar) return false;
+      var m = read();
+      if(!m){ clear(bar); return false; }
+      apply(bar, m);
+      return true;
+    }
+    window.__mdpCompat = {VER: VER, TTL: TTL, KEY: KEY, model: model, read: read, save: save,
+      html: html, clear: clear, renderLive: renderLive, renderError: renderError,
+      firstPaint: firstPaint, esc: esc};
+    try{ firstPaint(); }catch(e){}   // 首帧：有缓存就直接画，没有就保持静态的 hidden
+  })();
+  </script>
+
   <div class="tabs" id="set-tabs"></div>
 
   <!-- v3.67（用户 m20117 第 6/7 条）：作用范围做成常驻卡片条，放在页签下面、内容上面；
        价目页跟作用范围无关，切过去时整条收起。（原来在下拉框里，缓存页也各有一个下拉，都撤了。） -->
   <div class="scards" id="set-cards" role="group" aria-label="设置作用范围：全局，或某个群 / 私聊"></div>
 
-  <!-- 用户 m24700 第 ③⑤ 条：宿主版本、兼容探测、私有补丁准入结果，一行小字。 -->
-  <div class="compatbar" id="compat-bar" hidden></div>
   <div id="check-bar"></div>
 
 

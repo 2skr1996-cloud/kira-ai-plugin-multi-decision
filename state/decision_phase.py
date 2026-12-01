@@ -244,6 +244,7 @@ DEFAULT_CHAT_RULES = """【说话语气】口语、短句，像群里一个正�
 # 轮数」，之后还有最后一轮专门用来给结论/写回复，写成「最多 N 轮」会让模型以为第 N 轮就
 # 得收尾；③ 一轮能并发调几个也跟设置走。两个数都用命名占位符传。
 TOOL_HEAD = """需要用到工具才能办的事（查资料、算数、看时间，或者执行某个功能）可以调工具；一轮里可以同时调多个，最多 %(calls)d 个。
+调工具时 name 原样写下面的工具名，参数放在 arguments 里；工具名后面括号里是它的参数，标了「必填」的一定要给。不存在 tool、tools、functions 这种通用名。
 工具结果会贴回给你，看到结果后再继续判断。工具最多执行 %(rounds)d 轮，之后还有最后一轮——那一轮不能再调工具，要直接给出结论：回还是不回。
 如果到最后一轮仍没有合适的结果，就直接回复告知。"""
 
@@ -251,8 +252,154 @@ TOOL_HEAD = """需要用到工具才能办的事（查资料、算数、看时�
 # 回复链的工具说明（用户 m13442 第 3 条）：回复这一轮最后一定要开口，所以轮数要留一轮
 # 给「看完工具结果再写回复」——%(rounds)d 传的是「回复侧最大循环轮数 − 1」，不是决策那边的数。
 REPLY_TOOL_HEAD = """下面是你可以使用的工具。需要用到工具才能办的事（查资料、算数、看时间，或者执行某个功能）可以调工具；一轮里可以同时调多个，最多 %(calls)d 个。
+调工具时 name 原样写下面的工具名，参数放在 arguments 里；工具名后面括号里是它的参数，标了「必填」的一定要给。不存在 tool、tools、functions 这种通用名。
 工具结果会贴回给你，看到结果后再继续。工具最多执行 %(rounds)d 轮，之后还有最后一轮——那一轮不能再调工具，要用来写回复。
 如果到最后一轮仍没有合适的结果，就直接回复告知。"""
+
+# 用户 m5472：工具之间用一根线分开，工具多的时候一眼能数清是哪几个。
+# 用制表符的横线（U+2500）而不是 --- 之类的 Markdown 语法：预览是等宽 pre，
+# 模型那边也是纯文本，一行连续的横线在两边都读作「分隔」，不会被当成列表项。
+TOOL_ROW_SEP = "─" * 20
+
+
+# ---------- 工具 schema（用户 m29525 第 5 条） ----------
+# 决策与回复两份提示词里的参数说明、以及工具执行前的必填校验，都从这里取 schema：
+# 以前提示词只写「名字：描述」，模型看不到参数就发 search args:{}；空参又直接
+# execute(**{}) 抛 TypeError，回给模型的是一句 Python 报错，既没说缺哪个参数，也没有正确格式。
+def _tool_schema(tool) -> dict:
+    """取工具 schema。宿主 BaseTool.get_schema() 与 _LegacyFuncTool.get_schema() 都返回 dict。"""
+    if isinstance(tool, dict):
+        fn = tool.get("function")
+        return fn if isinstance(fn, dict) else tool
+    getter = getattr(tool, "get_schema", None)
+    if callable(getter):
+        try:
+            got = getter()
+            if isinstance(got, dict):
+                return got
+        except Exception:
+            logger.debug("[multi-decision] 读工具 schema 失败", exc_info=True)
+    schema = {}
+    for key in ("name", "description", "parameters", "input_schema"):
+        value = getattr(tool, key, None)
+        if value is not None:
+            schema[key] = value
+    return schema
+
+
+def _tool_parameters(tool) -> dict:
+    """工具的 JSON Schema 参数表（properties/required）；没有就返回 {}。"""
+    schema = _tool_schema(tool)
+    params = schema.get("parameters") if isinstance(schema, dict) else None
+    if not isinstance(params, dict):
+        params = schema.get("input_schema") if isinstance(schema, dict) else None
+    return params if isinstance(params, dict) else {}
+
+
+def _tool_required(tool) -> list:
+    params = _tool_parameters(tool)
+    return [str(k) for k in (params.get("required") or []) if str(k).strip()]
+
+
+def _tool_name(tool) -> str:
+    schema = _tool_schema(tool)
+    return str(schema.get("name") or getattr(tool, "name", "") or "").strip()
+
+
+def _param_rows(tool) -> list:
+    """参数一行一个：query: string，必填 / topic: string。"""
+    params = _tool_parameters(tool)
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    required = _tool_required(tool)
+    rows = []
+    for key, prop in props.items():
+        prop = prop if isinstance(prop, dict) else {}
+        rows.append("%s: %s" % (key, str(prop.get("type") or "string"))
+                    + ("，必填" if key in required else ""))
+    # required 里列了、properties 里没写的也要写出来，否则模型永远不知道该给什么。
+    for key in required:
+        if key not in props:
+            rows.append("%s，必填" % key)
+    return rows
+
+
+def _tool_signature(tool, name: str = "") -> str:
+    """一行调用格式：search(query: string，必填、topic: string)。"""
+    sname = name or _tool_name(tool)
+    rows = _param_rows(tool)
+    return ("%s(%s)" % (sname, "、".join(rows))) if rows else sname
+
+
+def _tool_params_help(tool) -> str:
+    """工具说明里那一截参数：query: string，必填；topic: string。"""
+    rows = _param_rows(tool)
+    if not rows:
+        return ""
+    if len(rows) > 10:
+        rows = rows[:10] + ["…（共 %d 个）" % len(rows)]
+    return "；".join(rows)
+
+
+def _missing_required(tool, args) -> list:
+    """这次调用缺了哪些必填参数。空串也算没给：search(query="") 什么也查不到。"""
+    given = args if isinstance(args, dict) else {}
+    return [k for k in _tool_required(tool)
+            if k not in given or given.get(k) is None or given.get(k) == ""]
+
+
+def _arg_error_text(tool, name: str, args) -> str:
+    """缺必填参数时回喂给模型的东西：缺什么、正确格式、它发的是什么。"""
+    missing = _missing_required(tool, args)
+    got = (json.dumps(args, ensure_ascii=False, sort_keys=True)
+           if isinstance(args, dict) else repr(args))
+    return ("参数不对：%s 少了必填参数 %s，这次没有执行。正确调用格式是 %s；你发的是 arguments=%s。"
+            "请重新调用，name 写 \"%s\"，arguments 里至少要有 %s。"
+            % (name, "、".join(missing), _tool_signature(tool, name), got,
+               name, "、".join(missing)))
+
+
+def guard_tool_call(ctx) -> bool:
+    """宿主 ON_TOOL_CALL 钩子入口：缺必填参数就回喂，跳过真正的工具执行。
+
+    只处理已经解析到的工具；工具名不存在时宿主在进入钩子之前就直接回
+    "not implemented" 了，那一段由决策链自己的 preflight 负责。
+    """
+    tool = getattr(ctx, "tool", None)
+    args = getattr(ctx, "arguments", None)
+    if tool is None or not isinstance(args, dict):
+        return False
+    if not _missing_required(tool, args):
+        return False
+    name = _tool_name(tool) or "?"
+    try:
+        ctx.set_result(_arg_error_text(tool, name, args))
+    except Exception:
+        logger.debug("[multi-decision] 工具参数兜底失败", exc_info=True)
+        return False
+    return True
+
+
+def _unknown_tool_text(name: str, names) -> str:
+    """工具名不存在：把可用的名字原样列出来，别只回一句「没有这个工具」。"""
+    avail = [str(n) for n in (names or []) if str(n).strip()]
+    shown = "、".join(avail[:12])
+    if len(avail) > 12:
+        shown += "…（共 %d 个）" % len(avail)
+    return ("没有这个工具：%s，这次没有执行。可用的工具只有：%s。"
+            "调工具时 name 必须原样写上面其中一个（比如 %s），不存在 tool、tools、functions 这类通用名。"
+            % (name, shown or "（无）", avail[0] if avail else "search"))
+
+
+def _args_parse_text(name: str, raw, tool=None) -> str:
+    """arguments 不是 JSON 对象时回喂：以前静默当成 {}，模型只会看到 Python TypeError。"""
+    sig = ("正确调用格式是 %s；" % _tool_signature(tool, name)) if tool is not None else ""
+    props = list((_tool_parameters(tool).get("properties") or {})) if tool is not None else []
+    keys = (_tool_required(tool) if tool is not None else []) or props or ["query"]
+    example = json.dumps({k: ("要查的内容" if k == "query" else "…") for k in keys},
+                         ensure_ascii=False)
+    return ("arguments 不是合法的 JSON 对象：%s。这次没有执行。%s"
+            "arguments 必须是 JSON 对象，例如 %s。"
+            % (repr(raw)[:200], sig, example))
 
 
 # 模型回「回」的各种写法。判断句只认这些，其余一律当「不回」——宁可漏，不要硬回。
@@ -646,7 +793,7 @@ def options_from_config(get) -> DecisionOptions:
         fail_switch=_bool("decision_fail_switch", True),
         # 用户 m10202：冷却默认 30 分钟（1800 秒），范围 1 分钟 ~ 24 小时。
         cooldown=float(_int("decision_fallback_cooldown", 1800, 60, 86400)),
-        timeout=float(_int("watchdog_seconds", 180, 30, 600)),
+        timeout=float(_int("watchdog_seconds", 200, 30, 600)),
         fail_action=str(get("decision_fail_action", "allow") or "allow").strip().lower(),
         # 用户 m08678：决策页保留自己的一套次数 / 时间设置，默认值与回复一致。
         tool_rounds=_int("decision_tool_loop", 5, 1, 10),
@@ -1017,12 +1164,17 @@ class DecisionPhase:
     def tools_help(self, tools) -> str:
         rows = []
         for t in tools:
-            name = str(getattr(t, "name", "") or "").strip()
+            schema = _tool_schema(t)
+            name = str(schema.get("name") or getattr(t, "name", "") or "").strip()
             if not name:
                 continue
-            desc = str(getattr(t, "description", "") or "").strip().splitlines()
-            rows.append("- " + name + ("：" + desc[0].strip() if desc else ""))
-        return "\n".join(rows)
+            desc = str(schema.get("description") or getattr(t, "description", "") or "").strip().splitlines()
+            # 用户 m29525 第 5 条：以前只写「名字：描述」，模型看不到参数，于是发空参，
+            # 或者把参数塞给一个自造的 tool 调用。参数与必填写在名字后面的括号里。
+            params = _tool_params_help(t)
+            head = name + ("(" + params + ")" if params else "")
+            rows.append("- " + head + ("：" + desc[0].strip() if desc else ""))
+        return ("\n" + TOOL_ROW_SEP + "\n").join(rows)
 
     def transcript(self, messages, sid: str = "") -> str:
         """把窗口消息摊成聊天记录（内容原样，只去掉空行）。
@@ -1086,7 +1238,12 @@ class DecisionPhase:
         """发一次请求，保留这个真实响应的 token、模型身份与请求开始时刻。"""
         if LLMRequest is None:
             return {"ok": False, "error": "框架没有 core.provider.LLMRequest"}
-        req = LLMRequest(messages=messages)
+        # 用户 m29525 第 5 条：宿主只在 LLMRequest.__post_init__ 里按 tool_set 派生
+        # request.tools（core/provider/llm_model.py:22），三个 provider 又都只读
+        # request.tools。以前先构造、再补 tool_set，tools 永远是 None——请求体里没有
+        # 任何函数 schema，模型只能照提示词里的「名字：描述」猜参数，于是有了
+        # search args:{} 这种空参调用。现在构造时就把 tool_set 交给它，并显式补一次。
+        ts = None
         if tools:
             try:
                 # 3.2.0 核对：ToolSet 从 v3.0.0 起就在 core.agent.tool，core.utils.tool_utils 里
@@ -1095,10 +1252,27 @@ class DecisionPhase:
                 ts = ToolSet()
                 for t in tools:
                     ts.add(t)
-                req.tool_set = ts
-                req.tool_choice = "auto"
             except Exception:
+                ts = None
                 logger.debug("[multi-decision] 决策工具挂载失败", exc_info=True)
+        req = None
+        if ts is not None:
+            try:
+                req = LLMRequest(messages=messages, tool_set=ts)
+            except TypeError:
+                # 老版本宿主的 LLMRequest 不收 tool_set：退回先构造、再补。
+                req = None
+        if req is None:
+            req = LLMRequest(messages=messages)
+        if ts is not None:
+            try:
+                req.tool_set = ts
+                # 真实宿主的 provider 只读 request.tools，assemble 阶段不重算，所以显式写一份。
+                sent = ts.to_list()
+                req.tools = sent
+                req.tool_choice = "auto" if sent else "none"
+            except Exception:
+                logger.debug("[multi-decision] 决策工具 schema 下发失败", exc_info=True)
         identity = {}
         try:
             actual_model = getattr(client, "model", None)
@@ -1166,7 +1340,10 @@ class DecisionPhase:
         交给模型。超时和失败都不是结论，一律不进缓存。
         """
         text = str(result or "")
-        return not (text.startswith("工具执行失败：") or text.startswith("工具执行超时"))
+        # 参数校验的回喂（缺必填 / 名字不存在 / arguments 不是 JSON）也不是结论，不进缓存。
+        return not (text.startswith("工具执行失败：") or text.startswith("工具执行超时")
+                    or text.startswith("参数不对：") or text.startswith("没有这个工具：")
+                    or text.startswith("arguments 不是合法"))
 
     async def _run_tool(self, tool, args: dict, timeout: float = 0):
         """跑一个工具，返回 (正文, 附件 refs)。
@@ -1203,7 +1380,8 @@ class DecisionPhase:
 
     async def _tool_loop(self, client, messages, tools, opt: DecisionOptions, budget: dict,
                          tool_cache: dict = None, reuse: bool = False,
-                         reuse_media: bool = True, effort: str = "") -> dict:
+                         reuse_media: bool = True, effort: str = "",
+                         sid: str = "", final_hint: str = "") -> dict:
         """多轮工具循环。返回最后一次模型结果（带上累计 token）。
 
         H07：reuse=True 表示这是同一次决策的重试/降级尝试，同一件工具的同一个参数
@@ -1241,12 +1419,17 @@ class DecisionPhase:
                     # 同一轮撞了 id：加后缀，别让两条 tool 回执共用一个 tool_call_id
                     cid = "%s_%d" % (cid, idx)
                 used_ids.add(cid)
+                bad_args = None
                 if isinstance(args, str):
                     try:
                         args = json.loads(args) if args.strip() else {}
                     except Exception:
+                        # 用户 m29525 第 5 条：解析失败以前静默当成 {}，模型只会收到一句
+                        # Python TypeError。留着原文回喂，让它知道是格式问题。
+                        bad_args = args
                         args = {}
                 if not isinstance(args, dict):
+                    bad_args = args
                     args = {}
                 calls.append({"id": cid, "type": "function",
                               "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
@@ -1272,10 +1455,16 @@ class DecisionPhase:
                     else:
                         result = cached
                 if result is None:
-                    if tool:
-                        result, media = await self._run_tool(tool, args, timeout)
+                    if tool is None:
+                        result, media = _unknown_tool_text(name, list(names)), []
+                    elif bad_args is not None:
+                        result, media = _args_parse_text(name, bad_args, tool), []
+                    elif _missing_required(tool, args):
+                        # 用户 m29525 第 5 条：缺必填参数以前直接 execute(**{}) 抛 TypeError，
+                        # 回给模型的既没说缺哪个参数，也没有正确格式。这里先拦下并回喂。
+                        result, media = _arg_error_text(tool, name, args), []
                     else:
-                        result, media = "没有这个工具：" + name, []
+                        result, media = await self._run_tool(tool, args, timeout)
                     # 只复用「真跑成功了」的；工具报错允许重试时再试一次。
                     if (tool is not None and tool_cache is not None
                             and self._tool_result_cacheable(result)):
@@ -1305,6 +1494,11 @@ class DecisionPhase:
             budget["in"] += last.get("in", 0)
             budget["out"] += last.get("out", 0)
             budget["cached"] += last.get("cached", 0)
+            # 用户 m8xxx：最后一轮把「最后一轮提醒」贴在本轮消息末尾，跟回复侧框架注入的位置一致。
+            if final_hint and rounds >= max(0, opt.tool_rounds):
+                messages.append({"role": "user", "content": final_hint})
+                logger.info("[multi-decision] 决策最后一轮提醒已注入：%d 字（sid=%s）",
+                            len(final_hint), sid)
             last = await self._one_call(client, messages, tools, opt.timeout, effort)
             budget["usage"].extend(last.get("usage") or [])
         return last
@@ -1326,7 +1520,8 @@ class DecisionPhase:
         self._fail_model_key = key
 
     async def _chain(self, messages, tools, opt: DecisionOptions, tool_cache: dict = None,
-                     reuse_first: bool = False, reuse_media: bool = True) -> dict:
+                     reuse_first: bool = False, reuse_media: bool = True,
+                     sid: str = "", final_hint: str = "") -> dict:
         """主模型 → 重试 → fallback。返回最后一次尝试的结果并附上用量。
 
         tool_cache 由 decide() 持有，跨「带图→纯文字降级」也共用，这样工具不会被
@@ -1371,7 +1566,12 @@ class DecisionPhase:
                 errors.append({"model": model or "", "via": kind,
                                "error": last["error"]})
                 continue
-            # 用户 m08153：开关打开时主模型最多试 2 次（第一次 + 重试一次），
+            # 用户 m19406：决策也是真实 API 请求，provider 超时必须跟回复一样按
+            # 当前会话的看门狗现算（看门狗 - 30 秒），外层等待仍用 opt.timeout。
+            try:
+                self.plugin.apply_provider_timeout(client, sid)
+            except Exception:
+                logger.debug("[multi-decision] 设置决策模型超时失败（已忽略）", exc_info=True)
             # 第三次尝试直接交给备用模型；0 次重试时就是「主模型 1 次 + 备用 1 次」。
             tries = (max(0, opt.retry) + 1) if kind == "main" else 1
             if kind == "main" and bool(opt.fail_switch) and opt.fallback:
@@ -1389,7 +1589,8 @@ class DecisionPhase:
                           else opt.reasoning_effort)
                 last = await self._tool_loop(client, msg_copy, tools, opt, budget,
                                              tool_cache, reuse=reuse_first or attempts > 1,
-                                             reuse_media=reuse_media, effort=effort)
+                                             reuse_media=reuse_media, effort=effort,
+                                             sid=sid, final_hint=final_hint)
                 for item in budget["usage"][usage_start:]:
                     if not item.get("model"):
                         item["model"] = model or "fast"
@@ -1492,6 +1693,13 @@ class DecisionPhase:
             system_parts = self.build_system(opt, persona, help_text,
                                              identity or self.identity_text(), sid)
             system_text = "\n\n".join(system_parts)
+        # 用户 m8xxx：决策页也有「最后一轮提醒」，默认停用；只有开启时才在最后一步贴一句。
+        final_hint = ""
+        try:
+            if layouts is not None:
+                final_hint = str(layouts.final_hint_text(sid, "decision") or "")
+        except Exception:
+            logger.debug("[multi-decision] 读决策最后一轮提醒失败（已吞掉）", exc_info=True)
         body = self.transcript(messages, sid)
         user_text = body or "（这段时间没人说话）"
         if dyn:
@@ -1510,7 +1718,8 @@ class DecisionPhase:
         # 只存逐条摘要，不保存 data URL；动态段与工具续轮不属于基础聊天前缀。
         chat_comparison = _comparison_snapshot(payload[1:], dyn)
         tool_cache: dict = {}
-        got = await self._chain(payload, tools, opt, tool_cache)
+        got = await self._chain(payload, tools, opt, tool_cache, sid=sid,
+                                final_hint=final_hint)
         # 用户 m07898：主模型这一轮的真实报错要跟着结果走，切到备用并成功之后
         # 也不能丢——记录页 / 快照里要能看出「为什么换备用了」。
         model_errors = list(got.get("errors") or [])
@@ -1546,7 +1755,8 @@ class DecisionPhase:
                     payload.append({"role": "user", "content": user_text})
                 chat_comparison = _comparison_snapshot(payload[1:], dyn)
                 got = await self._chain(payload, tools, opt, tool_cache,
-                                        reuse_first=True, reuse_media=False)
+                                        reuse_first=True, reuse_media=False, sid=sid,
+                                        final_hint=final_hint)
                 model_errors.extend(got.get("errors") or [])
                 usage.extend(got.get("usage") or [])
                 parsed = got.get("parsed")

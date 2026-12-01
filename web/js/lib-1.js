@@ -83,7 +83,7 @@
     var c = cfgOf(sid);
     // 开着就不占位（右边那个开关本身就是「开」），关掉才提示一句
     var out = [];
-    if(!c.decision) out.push({t:"已关闭", sec:"top", on:false, tip:"这个会话的决策开关是关的：不计数、不进窗口、不触发"});
+    if(!c.decision) out.push({t:"已关闭", sec:"top", on:false});
     // 私聊没有专属胶囊了（用户 m13250 第 4 条）：跟群聊走同一条链，新开的私聊记录
     // 默认「计数模式 + 阈值 1」——一条就回，效果和原来的必回一样，但设置页里能改。
     // 每条都带 sec：top 是「模式 / 百分比 / 窗口」那行，st 是下面那排两字开关标签
@@ -103,9 +103,7 @@
     var modeShown = dmNow ? dmMode : mode;
     var bandOn = !!efTop.bands_enabled && !dmNow;
     var adaptOn = (mode === "adaptive") && !dmNow;
-      out.push({t: bandOn ? "曲线模式" : (MODE_LABEL[modeShown] || (modeShown ? modeShown : "-")), sec:"top",
-                tip: bandOn ? "时段曲线开着：一天按段给概率，普通模式那列的概率不再生效"
-                            : (MODE_LABEL[modeShown] || modeShown) + (dmNow ? "（私聊只有概率模式和计数模式）" : "")});
+      out.push({t: bandOn ? "曲线模式" : (MODE_LABEL[modeShown] || (modeShown ? modeShown : "-")), sec:"top"});
       // v3.23（用户 m45332 第5条）：光一个「阈值 10」看不出现在到哪了。
       // 概率模式显示「最近 24 小时实际概率/配置概率」，计数模式显示「已攒/阈值」。
       // 分母只算用户消息（不含 bot 回复），跟裁切、柱子的口径一致。
@@ -114,24 +112,19 @@
       if(adaptOn){
         // v3.73（用户 m24640 第 3 条）：动态调整是个「一直在自己动」的状态，给它一个
         // 区别于普通标签的紫底，扫一眼就知道这个会话在用动态调整。
-        out.push({t: "动态调整", sec:"top", hi:"adapt",
-                  tip: "动态调整：按最近的实际回复率自动微调曲线上的概率"});
+        out.push({t: "动态调整", sec:"top", hi:"adapt"});
       } else if(!bandOn){
         if(modeShown === "probability"){
           var actual = msgs24 > 0 ? (rep24 * 100 / msgs24) : 0;
           var actTxt = msgs24 > 0 ? trimNum(actual) : "—";
           // v3.24（用户 m45932 第2条）：前面那个「11.3」是百分比，漏了 %，
           // 写成「11.3%/10%」——左边是最近 24 小时实际、右边是配置值。
-          out.push({t: (msgs24 > 0 ? actTxt + "%" : "—") + "/" + (c.prob || 0) + "%", sec:"top",
-                    tip: "最近 24 小时：回复 " + rep24 + " 次 / 收到 " + msgs24 + " 条用户消息" +
-                         " = " + actTxt + "%（不含 bot 消息）；配置的每条回复概率是 " + (c.prob || 0) + "%"});
+          out.push({t: (msgs24 > 0 ? actTxt + "%" : "—") + "/" + (c.prob || 0) + "%", sec:"top"});
         } else if(modeShown === "count"){
           var need = c.threshold || 0;
           var had = st0.counter || 0;
           // 计数模式写「5条/10条」，光两个数字看不出哪个是哪个（v3.24 用户 m45932）
-          out.push({t: had + "条/" + (need || "-") + "条", sec:"top",
-                    tip: "已经攒了 " + had + " 条用户消息，还差 " + Math.max(0, need - had) +
-                         " 条到 " + need + " 条就触发（不含 bot 消息）"});
+          out.push({t: had + "条/" + (need || "-") + "条", sec:"top"});
         } else {
           out.push({t: "阈值 " + (c.threshold || "-"), sec:"top"});
         }
@@ -139,9 +132,7 @@
     // v4.52（用户 m28586 第 6 项）：这句话原来跟实现不符——keep 数的是「窗口里
     // 一共留几条」（bot 回复也占名额），trim 数的是「用户消息（窗口内 + 待发）」。
     out.push(c.window
-      ? {t: "窗口 " + c.keep + "/" + c.trim, sec:"top",
-         tip: "裁切后窗口里一共留 " + c.keep + " 条消息（你发的和 bot 回的都算，工具往返不算）；" +
-              "攒到 " + c.trim + " 条用户消息（窗口里的 + 还没发出去的待发）就裁一次"}
+      ? {t: "窗口 " + c.keep + "/" + c.trim, sec:"top"}
       : {t: "窗口关", sec:"top", on:false});
     // 用户 m13250 第 4 条：私聊也走同一条触发链了，后面那些开关（兜底/合并/防抖/休息/静默/休兜）
     // 对私聊同样有效，不再提前 return。
@@ -164,12 +155,10 @@
       // v3.94（用户 m08398 图9）：位置钉到状态行最右（就是首行「独立配置/全局配置」正下方），
       // 颜色换成紫色实底 hi-dec——以前 hi-adapt 那点浅底打不过下面 .cfg.st .chip.on 的绿，
       // 看着跟别的状态胶囊一样。
-      out.push({t: "决策模式", sec: "st", on: true, hi: "dec", right: true,
-        tip: "决策模式开着：触发后先让决策模型看窗口，建议回复才跑完整回复；建议不回就只留一条决策记录"});
+      out.push({t: "决策模式", sec: "st", on: true, hi: "dec", right: true});
     }
     var bandOnNow = !!ef.bands_enabled && !dmNow;
     var rhythmMode = (modeShown === "probability" || (!dmNow && (c.mode === "bands" || c.mode === "adaptive")) || bandOnNow);
-    var jitSec = Number(ef.jitter_seconds) || 0;
     var eta = sEta[sid] || {};
     var etaAt = Number(eta.at) || 0;
     var etaKind = String(eta.kind || "");
@@ -181,28 +170,16 @@
       out.push({
         // v3.83（用户 m03849 图2）：以前 on:false 把「随机」整颗压成灰色虚线框，看着像这一格没启用。
         // 「随机」也是一直在生效的掷骰方式，所以两种都点亮，只换颜色：节奏绿、随机蓝（hi-rand）。
-        t: pseudoOn ? "节奏" : "随机", sec: "st", on: true, hi: pseudoOn ? "" : "rand",
-        tip: dynNow
-          ? "动态调整强制按节奏走：越等越容易回，平均多久回一次不变"
-          : (pseudoOn
-            ? "节奏模式：越等越容易回，平均大约隔 " + (ef.trigger_probability ? Math.round(100 / Math.max(1, Number(ef.trigger_probability))) : "N") + " 条一次"
-            : "随机：每条都只按设定概率掷一次，不保底")
+        t: pseudoOn ? "节奏" : "随机", sec: "st", on: true, hi: pseudoOn ? "" : "rand"
       });
     } else {
       // 计数模式：这一格是连发合并（掷骰模式不用它，所以不显示）。
-      var bmSec = Number(ef.burst_merge_seconds) || 0;
       out.push({
-        t: "合并", sec: "st", on: !!ef.burst_merge_enabled,
-        tip: ef.burst_merge_enabled
-          ? "连发合并开着：连着来几条就合成一轮，最多等 " + bmSec + " 秒"
-          : "连发合并关着：来一条就触发一轮"
+        t: "合并", sec: "st", on: !!ef.burst_merge_enabled
       });
     }
     out.push({
-      t: "防抖", sec: "st", on: !!ef.jitter_enabled,
-      tip: ef.jitter_enabled
-        ? "消息防抖开着：触发后再等 " + jitSec + " 秒，期间来新消息就重新计时"
-        : "消息防抖关着：触发后立刻请求，不等待"
+      t: "防抖", sec: "st", on: !!ef.jitter_enabled
     });
     // v3.72（用户 m24260 第 2 条）：两套休息时段——普通模式 rest_*、曲线模式 band_rest_*，
     // 胶囊按当前模式显示那一套（时间点也用它）。
@@ -216,12 +193,7 @@
     // 以前只看开关，白天不在时段里也亮着绿灯，看着像正在休息。
     var rsNow = rsOn && (rsBand ? !!ef.band_rest_now : inRestWindow(ef, sid));
     out.push({
-      t: "休息", sec: "st", on: rsNow,
-      tip: rsNow
-        ? "现在就在休息时段里" + (rsTxt ? "（" + rsTxt + "）" : "") + "：这段时间只按休息概率回"
-        : (rsOn
-          ? "休息时段开着" + (rsTxt ? "（" + rsTxt + "）" : "") + "，但现在不在时段内：此刻按正常概率回"
-          : "休息时段关着：全天按同一个概率")
+      t: "休息", sec: "st", on: rsNow
     });
     var silMin = Number(ef.silent_trigger_minutes) || 0;
     var silOn = !!ef.silent_trigger_enabled;
@@ -236,15 +208,7 @@
     out.push({
       t: silEta ? etaText("静默", silEta) : (silDone ? "静默 ✓" : (silSkip ? "静默 跳过" : "静默")),
       sec: "st", on: silOn && !silRest, ok: silDone,
-      eta: silEta, lbl: "静默",
-      tip: silRest
-        ? "休息时段里静默兜底不生效：现在只按休息时段那个概率掷骰（安静再久也不会因此补一轮）"
-        : (silOn
-          ? "静默兜底开着：安静 " + silMin + " 分钟还有没处理的消息就补一轮" +
-            (silEta ? "；下一次在 " + Math.max(0, Math.round(silEta - Date.now() / 1000)) + " 秒后" : "") +
-            (silDone ? "；上次静默冒泡 " + hhmm(silFired) : "") +
-            (silSkip ? "；待发里只有链接/转发/图片，这次不冒泡" : "")
-          : "静默兜底关着：安静再久也不会主动补一轮")
+      eta: silEta, lbl: "静默"
     });
     var rsMin = Number(ef.rest_silent_minutes) || 0;
     var rsOn = !!ef.rest_silent_enabled;
@@ -254,12 +218,7 @@
     out.push({
       t: rsEta ? etaText("休静", rsEta) : (rsDone ? "休静 ✓" : "休静"),
       sec: "st", on: rsOn, ok: rsDone,
-      eta: rsEta, lbl: "休静",
-      tip: rsOn
-        ? "休息静默开着：休息时段里安静 " + rsMin + " 分钟也补一轮" +
-          (rsEta ? "；下一次在 " + Math.max(0, Math.round(rsEta - Date.now() / 1000)) + " 秒后" : "") +
-          (rsDone ? "；上次休息静默冒泡 " + hhmm(rsFired) : "")
-        : "休息静默关着：休息时段里不补轮"
+      eta: rsEta, lbl: "休静"
     });
     return out;
   }
@@ -275,11 +234,10 @@
               (obj && x.ok === true ? " ok" : "") +
               (obj && x.hi ? " hi-" + x.hi : "") +
               (obj && x.right ? " rt" : "");
-    var tip = (obj && x.tip) ? " title='" + esc(x.tip) + "'" : "";
     // 倒计时胶囊（静默 / 休兜）：把目标时刻写在属性上，每秒只改这一颗的文字，
     // 不重画列表——重画会丢滚动位置和悬停状态（用户 m08226 第 2 条）。
     var eta = (obj && x.eta) ? " data-eta='" + esc(String(x.eta)) + "' data-eta-lbl='" + esc(x.lbl || "") + "'" : "";
-    return "<i class='" + cls + "'" + tip + eta + " data-cfg='" + esc(sid) + "'>" + esc(t) + "</i>";
+    return "<i class='" + cls + "'" + eta + " data-cfg='" + esc(sid) + "'>" + esc(t) + "</i>";
   }
   var aliases = {};
   var pluginEnabled = true;
@@ -582,6 +540,23 @@
       var m = /^([\d.]+)([kKMB])$/.exec(s);
       return m ? (m[1] + "<small>" + m[2] + "</small>") : s;
     };
+    // 用户 m30814 第 5 条：副标题的输入到十万就提前用 M（100000 → 0.1M），
+    // 主卡和表格仍走 tokText（100.0k），只有这一行用 tokTextSub。
+    var tokTextSub = function(n){
+      if(n == null) return tokText(n);
+      n = Number(n) || 0;
+      if(n >= 100000 && n < 1e6){
+        var s = (n / 1e6).toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+        return (s.indexOf(".") < 0 ? s + ".0" : s) + "M";
+      }
+      // 99999 不能四舍五入成 100.0k（和 100k 分不开）：k 档向下截到 0.1k，
+      // 保证「十万以内」这一段仍显示 99.9k。
+      if(n >= 1000 && n < 100000){
+        return (Math.floor(n / 100) / 10).toFixed(1) + "k";
+      }
+      return tokText(n);
+    };
+
     if(tk.total){
       items.push(["最近24小时 token", tokHtml(tk.total), "",
                   "输入 " + Math.max(0, (tk.input || 0) - (tk.cached || 0)) + " · 缓存 " + (tk.cached || 0) +
@@ -589,8 +564,8 @@
                   (tk.cache_hit == null ? "" : " · 命中 " + tk.cache_hit + "%") +
                   " · " + (tk.rounds || 0) + " 轮有 token 记录（24 小时共 " + (t.rounds || 0) + " 轮请求）",
                   // 卡片副行只有一行宽：命中率放悬停里，副行只留「输入 / 缓存 / 输出」三段，免得被截成省略号。
-                  "输入 " + tokText(Math.max(0, (tk.input || 0) - (tk.cached || 0))) + " · 缓存 " + tokText(tk.cached) +
-                  " · 输出 " + tokText(tk.output)]);
+                  "输入 " + tokTextSub(Math.max(0, (tk.input || 0) - (tk.cached || 0))) + " · 缓存 " + tokTextSub(tk.cached) +
+                  " · 输出 " + tokTextSub(tk.output)]);
     }
     // 最近 24 小时花费（用户 m02080 第 4 条）：紧挨着 token 卡，token × 设置页手填单价。
     // 用户 m02580：这张要做成常驻卡片并顶掉「活跃会话」那一格——所以不管有没有填价
@@ -615,7 +590,16 @@
         var s = String(name || "");
         return s.length > 16 ? (s.slice(0, 8) + "…" + s.slice(-6)) : s;
       };
-      // 副行按类型拆开：回复 / 决策各多少钱，两段加起来就是主值。
+      // 副行按类型拆开：回复 / 决策 / 插件各多少钱；插件只算带 plugin 的探针，是 probe 的子集。
+      // 用户 m30814 第 6 条：第三方插件的探针花费只合计一次；plugin_parts 是
+      // by_kind 里 probe 那批的另一种切法，不能再加到 total 或 by_kind 上。
+      var cplug = 0, cplugN = 0, cplugPriced = false;
+      (cost.plugin_parts || []).forEach(function(p){
+        if(!p || typeof p !== "object") return;
+        cplug += (typeof p.cost === "number" && isFinite(p.cost)) ? p.cost : 0;
+        cplugN++;
+        if(!p.unset) cplugPriced = true;
+      });
       var ck = cost.by_kind || {};
       // v4.68（用户 m02472）：悬停里每个模型再按回复 / 决策拆一次（pricing 新给的字段）。
       // 只列真的有钱进来的那一路——回复轮框架没回模型名，pricing 当隐藏模型跳过了，
@@ -634,17 +618,26 @@
       var costSub, costSubHtml = null;
       if(unpriced.length){
         costSub = unpriced.length + " 个模型未定价";
-      } else if(ckRep != null || ckDec != null){
+      } else if(ckRep != null || ckDec != null || cplugN){
         // 没填价的模型算不出钱：写「未定价」而不是 ¥0（回复那一路的模型名框架没回，
         // 一直是「未记录模型」，写 ¥0 会让人以为回复不要钱）。
         var kMoney = function(v, priced){
           if(v == null) return "—";
           return priced ? money(v) : "未定价";
         };
-        var ca = "回复 " + kMoney(ckRep, ck.reply && ck.reply.priced);
-        var cb = "决策 " + kMoney(ckDec, ck.decision && ck.decision.priced);
-        costSub = ca + " / " + cb;
-        costSubHtml = seg(ca) + " / " + seg(cb);
+        var segs = [], segsHtml = [];
+        if(ckRep != null || ckDec != null){
+          var ca = "回复 " + kMoney(ckRep, ck.reply && ck.reply.priced);
+          var cb = "决策 " + kMoney(ckDec, ck.decision && ck.decision.priced);
+          segs.push(ca); segsHtml.push(seg(ca));
+          segs.push(cb); segsHtml.push(seg(cb));
+        }
+        if(cplugN){
+          var cp = "插件 " + kMoney(cplug, cplugPriced);
+          segs.push(cp); segsHtml.push(seg(cp));
+        }
+        costSub = segs.join(" / ");
+        costSubHtml = segsHtml.join(" / ");
       } else {
         costSub = cost.priced ? "按设置页价目估算" : "还没填价目";
       }
@@ -876,7 +869,7 @@ var ctxSnapRequest = 0;
     }
     if(s && s.queued) return "<span class='dot wait'></span><b class='wait'>排队中</b>";
     if(s && s.last_error){
-      return "<span class='dot bad'></span><b class='bad' title='" + esc(s.last_error) + "'>上次出错：" +
+      return "<span class='dot bad'></span><b class='bad'>上次出错：" +
              esc(String(s.last_error).slice(0, 18)) + "</b>";
     }
     // last_mark 描述收消息时的计数，不代表现在仍在运行或上一轮未完成。
@@ -903,17 +896,9 @@ var ctxSnapRequest = 0;
   // 用户 m13708 第 2 条：竖杠以前只在整列表重画时换颜色（5 秒一次），开始/结束触发后
   // 要等好几秒才变色。现在每秒那一拍也用同一个判定把 class 与 title 刷一遍，所以把颜色
   // 对应的提示文字拆成独立函数——两处都调它，避免又出现「同一盏灯两套判定」。
-  function stateStripeTitle(s, lv){
-    if(lv === "ok") return "运行中 · 已请求 " + fmtDur(busyElapsed(s));
-    if(lv === "wait") return (s && s.queued) ? "排队中"
-                          : (s && s.busy) ? "运行中 · 准备请求" : "等待触发";
-    if(lv === "bad") return (s && s.retry_in > 0) ? ("运行出错 · " + s.retry_in + " 秒后重试")
-                                  : (s && s.stalled) ? "运行超时" : "上次出错";
-    return (s && (s.muted || (s.eff && s.eff.session_enabled === false))) ? "决策未开启" : "等待触发";
-  }
   function stateStripe(s){
     var lv = stateLvl(s);
-    return "<span class='stripe " + lv + "' title='" + esc(stateStripeTitle(s, lv)) + "'></span>";
+    return "<span class='stripe " + lv + "'></span>";
   }
 
   // ---------------------------------------------------------------- 健康条
@@ -930,6 +915,16 @@ var ctxSnapRequest = 0;
     var out = [];
     // v3.51（用户 m07385 第 1 条）：运行状态只看「本次运行」——插件启动/热重载起算，
     // 刷新页面不会清零；跨重载的累计数已经去掉（那个数对不上账，用户说没必要）。
+    // 用户 m30814 第 8 条：当前版本与仓库最新 tag 放在「本次运行」前面；
+    // 仓库版本是 /health 的缓存，stale 时标「缓存」，取不到写「—」。
+    var ver = h.version || {};
+    var cur = String(ver.current || "").trim();
+    var repo = String(ver.repo || "").trim();
+    if(cur || repo){
+      var vtxt = "当前 " + (cur || "—") + " · 仓库 " + (repo || "—");
+      if(repo && ver.stale) vtxt += "（缓存）";
+      out.push(vtxt);
+    }
     var up = Number(h.uptime) || 0;
     if(up > 0) out.push("本次运行 " + fmtDur(up));
     if(h.last_msg_ago >= 0){
@@ -961,6 +956,7 @@ var ctxSnapRequest = 0;
     var sig = JSON.stringify([h.enabled, h.decision, h.muted, h.busy, h.delivered, h.finals,
                               h.watchdog, h.msgs, Math.floor((h.last_msg_ago || 0) / 5),
                               h.triggers, Math.floor((h.uptime || 0) / 5), h.uptime > 600,
+                              (h.version && [h.version.current, h.version.repo, h.version.stale]) || 0,
                               (h.last_fail && h.last_fail.ts) || 0,
                               wr ? [wr.attempts, wr.outcome, wr.status] : 0]);
     if(sig === lastHealthSig) return;
@@ -1116,55 +1112,16 @@ var ctxSnapRequest = 0;
       else if(nth > 2) t2 = "第 " + nth + " 次重试";
       else if(status === "scheduled") t2 = "等待重试";
       else t2 = "重试中";
-      var tip2 = "这一行是前面那次出错之后自动补的" +
-                 (nth ? "（第 " + nth + " 次重试）" : "") +
-                 (attempts > 0 ? "，原轮共安排 " + attempts + " 次" : "") +
-                 (link.root_name ? "；点开原轮记录" : "");
-      if(status === "scheduled") tip2 += "；正在排队";
-      else if(status === "running") tip2 += "；正在运行";
-      else if(status === "cancelled") tip2 += "；重试已取消";
-      else if(status === "unknown") tip2 += "；重试状态未知";
-      else if(rowBad && status === "succeeded") tip2 += "；这次没成功，后面补上了";
-      else if(finalFail) tip2 += "；没有更多重试了";
       // 用户 m05552 第 1 条：重试轮自己就是一个结果标签（药丸），不再在「运行出错」
       // 后面再挂一行小字——两行都写「运行出错」分不清哪次是哪次。
       var lcls = "dcon" + (rowOk ? "" : rowBad ? " bad" : " wait");
       if(link.root_name){
-        return "<a class='" + lcls + "' data-round-link='" + esc(link.root_name) + "' title='" + esc(tip2) + "'>" +
+        return "<a class='" + lcls + "' data-round-link='" + esc(link.root_name) + "'>" +
                esc(t2) + "</a>";
       }
-      return "<span class='" + lcls + "' title='" + esc(tip2) + "'>" + esc(t2) + "</span>";
+      return "<span class='" + lcls + "'>" + esc(t2) + "</span>";
     }
     return "";
-  }
-  // 用户 m04471 第 3 条：快照标题里的「重试几次 / 成没成 / 补回几条」单独算，
-  // 标题只负责拼串。重试成功时回复落在重试轮那份记录里，「实际回复」得把那几条补回来，
-  // 否则出错那一轮永远显示 0 条（快照本身不改，只在读的时候合并展示）。
-  function snapRetryInfo(snap){
-    var info = {retry: "", sent: snap ? snap.sent_counted : undefined};
-    if(!snap) return info;
-    var ro = snap.retry_outcome || null;
-    var rh = snap.retry_history || null;
-    if(ro){
-      var ratt = Math.max(0, Number(ro.attempts) || 0);
-      var rok = (ro.succeeded === true);
-      var rpend = (ro.succeeded === null || ro.succeeded === undefined);
-      info.retry = " · 重试 " + ratt + " 次" +
-        (rok ? " 成功" : rpend ? (ro.status === "scheduled" ? " 等待重试" : " 重试中") : " 未成功");
-      if(rok && ro.replied){
-        var rbn = Math.max(0, Number(ro.reply_bubbles) || 0);
-        if(rbn){
-          info.sent = (Number(info.sent) || 0) + rbn;
-          info.retry += " · 重试补回 " + rbn + " 条";
-        }
-      }
-    } else if(rh && rh.had_error){
-      var hatt = Math.max(0, Number(rh.attempts) || 0);
-      info.retry = " · 重试 " + hatt + " 次" +
-        (rh.status === "succeeded" && rh.succeeded === true ? " 成功" :
-         rh.status === "failed" ? " 未成功" : rh.status === "scheduled" ? " 等待重试" : "");
-    }
-    return info;
   }
 
   function resultDcon(result){
@@ -1184,37 +1141,14 @@ var ctxSnapRequest = 0;
     // 重试轮：这一行本身就是某次重试，只写它是第几次、到哪一步（重试成功 / 重试失败 X1）。
     if(r.retry_of) return retryBadge(r);
     var result = roundResult(r);
-    var tip = result.detail || "";
-    var ro = r.retry_outcome;
-    if(ro){
-      var att = Math.max(0, Number(ro.attempts) || 0);
-      var rt = "原轮共安排 " + att + " 次重试" +
-        (ro.succeeded === true ? "，最终补回来了"
-         : (ro.succeeded === null || ro.succeeded === undefined) ? "，还没有结论" : "，没补回来");
-      tip = tip ? (tip + " · " + rt) : rt;
-    }
-    return "<span class='" + resultDcon(result) + "'" + (tip ? " title='" + esc(tip) + "'" : "") + ">" + result.label + "</span>";
+    return "<span class='" + resultDcon(result) + "'>" + result.label + "</span>";
   }
   // 悬停只补颜色无法表达的信息；重试史绑定原事件，不改变各次真实请求的快照。
-  function retryTip(r){
+  // 用户 m16：首页只保留体积预估 / 决策理由 / 回复内容三处正文悬浮，柱子的报错
+  // 说明不再挂悬停——这一轮要不要画成红柱，看的就是它算不算报错。
+  function retryIsError(r){
     var history = (r || {}).retry_history || {};
-    var result = roundResult(r);
-    if(!history.had_error && result.cls !== "error") return "";
-    var tip = "报错";
-    var attempts = Number(history.attempts);
-    if(!history.had_error || !Number.isFinite(attempts) || attempts < 0) return tip;
-    tip += " · 重试 " + Math.floor(attempts) + " 次";
-    var status = history.status || "unknown";
-    if(status === "unknown" && attempts === 0) return "报错"; // 旧记录不具备重试关联，不能把未知显示成重试零次。
-    if(status === "succeeded" && history.succeeded === true) tip += " · 重试成功";
-    else if(status === "scheduled") tip += " · 等待重试";
-    else if(status === "running") tip += " · 重试中";
-    else if(status === "cancelled") tip += " · 已取消";
-    else if(status === "not_retried") tip += " · 未重试";
-    else if(status === "failed" && attempts > 0) tip += " · 重试未成功";
-    else if(status === "failed") tip += " · 未重试";
-    else tip += " · 结果未知";
-    return tip;
+    return !!(history.had_error || roundResult(r).cls === "error");
   }
   // 最近几轮窗口条数走势：柱高 = 该轮快照条数，蓝=回了、灰=没回、红=出错、橙=裁过，
   // 红虚线 = 裁切阈值。裁切详情只放在鼠标悬停里，不单独占一块地方。
@@ -1222,7 +1156,7 @@ var ctxSnapRequest = 0;
   // v3.62（用户 m18059 第 6 条）：改回「整块横向滚动」。上一版是按柱子一格一格跳，
   // 用户要的是能一路往前翻看更早的快照。柱子改成固定 20px 宽（不再 flex 均分），100 根就撑出
   // 横向溢出了，滚轮直接滚 .trend 的 scrollLeft：向下 = 往右 = 更早，向上 = 往左 = 更新。
-  function buildTrend(recs, size, threshold, trims, liveCount, snapName, backHtml, infoHtml, liveTip){
+  function buildTrend(recs, size, threshold, trims, liveCount, snapName, backHtml, infoHtml){
     // 仅在原事件确实在这批记录中时把自动重试收回原柱；请求表与每次快照仍完整保留。
     var rows = (recs || []).slice();
     var rootIds = Object.create(null), retryCuts = Object.create(null);
@@ -1324,72 +1258,14 @@ var ctxSnapRequest = 0;
       // 分不清是失败还是空输出，一律当失败；空回复不是这个分支，它有自己的回复柱子。
       var _missDec = isDec && String(r.reply_state || "") === "missing";
       var result = isDec ? {cls: (_missDec ? "error" : (isTrim ? "dec cut" : "dec"))} : roundResult(r);
-      var errorTip = isDec ? "" : retryTip(r);
-      if(errorTip) result = {cls: "error"};
-      // v3.22（用户 m42531）：柱高只数用户消息，标题里写死这句话，
-      // 免得被当成「窗口里一共多少条」；含 bot 的总数在窗口标题那边。
-      // v4.57（用户 m29312）：柱高含待发时写明拆分，免得跟记录详情 ② 的条数对不上。
-      var pendU = Number(r.window_pending_user) || 0;
-      var tip = fmtTime(r.ts) + " · " + v + " 条 [不包含bot消息]" +
-                ((pendU > 0 && !cut) ? "（窗口 " + Math.max(0, v - pendU) + " + 待发 " + pendU + "）" : "") +
-                (errorTip ? " · " + errorTip : "");
-      if(isTrim){
-        // v3.88（用户 m05012 第 2/3 条）：柱子高度按这份快照自己的 user 条数（= 裁后）。
-        // v3.89（用户 m05321 第 1 条）：快照现在含待发，悬停要写清其中几条是待发。
-        // v4.52（用户 m28586 第 6 项）：悬停和柱子改说同一套数字。柱高 v 是「这份
-        // 快照里有几条用户消息（含待发）」；裁前裁后各给「计入」与「用户合计」两组，
-        // 再点明这次是谁触发的裁切——以前柱高 70、悬停写 67 → 4，一次裁切三个数。
-        var tpN = Number(r.trim_pending_count) || 0;
-        var cbT = Number(r.trim_counted_before) || 0;
-        var caT = Number(r.trim_counted_after) || 0;
-        var ubT = Number(r.trim_user_total_before) || 0;
-        var uaT = Number(r.trim_user_total_after) || 0;
-        var tgT = String(r.trim_trigger || "");
-        var whyT = tgT === "before_request" ? "发请求前裁的"
-                 : tgT === "decision" ? "决策判完裁的"
-                 : tgT === "idle_check" ? "确认没人再说话才裁的"
-                 : tgT === "buffer" ? "攒到缓冲线强制的"
-                 : "窗口攒超上限了";
-        if(cbT || caT || ubT || uaT){
-          tip = fmtTime(r.ts) + " · 窗口裁切：" +
-                (cbT || caT ? "计入 " + cbT + " → " + caT + " 条" : "") +
-                (ubT || uaT ? (cbT || caT ? " · " : "") + "用户 " + ubT + " → " + uaT + " 条" : "") +
-                " · 这份快照 " + v + " 条" +
-                (tpN ? "（其中待发 " + tpN + " 条）" : "") + " · " + whyT;
-        }else{
-          tip = fmtTime(r.ts) + " · 窗口裁切 " + (Number(r.trim_before) || 0) + " → " +
-                (Number(r.trim_after) || 0) + " 条 · 这份快照 " + v + " 条 [不包含bot消息]" +
-                (tpN ? " · 其中待发 " + tpN + " 条" : "") + " · " + whyT;
-        }
-        // v4.80（用户 2026-11-07 第 3 条）：能单独成柱的青柱，说明触发它的那一轮已经不在
-        // 这批记录里了（认领得到的那几刀早折进橙标，连行都不会返回）。绝大多数是被保留
-        // 上限删掉的老快照，悬停里必须说清楚，否则看着像「没人说话也裁了一刀」。
-        if(tgT === "decision") tip += " · 触发它的决策轮快照已超出保留上限";
-        else if(tgT === "before_request") tip += " · 触发它的回复轮快照已超出保留上限";
-      }
-      if(_missDec) tip += " · 失败：建议回复之后没等到回复请求";
-      if(cut){
-        var pct = cut.before_chars ? Math.round((1 - (cut.after_chars || 0) / cut.before_chars) * 100) : null;
-        // v3.71（用户 m23596 第 3 条）：触发线现在把「待发」也算进来，所以悬停要说清
-        // 「窗口内 X + 待发 Y = 合计 Z」——否则 40 条窗口却被裁了，看着像裁错了。
-        var pendB = Number(cut.pending_before) || 0;
-        var totB = Number(cut.user_total_before) || 0;
-        var ubU = Number(cut.user_total_before) || 0;
-        var uaU = Number(cut.user_after) || 0;
-        // v4.24（用户 m22078）：裁切段的数字与柱高统一按裁切前的规模说，
-        // 也不再写「决策后」这种决策信息。
-        tip += " ｜ 裁切：窗口 " + cut.before + " → " + cut.after + " 条" +
-               (ubU ? " · 用户 " + ubU + (uaU ? " → " + uaU : "") : "") +
-               (pendB > 0 && totB > 0 ? " · 其中待发 " + pendB + " 条" : "") +
-               (pct === null ? "" : " · 字符减 " + pct + "%");
-      }
+      if(!isDec && retryIsError(r)) result = {cls: "error"};
       var sel = (snapName && (r.name === snapName || (selectedRoot && r.event_id === selectedRoot))) ? " sel" : "";
       // 用户 m00942 第 5 条：折叠开关打开后只留「裁切（橙）」「裁切快照（青）」
       // 和实时柱，其余柱子不画——凌晨那种攒到缓冲上限的裁切快照才是要看的。
       var keepBar = !TREND_FOLD || !!cut || isTrim;
       return { keep: keepBar,
                html: "<span class='bar " + result.cls + (cut ? " cut" : "") + sel +
-                     "' style='height:" + ph + "px' title='" + esc(tip) + "'" +
+                     "' style='height:" + ph + "px'" +
                      (r.name ? " data-trend='" + esc(r.name) + "'" : "") + "></span>" };
     });
     // 从左往右 = 新到旧（用户 m28965）：最左边是「现在」，越往右越早。
@@ -1401,7 +1277,6 @@ var ctxSnapRequest = 0;
     if(liveN > 0){
       var lh = Math.max(2, Math.round(liveN / max * h));
       bars = "<span class='bar live" + (snapName ? "" : " sel") + "' style='height:" + lh + "px'" +
-              " title='" + esc((liveTip || "实时窗口") + " · " + liveN + " 条" + (snapName ? "（点一下回到现在）" : "（正在看）")) + "'" +
               " data-live='1'></span>" + bars;
     }
     var line = "";
@@ -1878,11 +1753,16 @@ var ctxSnapRequest = 0;
     // 那个「插进 </a> 前」被排除在外，结果它在 <a> 里同样被撑成两行整行 —— 一律走 chip-line，
     // 卡片（含 <a>）当 chip-line 的 flex 子项，气泡放在卡片右边，不再进卡片内部。
     // 转发卡（用户 m07185）：卡里可能嵌着 .qcard.video，以前会命中下面那条「pre 里有
+    // 转发卡（用户 m07185，m10515）：卡里可能嵌着 .qcard.video，以前会命中下面那条「pre 里有
     // qcard」的判断，整张转发卡被塞进 .chip-line 的 flex 里缩成 max-content 的窄框
     // （3 条那张只有 250px），没嵌视频的又把气泡塞进卡里，两张转发卡长得不一样。
-    // 转发卡一律把气泡放到卡片外面下方，卡片保持通栏。
-    if(chip && pre.indexOf("<div class='fwd'") >= 0)
+    // m10515 起标签不再挂在卡外：forwardHtml 末尾留了 .fwd-ft-slot，把 chip 换成卡内页脚，
+    // 卡片仍保持通栏；老结构没有槽位时退回原来的 mc-tail。
+    if(chip && pre.indexOf("<div class='fwd'") >= 0){
+      var fslot = "<div class='fwd-ft-slot' hidden></div>";
+      if(pre.indexOf(fslot) >= 0) return pre.replace(fslot, "<div class='fwd-ft'>" + chip + "</div>");
       return pre + "<div class='mc-tail'>" + chip + "</div>";
+    }
     // 正文是空的、卡片在 pre 里（B 站链接被抽成卡就是这条路）：同样塞进页脚
     if(chip && inCard){
       var qf2 = qcardFootChip(pre, chip);

@@ -6,16 +6,35 @@
   // 卡片里那版按钮是 26px、卡头里是 22px，慢一点的机器上中间那一帧会被画出来，看着就是「刷新一瞬间按钮放大」。
   function ppToolbarHtml(s){
     // 用户 m03889 图4：以前没读完就整条不画，从首页切回设置页会先空一排、过两秒才长出来。
-    // 现在按钮先画出来（读之前是灰的），状态位写「读取中…」，读完再由 ppRenderEditor 重画。
-    var busy = !s.loaded;
+    // 现在按钮先画出来（读之前是灰的），读完再由 ppRenderEditor 重画。
+    // 用户 m01358：左栏只负责排序，工具条只留模型设置开关。
+    // 用户 m03644：绿色「系统默认」图例从预览卡挪到这一行，并补上插件（金）与动态段（紫）。
+    // 用户 m9041 第 1 条（G22）：「保存此排序」原先挂在右侧预览条上，位置偏了；挪到这一行，紧跟「模型设置」右边。
+    // 属性仍是 data-pm-action='save' + data-pm-save='order'，ppPaintStatus 照旧按这条查询刷灰态与文案，不用另加分支。
     return "<div class='pm-toolbar'>" +
-      // 用户 m05093：撤掉「编辑方式」下拉，提示词一律按模块编排；老稿子（mode=text）仍按单段文本显示，见下面的 textMode 分支。
-      // 2026-11-08（J）：底下那排按钮只留一个「恢复默认」，放在工具条最左边。
-      ppButton(s,"inherit",s.sid ? "恢复跟随全局" : "恢复默认",undefined,busy || s.saving) +
       // 用户 m3096 追加：模型卡的折叠开关放这儿，卡片顶上不再单独占一行。
       mcToggleBtn(s.kind) +
-      "<span class='pm-state' id='pp-state-" + s.kind + "' role='status' aria-live='polite'>" + (busy ? "读取中…" : "") + "</span>" +
-      ppButton(s,"save",s.saving ? "保存中…" : "保存此提示词",undefined,busy || s.saving || !s.dirty) + "</div>";
+      "<button type='button' class='dmini' data-pm-kind='" + s.kind + "' data-pm-action='save' data-pm-save='order'" +
+        (s.saving || !s.dirty ? " disabled" : "") + ">保存此排序</button>" +
+      // 用户 m9041 第 2、3 条（G25/G27）：图例四项——系统默认 / 自定义段 / 插件注入 / 动态注入，颜色与顺序不变。
+      "<span class='pm-legend'>" +
+        "<span class='pm-legend-i'><i class='pm-legend-dot sys'></i>系统默认</span>" +
+        "<span class='pm-legend-i'><i class='pm-legend-dot cust'></i>自定义段</span>" +
+        "<span class='pm-legend-i'><i class='pm-legend-dot plug'></i>插件注入</span>" +
+        "<span class='pm-legend-i'><i class='pm-legend-dot dyn'></i>动态注入</span>" +
+      "</span></div>";
+  }
+  // 用户 m08971：框架输出格式模板换版后自检没过，页面顶上给一条能看懂的警告；
+  // 自检通过不打扰，模板改好后下一次打开就自动消失。
+  function ppFormatCheckHtml(s){
+    var fc = s && s.formatCheck;
+    if(!fc || !fc.warn) return "";
+    var miss = [];
+    (fc.missing || []).forEach(function(x){ var t = String(x || ""); if(t) miss.push(t); });
+    var detail = miss.length ? ("缺 " + miss.join("、")) : "有一块没切出来";
+    return "<div class='pm-fmtcheck' role='status'><span class='pm-fmtcheck-t'>" +
+      "框架输出格式模板变过，自检没通过：" + esc(detail) +
+      "。真实请求里切不出的段会退回本地默认，请检查框架的输出格式模板。</span></div>";
   }
   function ppEditorInner(s, noBar){
     if(!s.loaded){
@@ -35,6 +54,7 @@
         "<div class='pm-updnotice'><span class='pm-updnotice-t'>" + esc(ppNoticeTopText(s)) +
         "</span><button type='button' class='pm-updnotice-x' title='知道了，不再提示' aria-label='关闭提示'" +
         " data-pm-kind='" + s.kind + "' data-pm-action='notice-off'>✕</button></div>" : "") +
+      ppFormatCheckHtml(s) +
       (textMode ? "<label class='pm-source-label'>完整 system<textarea class='darea' rows='18' data-pm-field='text'>" + esc(layout.text) + "</textarea></label>" :
         "<div class='pm-modules'>" + (layout.modules.map(function(m,i){ return ppModuleHtml(s,m,i); }).join("") ||
           "<div class='pm-note'>没有模块：保存后将明确使用空 system，不会自动补回默认模块。</div>") + "</div>") +
@@ -115,25 +135,29 @@
   }
   function ppPaintStatus(s){
     if(!ppCurrent(s)) return;
-    var root = document.getElementById("pp-edit-" + s.kind);
-    var node = document.getElementById("pp-state-" + s.kind);
-    var bits = [s.sid ? "当前会话独立编排" : "全局编排"];
-    if(s.loaded) bits.push(s.dirty ? "未保存草稿" : (s.inherited ? "跟随全局 / 自动默认" : "已保存"));
-    else bits.push("读取中…");
-    if(s.saving) bits.push("保存中（仍可继续编辑）");
-    if(s.error) bits.push(s.error);
-    if(s.notice) bits.push(s.notice);
-    ppSetText(node, bits.join(" · "));
-    if(root){
-      var owner = document.getElementById("pp-head-" + s.kind) || root;
-      var saves = owner.querySelectorAll("[data-pm-action='save']");
-      if(!saves.length) saves = root.querySelectorAll("[data-pm-action='save']");
-      for(var si = 0; si < saves.length; si++){
-        saves[si].disabled = s.saving || !s.dirty;
-        ppSetText(saves[si], s.saving ? "保存中…" : "保存此提示词");
-      }
+    // 用户 m01358：顶栏不再写「全局编排 / 已保存」这类状态文字，按钮文案自己说明在保存什么。
+    var prefix = ppPrefix(s.kind);
+    // 用户 m01358：顶栏的「保存此排序」和每个块右侧的「保存」共用同一条状态逻辑，按 data-pm-save 区分文案。
+    var saves = document.querySelectorAll("[data-pm-action='save'][data-pm-kind='" + s.kind + "']");
+    for(var si = 0; si < saves.length; si++){
+      var save = saves[si];
+      save.disabled = !!s.saving || !s.dirty;
+      ppSetText(save, save.getAttribute("data-pm-save") === "order" ? "保存此排序" : "保存");
     }
-    var testBtn = document.getElementById(ppPrefix(s.kind) + "-test");
+    // 用户 m01358：恢复按钮文案跟着当前作用域走——有 sid 才是「恢复跟随全局」。
+    var inheritBtn = document.getElementById(prefix + "-inherit");
+    if(inheritBtn) ppSetText(inheritBtn, s.sid ? "恢复跟随全局" : "恢复默认");
+    // 用户 m01358：提示与错误只写到右侧预览条的状态位，左栏顶部不再有状态 span。
+    // 不再常驻「全局编排 / 已保存」；只在保存中、刚保存、出错或草稿未存时出现。
+    var status = document.getElementById(prefix + "-prev-status");
+    if(status){
+      if(s.error) ppSetText(status, s.error);
+      else if(s.notice) ppSetText(status, s.notice);
+      else if(s.saving) ppSetText(status, "保存中…");
+      else if(s.dirty) ppSetText(status, "未保存草稿");
+      else ppSetText(status, "");
+    }
+    var testBtn = document.getElementById(prefix + "-test");
     if(testBtn) testBtn.disabled = !s.loaded || s.dirty || s.saving;
   }
   function ppCopy(kind, button){
@@ -167,42 +191,318 @@
       navigator.clipboard.writeText(text).then(function(){ done(true); }, fallback);
     }else fallback();
   }
+  // 用户 m15486（G45）：每块正文首尾的空行不显示；模块拼装时由后端再统一隔一个空行。
+  function ppTrimBlank(text){
+    return String(text == null ? "" : text).replace(/\r\n?/g, "\n").replace(/^\n+/, "").replace(/\n+$/, "");
+  }
+  // 用户 m11934：输出要求块显示占位符版本，其余块仍用后端渲染后的正文。
+  function ppPartText(p){
+    return (p && typeof p.display_text === "string") ? p.display_text : String((p && p.text) || "");
+  }
+  // 用户 m15486（G51）：输出要求、以及输出格式（示例 / 输入说明除外）可以在右侧直接改；
+  // 第一次保存时把改过的正文转成自定义模板，左侧那一行也跟着变成自定义色。
+  function ppPromotableFramework(module){
+    if(!module || String(module.type || "") !== "framework") return false;
+    var key = String(module.key || "").split("#")[0];
+    if(key === "output") return true;
+    if(key.indexOf("format:") !== 0) return false;
+    var suffix = key.slice(7);
+    // 用户 m13081：结构 / 文本与引用跟示例、输入说明一样是固定内容，右栏只读。
+    return !!suffix && !(typeof ppFormatLocked === "function" && ppFormatLocked(module));
+  }
+  // 用户 m01358：右侧预览改成「一块模块一张卡」——不再把整份 system 拼成两段大 pre。
+  // 块顺序就是 layout 顺序；只读块显示预览正文，可编辑块（text / dynamic / 可提升的框架段）直接编辑原文。
+  function ppPreviewEditable(module){
+    if(!module) return false;
+    var typ = String(module.type || "");
+    return typ === "text" || typ === "dynamic" || typ === "final_hint" || ppPromotableFramework(module);
+  }
+  // 用户 m05290（A52）：固定段（人格、身份、实时窗、插件注入、动态模块等）复制会拒绝，按钮直接置灰。
+  function ppCopyableModule(module){
+    if(!module) return false;
+    var typ = String(module.type || "");
+    return typ !== "persona" && typ !== "identity" && typ !== "realtime_marker" &&
+      typ !== "plugin_memory" && typ !== "plugin_memory_ctx" && typ !== "module" && typ !== "plugin_seg";
+  }
+  function ppPreviewModuleOf(s, part){
+    var list = (s.layout && s.layout.modules) || [], id = String((part && part.id) || "");
+    for(var i = 0; i < list.length; i++){
+      if(String(list[i].id || "") === id) return {module:list[i], index:i};
+    }
+    return {module:null, index:-1};
+  }
+  // 用户 m01987：右侧预览回到直接展开——块里不滚，编辑框跟着正文长高，整块区域由 .pp-blocks 统一滚。
+  function ppPreviewGrow(ta){
+    if(!ta) return;
+    ta.style.height = "auto";
+    var h = ta.scrollHeight;
+    if(h > 0) ta.style.height = (h + 2) + "px";
+  }
+  function ppPreviewHL(ta){
+    if(!ta || !ta.closest) return;
+    var wrap = ta.closest(".pp-edit-wrap");
+    var hl = wrap ? wrap.querySelector(".pp-edit-hl") : null;
+    if(hl) hl.innerHTML = ppHighlightHtml(ta.value);
+  }
+  // 用户 m9041 第 4 条（G31/G32）：输出格式整段被拆成 12 块，其中 9 块是从占位符里拆出来的片段
+  // （文本与引用 / 图片 / 语音 / 表情 / 戳一戳 / 文件 / 转发 / 表情包 / 使用规则），在块标题右边标一句来源，
+  // 免得用户以为这几块是独立正文。struct（结构说明）/ examples（示例）/ input（输入消息解析）不是占位符片段，
+  // 不标；人格、记忆、聊天记录这类整段就是正文的模块也不标。
+  var PP_SPLIT_NOTE_SUFFIX = {text:1, img:1, voice:1, emoji:1, poke:1, file:1, forward:1, sticker:1, rules:1};
+  function ppSplitNoteSuffix(module, part){
+    // 同一段被复制过时 key 会带「#2」（如 format:text#2），只认 # 前面那截。
+    var key = module ? String(module.key || "").split("#")[0] : "";
+    if(key.indexOf("format:") === 0){
+      var suffix = key.slice(7);
+      return PP_SPLIT_NOTE_SUFFIX.hasOwnProperty(suffix) ? suffix : "";
+    }
+    // 模块在草稿里指不到时（块被删了）按 part.id 兜底：后端 id 形如 decision-format-text、decision-format-text-2。
+    if(module) return "";
+    var m = /-format-([a-z]+)(?:-\d+)?$/.exec(String((part && part.id) || ""));
+    return m && PP_SPLIT_NOTE_SUFFIX.hasOwnProperty(m[1]) ? m[1] : "";
+  }
+  // 用户 m11500：占位符徽标跟着「正文 均拆分自占位符」一起放到右侧块标题；左栏不再显示。
+  function ppSplitTokenName(suffix){
+    if(!suffix) return "";
+    return suffix === "rules" ? "root_tags" : "message_types";
+  }
+  function ppSplitNoteHtml(suffix){
+    var token = ppSplitTokenName(suffix);
+    if(!token) return "";
+    // 用户 m17383 图1/图4：使用规则只是包含 {{root_tags}}，不是从占位符拆出来的，不写这句；
+    // 其余拆分块只写「正文 均拆分自」，不再带「占位符」三个字。
+    return (suffix === "rules" ? "" : "<span class='pp-blk-note'>正文 均拆分自</span>") +
+      "<span class='pm-token pp-blk-tok'>" + "{" + "{" + token + "}" + "}" + "</span>";
+  }
+  // 用户 m19866（A84）：宿主当前没有根标签，正文用高亮 {{root_tags}} 占位；标题后补一句小字说明，
+  // 免得把它当成没展开的模板。只有正文里还留着这个占位符时才显示。
+  function ppRootNoteHtml(suffix, text){
+    if(suffix !== "rules") return "";
+    return /\{\{\s*root_tags\s*\}\}/.test(String(text || "")) ?
+      "<span class='pp-blk-tag rtempty'>当前宿主无根标签</span>" : "";
+  }
+  // 用户 m18321 第 7/8 条：预览正文里的占位符与根标签高亮；message 已被拆成块，占位符本身不再套高亮。
+  // 用户 m19866：正文只高亮 {{bot}} 这类占位符；<msg>、<text> 等纯格式示例不再套高亮。
+  var PP_HL_RE = /\{\{\s*[a-zA-Z0-9_]+\s*\}\}|\{[a-zA-Z0-9_]+\}/g;
+  function ppHighlightHtml(text){
+    var src = String(text || ""), out = "", last = 0, m;
+    PP_HL_RE.lastIndex = 0;
+    while((m = PP_HL_RE.exec(src))){
+      out += esc(src.slice(last, m.index));
+      var tok = m[0];
+      if(tok.charAt(0) === "{" && /^message/i.test(tok.replace(/[{}]/g, ""))) out += esc(tok);
+      else out += "<mark class='pp-hl'>" + esc(tok) + "</mark>";
+      last = m.index + tok.length;
+    }
+    out += esc(src.slice(last));
+    return out;
+  }
+  function ppPrevBlocksHtml(s, parts){
+    var html = [];
+    parts.forEach(function(p, i){
+      var hit = ppPreviewModuleOf(s, p), module = hit.module, editable = ppPreviewEditable(module);
+      // 用户 m9041 第 4 条（G31/G32）：占位符片段在标题右边挂一句来源说明，和整段正文区分开。
+      var splitSuffix = ppSplitNoteSuffix(module, p);
+      var isRt = String(p.name || "") === "realtime" || String(p.type || "") === "realtime_marker";
+      var label = String(p.label || p.name || ("模块 " + (i + 1)));
+      // 动态模板的 content 常为空，后端会用默认模板兜底；这时把预览到的正文当初始值，
+      // 用户真改了才写进 content，没改保存后仍是空、继续跟随默认模板。
+      var base = ppPartText(p);
+      var text = ppTrimBlank(editable ? (String(module.content || "") || base) : base);
+      var chars = editable ? text.length : Number(p.chars || text.length);
+      var isPersona = String(p.type || "") === "persona" || String(p.name || "") === "persona" ||
+        (module && String(module.type || "") === "persona");
+      var tags = [];
+      if(isRt) tags.push("<span class='pp-blk-tag rt'>位置</span>");
+      // 用户 m19840：插件段只要是 plugin_seg 就标「插件注入」，不再只看 dynamic——固定段 alife_rules 的 dynamic 是 false。
+      else if((p.dynamic || String(p.type || "") === "plugin_seg") && String(p.type || "") !== "final_hint") tags.push("<span class='pp-blk-tag dyn'>" + (String(p.type || "") === "plugin_seg" ? "插件注入" : "动态") + "</span>");
+      // 用户 m8xxx：这块只进消息层、只在工具循环最后一步出现，标题里说清楚。
+      if(String(p.type || "") === "final_hint") tags.push("<span class='pp-blk-tag dyn'>消息层 · 仅最后一步</span>");
+      // 用户 m19862：工具段本身就是 {{tools}} 占位符，右侧块标题也补上令牌。
+      if(String(p.type || "") === "tools") tags.push("<span class='pm-token pp-blk-tok'>" + "{" + "{" + "tools" + "}" + "}" + "</span>");
+      if(editable) tags.push("<span class='pp-blk-tag edt'>可编辑</span>");
+      // 用户 m08763：人格段不能改，说明从左侧行内挪到右侧这一块的标题栏。
+      if(isPersona) tags.push("<span class='pp-blk-tag lock'>不可修改 · 读取自人设</span>");
+      // 用户 m14129 第 2 条：块标题栏最前面的折叠按钮，状态按 kind + 块 id 记在本机浏览器。
+      var foldId = String(p.id || "");
+      var folded = !isRt && !!(s.prevFold && s.prevFold[foldId]);
+      html.push("<div class='pp-blk" + (isPersona ? " persona" : "") + (isRt ? " isrt" : "") + (folded ? " folded" : "") + "' data-ppb-id='" + esc(foldId) +
+        "' data-ppb-idx='" + i + "' data-ppb-midx='" + (hit.index >= 0 ? hit.index : "") + "'>" +
+        "<div class='pp-blk-h'>" +
+        // 用户 m15020 第 2 条：折叠按钮放在块标题最左边，编号跟在它后面。
+        (isRt ? "<span class='pp-blk-fold-ghost' aria-hidden='true'>折叠</span>" : "<button type='button' class='pp-blk-fold' data-ppb-fold='1' data-ppb-kind='" + esc(s.kind) +
+          "' aria-expanded='" + (folded ? "false" : "true") + "' aria-label='" + (folded ? "展开" : "折叠") +
+          "'>" + (folded ? "展开" : "折叠") + "</button>") +
+        "<span class='pp-blk-n'>" + (i + 1) + "</span>" +
+        "<span class='pp-blk-t' data-ppb-label>" + esc(label) + "</span>" +
+        ppSplitNoteHtml(splitSuffix) + ppRootNoteHtml(splitSuffix, text) + tags.join("") +
+        (isRt
+          ? "<span class='pp-blk-rtinfo' data-ppb-rtinfo>" + esc(s.rtInfo || "") + "</span>"
+          : "<span class='pp-blk-c' data-ppb-chars>" + chars + " 字符</span>") +
+        // 用户 m05290 图3/图1（A52）：块头补一颗「复制」——点的是布局里这一段，正文取预览里
+        // 真正会注入的那段；指不到布局里的模块（hit.index < 0）时置灰。点击仍走 [data-pm-action] 委托。
+        "<button type='button' class='dmini pp-blk-copy' data-pm-kind='" + s.kind +
+          "' data-pm-action='dup' data-pm-index='" + hit.index + "'" +
+          (hit.index >= 0 && ppCopyableModule(module) ? "" : " disabled title='这一段不可复制'") + ">复制</button>" +
+        // 用户 m01358：每块标题行右侧补一颗保存按钮；只保存整份排序，不碰块正文编辑与折叠。
+        "<button type='button' class='dmini pp-blk-save' data-pm-action='save' data-pm-kind='" + s.kind +
+          "' data-pm-save='block'>保存</button></div>" +
+        (isRt
+          ? ""
+          : (editable
+            ? "<div class='pp-edit-wrap'><div class='pp-edit-hl' aria-hidden='true'>" + ppHighlightHtml(text) + "</div>" +
+              "<textarea class='pp-blk-edit' data-ppb-field='content' spellcheck='false' aria-label='" + esc(label) + "'>" + esc(text) + "</textarea></div>"
+            : "<pre class='pp-blk-pre'>" + ppHighlightHtml(text) + "</pre>")) +
+        "</div>");
+    });
+    return html.join("");
+  }
+  function ppPrevFoldSet(blk, folded){
+    if(!blk || !blk.classList) return false;
+    var pane = blk.closest ? blk.closest("[data-pp-prev]") : null;
+    var kind = pane ? pane.getAttribute("data-pp-prev") : "";
+    var s = kind ? ppState(kind) : null;
+    if(!s) return false;
+    var id = String(blk.getAttribute("data-ppb-id") || "");
+    folded = !!folded;
+    blk.classList.toggle("folded", folded);
+    s.prevFold = s.prevFold || {};
+    if(folded) s.prevFold[id] = 1; else delete s.prevFold[id];
+    ppPrevFoldSave(s);
+    var btn = blk.querySelector("[data-ppb-fold]");
+    if(btn){
+      btn.setAttribute("aria-expanded", folded ? "false" : "true");
+      btn.setAttribute("aria-label", folded ? "展开" : "折叠");
+      btn.textContent = folded ? "展开" : "折叠";
+    }
+    // 用户 m19847：折叠后刷新时正文是 display:none，初次渲染量不到高度；展开后必须按内容重算，
+    // 否则 textarea 停在 CSS 的 min-height，看起来像高度被锁死。
+    if(!folded){
+      var ta = blk.querySelector(".pp-blk-edit");
+      if(ta) ppPreviewGrow(ta);
+    }
+    return true;
+  }
+  function ppPrevFoldToggle(btn){
+    var blk = btn && btn.closest ? btn.closest(".pp-blk") : null;
+    if(!blk) return false;
+    return ppPrevFoldSet(blk, !blk.classList.contains("folded"));
+  }
+  function ppPrevUnfold(blk){ return ppPrevFoldSet(blk, false); }
+  function ppPaintPreviewBlocks(s){
+    var box = document.getElementById(ppPrefix(s.kind) + "-prev-blocks");
+    if(!box) return;
+    var preview = s.preview, parts = preview ? (preview.parts || []) : [];
+    if(!parts.length){
+      if(box.__sig !== "empty"){
+        box.innerHTML = "<div class='pp-blk-empty'>" + (preview ? "没有启用的模块。" : "等待读取模板…") + "</div>";
+        box.__sig = "empty";
+      }
+      return;
+    }
+    var sig = parts.map(function(p){ return [p.id, p.type, p.name, p.dynamic ? 1 : 0,
+      /\{\{\s*root_tags\s*\}\}/.test(String(p.text || "")) ? 1 : 0].join("~"); }).join("|");
+    if(box.__sig !== sig){
+      box.innerHTML = ppPrevBlocksHtml(s, parts);
+      box.__sig = sig;
+      box.querySelectorAll(".pp-blk-edit").forEach(ppPreviewGrow);
+      return;
+    }
+    var blocks = box.querySelectorAll(".pp-blk");
+    for(var i = 0; i < parts.length && i < blocks.length; i++){
+      var p = parts[i], blk = blocks[i], hit = ppPreviewModuleOf(s, p), module = hit.module;
+      var edit = ppPreviewEditable(module);
+      // 复制按钮也归这一段：预览回来前布局可能已经重排，索引不能停在旧值上。
+      var copyBtn = blk.querySelector(".pp-blk-copy");
+      if(copyBtn){ copyBtn.setAttribute("data-pm-index", String(hit.index)); copyBtn.disabled = hit.index < 0 || !ppCopyableModule(module); }
+      var labelEl = blk.querySelector("[data-ppb-label]");
+      if(labelEl) ppSetText(labelEl, String(p.label || p.name || ""));
+      var ch = blk.querySelector("[data-ppb-chars]");
+      var ta = blk.querySelector("[data-ppb-field='content']");
+      if(edit && ta){
+        // 正在输入的那一块不回写，否则 600ms 一次的预览刷新会把光标和选中范围打回去。
+        if(document.activeElement !== ta) ta.value = ppTrimBlank(String(module.content || "") || ppPartText(p));
+        ppPreviewHL(ta);
+        if(ch) ppSetText(ch, String(ta.value.length) + " 字符");
+        ppPreviewGrow(ta);
+      }else{
+        var pre = blk.querySelector(".pp-blk-pre");
+        // 用户 m5472：增量刷新这段以前直接写 p.text，把 display_text（占位符版）
+        // 又覆盖回真实数字——整块重建时才走 ppPartText，看起来就像占位符时有时无。
+        if(pre) pre.innerHTML = ppHighlightHtml(ppTrimBlank(ppPartText(p)));
+        if(ch) ppSetText(ch, Number(p.chars || String(p.text || "").length) + " 字符");
+      }
+      var rt = blk.querySelector("[data-ppb-rtinfo]");
+      if(rt) ppSetText(rt, String(s.rtInfo || ""));
+    }
+  }
+  function ppPreviewEdit(t){
+    var pane = t && t.closest ? t.closest("[data-pp-prev]") : null;
+    var blk = t && t.closest ? t.closest(".pp-blk") : null;
+    if(!pane || !blk) return;
+    var kind = pane.getAttribute("data-pp-prev"), s = ppState(kind);
+    if(!s || !s.layout || !s.layout.modules) return;
+    var id = blk.getAttribute("data-ppb-id"), module = null;
+    for(var i = 0; i < s.layout.modules.length; i++){
+      if(String(s.layout.modules[i].id || "") === String(id || "")){ module = s.layout.modules[i]; break; }
+    }
+    if(!module || !ppPreviewEditable(module)) return;
+    if(String(module.content || "") === String(t.value)) return;
+    module.content = String(t.value);
+    ppPreviewHL(t);
+    var ch = blk.querySelector("[data-ppb-chars]");
+    if(ch) ppSetText(ch, String(ppTrimBlank(module.content).length) + " 字符");
+    ppPreviewGrow(t);
+    // 只标脏、不自动保存；保存仍走顶栏的「保存此排序」或每块右侧的「保存」。
+    ppChanged(s, false);
+  }
+  // 用户 m20154 图2：右栏标题行分开统计正文字符数，以及固定段 / 动态段各占多少。
+  // 分母只算固定 + 动态；实时窗口是聊天记录、不是提示词正文，不计入。
+  function ppPreviewPartChars(p){
+    var n = Number(p && p.chars);
+    if(isFinite(n) && n >= 0) return n;
+    return String((p && p.text) || "").length;
+  }
+  function ppPreviewStats(preview){
+    var parts = (preview && preview.parts) || [], fixed = 0, dynamic = 0;
+    for(var i = 0; i < parts.length; i++){
+      var p = parts[i] || {};
+      if(String(p.type || "") === "realtime_marker" || String(p.name || "") === "realtime") continue;
+      var n = ppPreviewPartChars(p);
+      if(p.dynamic) dynamic += n; else fixed += n;
+    }
+    var total = fixed + dynamic;
+    return {fixed:fixed, dynamic:dynamic, total:total,
+      fixedPct: total ? fixed * 100 / total : 0,
+      dynamicPct: total ? dynamic * 100 / total : 0};
+  }
+  function ppPctText(v){ return (Math.round(v * 10) / 10).toFixed(1) + "%"; }
+  function ppNumText(n){ return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+  function ppPaintPreviewStats(s){
+    var el = document.getElementById(ppPrefix(s.kind) + "-prev-stats");
+    if(!el) return;
+    if(!s.preview){ ppSetText(el, ""); el.title = ""; return; }
+    var st = ppPreviewStats(s.preview);
+    ppSetText(el, ppNumText(st.total) + " 字符 · 固定 " + ppPctText(st.fixedPct) + " · 动态 " + ppPctText(st.dynamicPct));
+  }
   function ppPaintPreview(s){
     if(!ppCurrent(s)) return;
     // 用户 m15846 图4：三个页签各有一块预览 DOM，但预热另一页时也会走到这里，
     // 把还没读到的空预览画进隐藏的那一页，切回去就一直是「等待读取模板…」。
     if(s.kind !== ppPane) return;
-    var prefix = ppPrefix(s.kind), out = document.getElementById(prefix + "-prev-sys");
-    if(!out) return;
+    var prefix = ppPrefix(s.kind), box = document.getElementById(prefix + "-prev-blocks");
+    if(!box) return;
+    ppPaintPreviewBlocks(s);
     var preview = s.preview;
-    ppSetText(out, preview ? String(preview.system || "") : "");
     var status = document.getElementById(prefix + "-prev-status");
     ppSetText(status, s.previewError ? s.previewError : (s.previewPending ? "正在用当前草稿重新组装…" :
       (preview ? "" : "等待读取模板…")));
-    // 用户 m03408：不再把每段摊成一串折叠行（静态段上面已经整段预览过），改成
-    // 「实时窗口」一条分界线，界线下面把动态段也拼成一段正文，跟 system 预览一个观感。
-    var partList = preview ? (preview.parts || []) : [];
-    var dynTexts = [], rtSeen = false;
-    partList.forEach(function(p){
-      var isRt = String(p.name || "") === "realtime" || String(p.type || "") === "realtime_marker";
-      if(isRt){ rtSeen = true; return; }
-      if(!p.dynamic) return;
-      var body = String(p.text || "").replace(/\s+$/, "");
-      if(body.trim()) dynTexts.push(body);
-    });
-    var dynText = dynTexts.join("\n\n");
-    var hasDyn = dynTexts.length > 0;
-    var div = document.getElementById(prefix + "-prev-div");
-    if(div) div.hidden = !preview || !rtSeen || !hasDyn;
-    var divSub = document.getElementById(prefix + "-prev-divs");
-    ppSetText(divSub, s.rtInfo || "");
-    var dynBox = document.getElementById(prefix + "-prev-dynbox");
-    if(dynBox) dynBox.hidden = !preview || !hasDyn;
-    var dynPre = document.getElementById(prefix + "-prev-dyn");
-    ppSetText(dynPre, dynText);
+    // 用户 m15020 第 1 条：状态只在标题行里换字，父节点始终在，不再整条收起推开模块区。
     var warnings = document.getElementById(prefix + "-prev-warnings");
     ppSetText(warnings, preview ? (preview.warnings || []).map(function(w){ return String(w && w.message ? w.message : w); }).join("\n") : "");
     ppPaintStatus(s);
+    // 用户 m05290 图3/图1（A55）：工具段字数按预览里真正拼出来的正文回写，勾选后左栏不重画也能跟上。
+    ppPaintPreviewStats(s);
   }
   function ppPreview(s){
     if(!s.loaded) return Promise.resolve(null);
@@ -244,8 +544,6 @@
     var tweaked = !!(defTpl && String(module.content || "") !== String(defTpl.text || ""));
     // 2026-11-18（J，用户 m12261）：标题后面的橙色「自定义」小标撤掉，来源下拉的括注已经说明了。
     var chars = String(String(module.content || "").length);
-    var ch = head ? head.querySelector(".pm-chars") : null;
-    if(ch){ ch.textContent = chars + " 字"; ch.title = "正文 " + chars + " 字符"; }
     var sum = sec.querySelector(".pm-sum");
     if(sum) sum.textContent = "正文 " + chars + " 字符（可编辑）";
     var sel = head ? head.querySelector(".pm-src") : null;
@@ -331,6 +629,19 @@
       var selected;
       try{ selected = JSON.parse(String(value)); }catch(e){ return; }
       if(!Array.isArray(selected) || selected.length < 2 || !ppTypeAllowed(s,selected[0])) return;
+      var wasText = module.type === "text";
+      // 用户 m13440：下拉里那条「（自写）」= 把切走前留的标题与正文恢复回来。
+      // 它只回到文本块，不动目录、不新建模板，切几次都还是原来那一份。
+      if(selected.length > 2 && String(selected[2] || "") === "@backup"){
+        var bk = module.text_backup;
+        if(!bk || typeof bk.content !== "string" || !bk.content) return;
+        module.type = "text";
+        module.key = "";
+        module.label = String(bk.label || "").trim() || "自写文本";
+        module.content = String(bk.content);
+        ppChanged(s, true);
+        return;
+      }
       // 2026-11-18（J，用户 m12261）：下拉里那条「（默认）」= 把这一块正文换回它自己的默认稿，
       // 只动这一段，别的段和整页设置都不碰。
       if(selected.length > 2 && String(selected[2] || "") === "@default"){
@@ -351,6 +662,14 @@
       s.catalog.forEach(function(c){
         if(!prevDef && c.skeleton && String(c.label || "") === String(module.label || "")) prevDef = c;
       });
+      // 用户 m13440：自写文本切去默认模板前，先把原标题与正文记下来；来源下拉里
+      // 会多一条「原名（自写）」，切回来就靠这份备份，不用另存模板。
+      if(wasText && selected[0] !== "text" && ppModIsCustom(s,module)){
+        module.text_backup = {label:String(module.label || "").trim(), content:String(module.content || "")};
+      }
+      s.catalog.forEach(function(c){
+        if(!prevDef && c.skeleton && String(c.label || "") === String(module.label || "")) prevDef = c;
+      });
       if(selected[0] === "text" && module.type !== "text"){
         if(!ppCanConvert(s,module)){
           s.notice = "引用尚无可用正文，未渲染模板仅供只读参考；请新建自写模块后自行编辑。"; ppRenderEditor(s); return;
@@ -358,6 +677,9 @@
         module.content = ppReferenceText(s,module);
       }
       module.type = selected[0]; module.key = String(selected[1] || "");
+      // 用户 m13440：从自写文本切到默认模板时，旧正文只留在 text_backup 里。
+      // 不清掉会被保存前的「改过的默认稿」判断当成草稿，自动复制成模板。
+      if(wasText && selected[0] === "framework") module.content = "";
       // 用户 m16925：人格段换成空人格时自动取消启用；选了具体人格文件才自动勾上。
       // 回复页的空人格不是真的空（会回落到框架原文），所以始终保留启用。
       if(module.type === "persona"){
@@ -422,7 +744,7 @@
     var norm = function(x){ return String(x == null ? "" : x).replace(/\r\n?/g, "\n").replace(/^\n/, ""); };
     return norm(a) === norm(b);
   }
-  function ppPromote(s, index, text){
+  function ppPromote(s, index, text, silent){
     var module = s.layout && s.layout.modules ? s.layout.modules[index] : null;
     if(!module || s.promoting) return Promise.resolve(false);
     var body = typeof text === "string" ? text : ppReferenceText(s, module);
@@ -438,37 +760,71 @@
       module.label = String(item.name || name); module.content = body;
       s.catalog.push({type:"custom", key:String(item.id), label:module.label, text:body,
                       source:"自定义模板", available:true, group:"custom", tag:"自定义"});
-      ppChanged(s, true);
-      s.notice = "已存成自定义「" + module.label + "」，默认模板没被改。";
-      ppRenderEditor(s);
+      if(!silent){
+        ppChanged(s, true);
+        s.notice = "已存成自定义「" + module.label + "」，默认模板没被改。";
+        ppRenderEditor(s);
+      }
       return true;
     }).catch(function(err){
       s.promoting = false;
       s.error = "转自定义模板失败（原文没动）：" + err.message;
-      ppRenderEditor(s); ppPaintStatus(s);
+      if(!silent) ppRenderEditor(s);
+      ppPaintStatus(s);
       return false;
+    });
+  }
+  // 用户 m15486（G51）：保存前把右侧改过的输出要求 / 输出格式逐块转成自定义模板。
+  // 没改过的块（草稿与预览正文一致）不建模板，避免每点一次保存就多一堆副本。
+  function ppPromoteDrafts(s){
+    var list = (s.layout && s.layout.modules) || [];
+    var parts = (s.preview && s.preview.parts) || [];
+    var tasks = [];
+    for(var i = 0; i < list.length; i++){
+      var module = list[i];
+      if(!ppPromotableFramework(module)) continue;
+      var body = String(module.content || "");
+      if(!body) continue;
+      var part = null, mid = String(module.id || "");
+      for(var j = 0; j < parts.length; j++){
+        if(mid && String((parts[j] || {}).id || "") === mid){ part = parts[j]; break; }
+      }
+      if(part && ppTextSame(body, String(part.text || ""))) continue;
+      tasks.push({index:i, text:body});
+    }
+    if(!tasks.length) return Promise.resolve(true);
+    var chain = Promise.resolve(true);
+    tasks.forEach(function(task){
+      chain = chain.then(function(ok){
+        if(!ok) return false;
+        return ppPromote(s, task.index, task.text, true);
+      });
+    });
+    return chain.then(function(ok){
+      if(ok){ s.notice = "改过的输出格式已存成自定义模板。"; ppRenderEditor(s); }
+      return ok;
     });
   }
   function promptPrevBlockHtml(kind){
     var prefix = ppPrefix(kind);
+    // 用户 m01358：sid 存在时按钮说「恢复跟随全局」，否则说「恢复默认」；「保存此排序」按 m9041 第 1 条挪到左卡「模型设置」行。
+    var st = ppState(kind), hasSid = !!st.sid;
     return "<div class='dcard pp-prev' data-pp-prev='" + kind + "'>" +
-      "<div class='pp-prev-h'><h4>提示词预览</h4><span class='pp-h4s'>当前草稿 · 自动刷新</span>" +
+      // 用户 m03644：「提示词预览」改名「提示词快照」；恢复默认挪到这一行，排在复制 / 放大图标左边。
+      "<div class='pp-prev-h'><h4>提示词快照</h4><span class='pp-h4s'>当前草稿 · 自动刷新</span>" +
+      "<span class='pp-prev-stats' id='" + prefix + "-prev-stats'></span>" +
+      // 用户 m15020 第 1 条：状态文字放进标题行，卡片高度不再因它出现或消失而变。
+      "<span class='pp-prev-status' id='" + prefix + "-prev-status' role='status' aria-live='polite'></span>" +
+      "<button type='button' class='dmini' id='" + prefix + "-inherit' data-pm-kind='" + kind +
+        "' data-pm-action='inherit'>" + (hasSid ? "恢复跟随全局" : "恢复默认") + "</button>" +
       "<span class='pp-prev-acts'>" +
         // 用户 m15201：复制 / 放大改成两个图标（⧉ / ⤢），用途写在悬浮说明里。
         "<button class='pm-ico' id='" + prefix + "-copy' type='button' data-pp-copy='" + kind + "' title='复制这份 system'>\u29c9</button>" +
         "<button class='pm-ico' id='" + prefix + "-expand' type='button' data-pp-expand='" + kind + "' title='放大看'>\u2922</button>" +
       "</span></div>" +
-      "<div class='pp-prev-box sys' id='" + prefix + "-prev-sysbox'>" +
-        "<div class='pp-prev-cap'><span>系统提示词</span><button class='pp-cap-tg' type='button' title='折叠'>\u25be</button></div>" +
-        "<pre class='dpre tall pm-system' id='" + prefix + "-prev-sys'></pre></div>" +
-      "<div class='pm-note' id='" + prefix + "-prev-status' role='status' aria-live='polite'>等待读取模板…</div>" +
+      "<div class='pp-blocks' id='" + prefix + "-prev-blocks'>" +
+        "<div class='pp-blk-empty'>等待读取模板…</div></div>" +
       "<div class='pm-warning' id='" + prefix + "-prev-warnings' role='status'></div>" +
-      "<div class='pp-prev-div' id='" + prefix + "-prev-div' hidden>" +
-        "<span class='pp-prev-divn'>实时窗口</span><span class='pp-prev-divl'></span>" +
-        "<span class='pp-prev-divs' id='" + prefix + "-prev-divs'></span></div>" +
-      "<div class='pp-prev-box dyn' id='" + prefix + "-prev-dynbox' hidden>" +
-        "<div class='pp-prev-cap'><span>动态注入部分</span><button class='pp-cap-tg' type='button' title='折叠'>\u25be</button></div>" +
-        "<pre class='dpre pm-dyn' id='" + prefix + "-prev-dyn'></pre></div>" +
       // 用户 m08755 第 5 条：JEV 页也要「测试」，用实时窗那份真实聊天记录试跑。
       (kind === "decision" || kind === "jev" || kind === "reply"
         ? "<div class='pm-toolbar'><button class='dbtn ghost' id='" + prefix + "-test' type='button' disabled>测试</button>" +
@@ -486,6 +842,35 @@
   // 自定义页只做一件事：把三个提示词页里改过或自己写的段按来源列出来，就地改正文。
   // 模板库本身还在（改默认模板时自动存一份「原名·复制（自写）」要用它），只是不再单独展示。
   var PP_SELF_NOTICE = "";
+  // 用户 m18321 第 3 条：自定义段只有在停用后才能删；确认后从布局里摘掉，保存失败再放回原位。
+  function ppSelfDelete(smk, smi, skipPrompt){
+    var st = ppState(smk);
+    if(!st || !st.loaded || !st.layout || !Array.isArray(st.layout.modules)) return false;
+    var mod = st.layout.modules[smi];
+    if(!mod) return false;
+    if(mod.enabled !== false){
+      if(!skipPrompt && typeof alert === "function") alert("这一段正在使用，先在提示词页取消勾选（解除使用），再删除。");
+      return false;
+    }
+    if(!skipPrompt && typeof confirm === "function" && !confirm("删除后无法找回，确定删除这一段吗？")) return false;
+    var prevSel = ppTplSel[smk] || "";
+    var selP = prevSel.indexOf(smk + "#") === 0 ? parseInt(prevSel.slice(smk.length + 1), 10) : NaN;
+    var removed = st.layout.modules.splice(smi, 1)[0];
+    if(selP === smi) ppTplSel[smk] = "";
+    else if(selP > smi) ppTplSel[smk] = smk + "#" + (selP - 1);
+    if(typeof ppSave !== "function"){
+      st.layout.modules.splice(smi, 0, removed);
+      ppTplSel[smk] = prevSel;
+      return false;
+    }
+    ppSave(st, false).then(function(ok){
+      if(!ok && removed) st.layout.modules.splice(smi, 0, removed);
+      if(!ok) ppTplSel[smk] = prevSel;
+      PP_SELF_NOTICE = ok ? "已删除这一段。" : "";
+      ppTplRender();
+    });
+    return true;
+  }
   // 用户 m27528 第 5 条：两块提示词里的自写模块，也要在这一页看得到、改得动——
   // 改这里的正文，提示词页那一份跟着变；反过来提示词页改完，这里刷新就是新的。
   // 用户 m28586 第 2 条：默认模板（决策那边「什么时候接 / 什么时候别接 / 节奏与分寸 / 输出规则」）
@@ -545,9 +930,11 @@
       if(!sel) ppTplSel[k] = "";
       var mini = list.map(function(r){
         var key = r.kind + "#" + r.index, on = !!(sel && key === selKey);
-        return "<button type='button' class='ptpl-mini" + (on ? " on" : "") + "' data-self-pick='" + key +
+        return "<div class='ptpl-item'><button type='button' class='ptpl-mini" + (on ? " on" : "") + "' data-self-pick='" + key +
           "' aria-pressed='" + (on ? "true" : "false") + "'><b>" + esc(r.name) + "</b>" +
-          "<span class='ptpl-n'>第 " + (r.index + 1) + " 段 · " + r.body.length + " 字符" + (r.on ? "" : " · 已停用") + "</span></button>";
+          "<span class='ptpl-n'>第 " + (r.index + 1) + " 段 · " + r.body.length + " 字" + (r.on ? "" : " · 已停用") + "</span></button>" +
+          "<button type='button' class='ptpl-del' data-self-act='del' data-self-kind='" + r.kind +
+          "' data-self-index='" + r.index + "'>删除</button></div>";
       }).join("");
       return "<div class='ptpl-col'><div class='ptpl-colh'>" + p[1] +
         "<span class='dhead-x'>" + list.length + " 个</span></div>" +
@@ -620,8 +1007,9 @@
     ppSyncPairLabel();
     var pp = document.querySelector(".pp"), tabs = document.querySelector(".pp-tabs");
     if(!pp || !tabs) return;
-    var top = tabs.getBoundingClientRect().top;
-    if(top < 60){ window.scrollTo(0,0); top = tabs.getBoundingClientRect().top; }
+    // 用户 m14129 第 1 条：高度用文档坐标算，跟当前 scrollY 无关。Chrome 刷新后会在 load
+    // 之后再恢复滚动位置，按视口坐标量出来会小一截，右侧快照卡就跟着往下掉一次。
+    var top = tabs.getBoundingClientRect().top + (window.scrollY || window.pageYOffset || 0);
     var h = Math.round(window.innerHeight - Math.max(top, 0) - 14);
     pp.style.height = Math.max(420, h) + "px";
   }
@@ -873,7 +1261,16 @@
   }
 
   // v3.92（用户 m06951 第 6 条）：提示词页停在哪一半——decision / reply。
-  var ppPane = "decision";
+  // 用户 m14129 第 3 条：刷新后子页签回到上次停留的那一页（决策 / JEV / 回复 / 自定义），
+  // 不再一律回决策页。只在同一标签页里记，换标签页互不影响。
+  var PP_PANE_KEY = "mdp_pp_pane";
+  var ppPane = (function(){
+    try{
+      var v = sessionStorage.getItem(PP_PANE_KEY) || "";
+      if(v === "reply" || v === "jev" || v === "templates") return v;
+    }catch(e){}
+    return "decision";
+  })();
 
   var FWD_MODES = [
     { v: "off", t: "不展开", d: "只给占位，不展开" },

@@ -46,6 +46,20 @@
   })();
   function release(){ e.classList.remove("booting"); }
   window.__releaseBoot = release;
+
+  // 用户 m29525 第 3 条：导航按钮的 onclick 要等 defer 的 app.js 执行完才挂上；
+  // 这段窗口里点「设置」会被当成没有处理器的普通点击吞掉。先在 head 里接管，
+  // 等正式 onclick 挂上（b.onclick 存在）就自动让路。
+  d.addEventListener("click", function(ev){
+    if(ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    var b = ev.target && ev.target.closest ? ev.target.closest("#btn-settings") : null;
+    if(!b || b.onclick) return;
+    var mm = location.pathname.match(/\/page\/plugin\/([^\/]+)\//);
+    if(!mm) return;
+    ev.preventDefault();
+    try{ localStorage.setItem("mdp_page", "settings"); }catch(x){}
+    location.href = "/page/plugin/" + mm[1] + "/settings/";
+  }, true);
   setTimeout(release, 1500);
   try{
     var p = window.parent;
@@ -125,6 +139,8 @@ html[data-theme="dark"] .coldline.in{color:#93c5fd;background:rgba(96,165,250,.1
   .tstep .th{display:flex;flex-wrap:wrap;gap:7px;align-items:center;padding:6px 10px;background:var(--soft);
     font-size:12px;font-weight:600;border-bottom:1px solid var(--line);}
   .tstep .tb{padding:8px 10px;}
+  .tstep.tinj{border-color:rgba(245,158,11,.55);background:rgba(245,158,11,.06);}
+  .tstep.tinj .th{background:rgba(245,158,11,.14);}
   .lbl{font-size:11px;color:var(--muted);margin:7px 0 3px;letter-spacing:.02em;}
   .lbl:first-child{margin-top:0;}
   .think{white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;color:var(--muted);
@@ -487,7 +503,18 @@ html[data-theme="dark"] .mgrp + .mgrp{border-top-color:rgba(255,255,255,.22);}
 /* 用户 m20864 第 6 条：注入卡的正文以前顶着卡头（padding-top:0），标题和第一行糊在一起 */
 .mgrp > .mc.seg .mc-bd{padding-top:6px;}
 .mgrp > .mc.pend{border:none;border-left:2px dashed var(--accent);}
-.mgrp > .mc.skip{border:1px dashed var(--muted);border-radius:8px;margin:4px 0;}
+/* 用户 m11246：没进上下文的消息卡（展开的拉黑组里那条）与相邻消息之间不留缝，去掉 4px 上下外边距。 */
+.mgrp > .mc.skip{border:1px dashed var(--muted);border-radius:8px;margin:0;}
+/* 用户 task-10 第 8 条：没进上下文的内容默认折叠。占位行留在卡内（图标 + 内容名 +
+   两枚标签 + 展开），标签不再飘到卡外右侧；展开后才显示原文或视频卡，虚线卡样式不变。 */
+.mgrp > .mc.skip .mc-bd{padding-top:4px;}
+.skip-ph{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:22px;}
+.skip-ph .skip-icon{flex:none;font-size:12px;line-height:1;opacity:.9;}
+.skip-ph .skip-t{flex:1 1 auto;min-width:0;font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.skip-ph .chb{flex:none;}
+.skip-ph .mini{flex:none;font-size:11px;line-height:16px;padding:0 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);cursor:pointer;}
+.skip-ph .mini:hover{border-color:var(--accent);color:var(--accent);}
+.skip-bd{margin-top:3px;}
 /* 组内消息悬停：v2.78 把 .mc 的边框去掉后，.mc:hover 的 border-color 就失效了（用户 m32094） */
 .mgrp > .mc:hover{background:rgba(0,0,0,.035);}
 html[data-theme="dark"] .mgrp > .mc:hover{background:rgba(255,255,255,.05);}
@@ -515,7 +542,16 @@ html[data-theme="dark"] .mgrp-hd .gh-blk.on{color:#fbbf24;}
 .mgrp-hd .gh-exp{height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:18px;
   border:1px solid var(--line);background:var(--soft);color:var(--muted);cursor:pointer;flex:0 0 auto;}
 .mgrp-hd .gh-exp:hover{border-color:var(--accent);color:var(--accent);}
+/* 用户 m12387 图1/图2：快照里被拉黑那组的标签以前紧贴名字左侧，跟实时窗口跳过卡
+   右上角那一排不一致。这里让「未进入上下文」把整组标签推到右边，顺序同卡片：
+   未进入上下文 → 已拉黑 → 展开。 */
+.mgrp.blk > .mgrp-hd .gh-info{width:100%;}
+.mgrp.blk > .mgrp-hd .gh-info > .skiptag{margin-left:auto;}
 .mgrp.blk:not(.open) > .mc{display:none;}
+/* 用户 m10867：拉黑组收起后也要能看出「这组没进上下文」——组头外面补一圈虚线，展开后交给卡本身的虚线。 */
+/* 用户 m11246：拉黑组收起时与上下两条消息之间也不留缝。 */
+.mgrp.blk:not(.open){border:1px dashed rgba(147,164,196,.72);border-radius:8px;margin:0;}
+html[data-theme="dark"] .mgrp.blk:not(.open){border-color:rgba(203,213,225,.45);}
 .mgrp > .mc.user,.mgrp > .mc.assistant,.mgrp > .mc.system{display:grid;grid-template-columns:46px minmax(0,1fr);column-gap:8px;align-items:start;padding:2px 10px 3px;}
 .mgrp > .mc.user > .mc-hd,.mgrp > .mc.assistant > .mc-hd,.mgrp > .mc.system > .mc-hd{grid-column:1;padding:0;background:transparent;border:0;min-height:0;font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;}
 .mgrp > .mc.user > .mc-hd .k:not(.you),.mgrp > .mc.assistant > .mc-hd .k:not(.you){padding:0;background:none;border:0;font-size:11px;color:var(--muted);}
@@ -570,7 +606,7 @@ html[data-theme="dark"] .mgrp-hd .gh-blk.on{color:#fbbf24;}
 /* 待发状态（待发/刚发出/计入/连发/太短）也做成气泡，跟字数气泡一个长相（用户 m32370） */
 .chb.tag{background:rgba(59,130,246,.13);color:#1d4ed8;}
 .chb.tag.pendtag{background:var(--soft);color:var(--muted);}
-.chb.tag.skiptag{background:var(--soft);color:var(--muted);}
+.chb.tag.skiptag{background:rgba(245,158,11,.14);color:#b45309;box-shadow:inset 0 0 0 1px rgba(245,158,11,.38);}
 /* 用户 m32048 第 1 条：明细页单独列一行「未进入上下文 N 条」，虚线小标签，
    跟正文区分开——这些消息收到了但没发给模型，①②③ 里都找不到它们。 */
 .hint.skipnote{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0 2px;}
@@ -585,7 +621,7 @@ html[data-theme="dark"] .mgrp-hd .gh-blk.on{color:#fbbf24;}
 html[data-theme="dark"] .chb{background:rgba(255,255,255,.10);}
 html[data-theme="dark"] .chb.tag{background:rgba(59,130,246,.22);color:#93c5fd;}
 html[data-theme="dark"] .chb.tag.pendtag{background:var(--soft);color:var(--muted);}
-html[data-theme="dark"] .chb.tag.skiptag{background:var(--soft);color:var(--muted);}
+html[data-theme="dark"] .chb.tag.skiptag{background:rgba(245,158,11,.22);color:#fbbf24;box-shadow:inset 0 0 0 1px rgba(245,158,11,.45);}
 html[data-theme="dark"] .chb.tag.mk.ok{background:rgba(16,185,129,.22);color:#6ee7b7;}
 html[data-theme="dark"] .chb.tag.mk.flt{background:rgba(245,158,11,.22);color:#fbbf24;}
 html[data-theme="dark"] .mgrp.user{background:rgba(59,130,246,.18);}
@@ -688,32 +724,32 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
 .mc-hd .segpill.off{font-weight:600;color:var(--muted);border-color:var(--line);background:var(--card);}
 .mc-hd .segpill.off:hover{color:var(--accent);border-color:var(--accent);}
 .mc.seg .segalife{font-size:12px;}
-/* 用户 m18331 图1：开头并成一条汇总带（作用域 + 三项计数 + 会话串），结尾改成带分隔线的尾注。 */
-/* 用户 m19461 图2：顶上拆成两行、全部靠左——第一行作用域与会话，第二行三项计数；
+/* 用户 m18331 图1：开头并成一条汇总带（作用域 + 计数 + 会话串），结尾改成带分隔线的尾注。 */
+/* 用户 m19461 图2：顶上改成靠左排布，不再把会话串甩到最右；
+   用户 m29202：作用域、两项计数、会话串保持在同一行，窄屏再自动换行；
    左边加一道竖条，跟下面的条目拉开层级。 */
-.mc.seg .segalife-top{display:flex;flex-direction:column;align-items:flex-start;gap:6px;
-  margin:0 0 10px;padding:8px 11px 9px;border:1px solid var(--line);border-left:3px solid #0ea5e9;
-  border-radius:8px;
-  background:linear-gradient(90deg,rgba(14,165,233,.10),rgba(14,165,233,.02) 55%,transparent);}
-.mc.seg .segalife-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%;}
+.mc.seg .segalife-top{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;
+  margin:0 0 6px;padding:4px 8px;border:0;border-left:2px solid #0ea5e9;
+  border-radius:0 6px 6px 0;background:rgba(14,165,233,.05);}
+.mc.seg .segalife-head{display:flex;align-items:center;gap:7px;flex:0 1 auto;flex-wrap:wrap;min-width:0;max-width:100%;}
 .mc.seg .segalife-scopebadge{display:inline-flex;align-items:center;gap:6px;flex:none;
   font-size:11.5px;font-weight:700;color:#0ea5e9;letter-spacing:.02em;}
 .mc.seg .segalife-scopebadge:before{content:"";width:6px;height:6px;border-radius:50%;
   background:currentColor;box-shadow:0 0 0 3px rgba(14,165,233,.16);}
-.mc.seg .segalife-metrics{display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
-.mc.seg .segalife-metric{font-size:11px;line-height:16px;color:var(--muted);white-space:nowrap;}
-.mc.seg .segalife-metric b{font-size:12px;font-weight:700;color:var(--text);margin-right:2px;
+.mc.seg .segalife-metrics{display:flex;align-items:center;gap:10px;flex:0 0 auto;margin-left:0;}
+.mc.seg .segalife-metric{font-size:10.5px;line-height:15px;color:var(--muted);white-space:nowrap;}
+.mc.seg .segalife-metric b{font-size:11.5px;font-weight:700;color:var(--text);margin-right:2px;
   font-variant-numeric:tabular-nums;}
-.mc.seg .segalife-sess{font-size:10.5px;line-height:16px;font-family:ui-monospace,Consolas,monospace;
-  color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  padding:0 6px;border:1px solid var(--line);border-radius:5px;background:var(--card);}
+.mc.seg .segalife-sess{font-size:10px;line-height:15px;font-family:ui-monospace,Consolas,monospace;
+  color:var(--muted);max-width:min(320px,46vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  padding:0 5px;border:1px solid var(--line);border-radius:4px;background:var(--card);}
 .mc.seg .segalife-aliaslabel{font-weight:700;color:var(--text);}
 .mc.seg .segalife-aliasnum{font-size:10.5px;line-height:15px;font-weight:600;color:#0ea5e9;
   border:1px solid rgba(14,165,233,.35);border-radius:5px;padding:0 5px;background:rgba(14,165,233,.10);}
 /* 用户 m19461 图2：尾部改成居左的小胶囊，不再是一条通栏虚线 */
 /* 用户 m20864 第 7 条：结尾的小胶囊单独漂在一角；改成一条压在末尾的虚线栏。 */
-.mc.seg .segalife-foot{display:flex;align-items:center;gap:6px;margin:10px 0 2px;padding-top:6px;
-  border-top:1px dashed var(--line);font-size:11px;line-height:17px;color:var(--muted);}
+.mc.seg .segalife-foot{display:flex;align-items:center;gap:5px;margin:6px 0 0;padding-top:4px;
+  border-top:1px dashed var(--line);font-size:10.5px;line-height:15px;color:var(--muted);}
 .mc.seg .segalife-foot b{font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;}
 .mc.seg .segalife-footmark{font-size:12px;letter-spacing:1px;opacity:.75;}
 .mc.seg .segalife-scope{font-size:11px;line-height:16px;color:var(--muted);margin:0 0 6px;
@@ -721,44 +757,43 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
   width:max-content;max-width:100%;}
 /* 用户 m15963 第 3 条：名单以前是一整串铺四行，现在折成可展开的表格。 */
 /* 用户 m20864 第 6 条：名单那条以前整行 muted、跟正文糊在一起，看不出是能点开的名单。 */
-.mc.seg .segalife-alias{margin:2px 0 8px;border:1px solid rgba(14,165,233,.35);border-left:3px solid #0ea5e9;
-  border-radius:7px;background:rgba(14,165,233,.07);}
-.mc.seg .segalife-aliassum{display:flex;align-items:center;gap:7px;cursor:pointer;list-style:none;
-  font-size:11.5px;line-height:24px;color:var(--text);padding:0 9px 0 8px;border-radius:7px;}
-.mc.seg .segalife-aliassum::-webkit-details-marker{display:none;}
-.mc.seg .segalife-aliassum:before{content:"▸";flex:none;width:9px;font-size:10px;color:#0ea5e9;}
-.mc.seg .segalife-alias[open] > .segalife-aliassum:before{content:"▾";}
-.mc.seg .segalife-aliassum:after{content:"展开";margin-left:auto;font-size:10.5px;color:var(--muted);}
-.mc.seg .segalife-alias[open] > .segalife-aliassum:after{content:"收起";}
-.mc.seg .segalife-aliassum:hover{background:rgba(14,165,233,.10);}
-.mc.seg .segalife-aliasgrid{display:flex;flex-wrap:wrap;gap:4px 6px;padding:2px 8px 8px;}
-.mc.seg .segalife-aliasrow{display:inline-flex;align-items:center;gap:5px;max-width:100%;
-  background:var(--card);border:1px solid var(--line);border-radius:5px;padding:0 6px;line-height:17px;}
-.mc.seg .segalife-aliasid{font-size:10px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);}
-.mc.seg .segalife-aliasnm{font-size:11px;color:var(--text);max-width:220px;overflow:hidden;
+.mc.seg .segalife-alias{margin:0 0 4px;border:0;background:none;}
+.mc.seg .segalife-aliashead{display:flex;align-items:center;gap:6px;
+  font-size:10.5px;line-height:20px;color:var(--muted);padding:0 2px;}
+.mc.seg .segalife-aliasgrid{display:flex;flex-wrap:wrap;gap:3px;padding:1px 2px 3px 2px;}
+.mc.seg .segalife-aliasrow{display:inline-flex;align-items:center;gap:4px;max-width:100%;
+  background:var(--soft);border:1px solid var(--line);border-radius:4px;padding:0 5px;line-height:16px;}
+.mc.seg .segalife-aliasid{font-size:9.5px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);}
+.mc.seg .segalife-aliasnm{font-size:10.5px;color:var(--text);max-width:220px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;}
-.mc.seg .segalife-sec{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;
-  color:var(--muted);margin:8px 0 4px;letter-spacing:.02em;}
-.mc.seg .segalife-sec .k{font-weight:600;font-size:10.5px;line-height:15px;color:var(--muted);
-  border:1px solid var(--line);border-radius:5px;padding:0 5px;}
-.mc.seg .segalife-item{display:flex;align-items:baseline;gap:7px;padding:5px 8px;margin-bottom:4px;
-  background:var(--card);border:1px solid var(--line);border-left:3px solid rgba(14,165,233,.55);border-radius:7px;}
-.mc.seg .segalife-item.fact{border-left-color:rgba(139,92,246,.55);}
-/* 用户 m20864 第 8 条：标签/类型宽度随内容变，正文左边缘一行一个位置；固定成一列。 */
-.mc.seg .segalife-lead{flex:0 0 108px;display:flex;align-items:baseline;gap:4px;min-width:0;overflow:hidden;}
+.mc.seg .segalife-sec{display:flex;align-items:center;gap:5px;font-size:10.5px;font-weight:700;
+  color:var(--muted);margin:6px 0 2px;letter-spacing:.02em;}
+.mc.seg .segalife-sec .k{font-weight:600;font-size:10px;line-height:14px;color:var(--muted);
+  border:1px solid var(--line);border-radius:4px;padding:0 4px;}
+.mc.seg .segalife-list{margin:0 0 2px;}
+.mc.seg .segalife-list:last-child{margin-bottom:0;}
+.mc.seg .segalife-item{display:flex;align-items:baseline;gap:8px;padding:3px 8px 4px 10px;margin:0;
+  background:none;border:0;border-left:2px solid rgba(14,165,233,.5);border-bottom:1px solid var(--line);border-radius:0;}
+.mc.seg .segalife-list .segalife-item:last-child{border-bottom:0;}
+.mc.seg .segalife-item:hover{background:var(--soft);}
+.mc.seg .segalife-item.fact{border-left-color:rgba(139,92,246,.5);}
+/* 用户 m28489：标签不再固定成一列，短标签不留空档，长名字最多占 150px。
+   用户 task-10 第 7 条：正文 flex-basis:auto 会把 lead 挤到 11px（AL1 被裁成「A…」），改为正文从 0 起分配、标签列不收缩，长名字上限放到 170px 仍紧凑。 */
+.mc.seg .segalife-lead{flex:0 0 auto;display:flex;align-items:baseline;gap:5px;min-width:0;max-width:min(170px,38vw);overflow:hidden;}
 .mc.seg .segalife-tag{flex:none;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  font-size:10.5px;line-height:15px;font-weight:700;font-family:ui-monospace,Consolas,monospace;
-  color:#0ea5e9;background:rgba(14,165,233,.12);border-radius:5px;padding:1px 6px;}
+  font-size:10px;line-height:14px;font-weight:700;font-family:ui-monospace,Consolas,monospace;
+  color:#0ea5e9;background:rgba(14,165,233,.12);border-radius:4px;padding:0 6px;}
 .mc.seg .segalife-item.fact .segalife-tag{color:#7c3aed;background:rgba(139,92,246,.12);}
-.mc.seg .segalife-kind{flex:none;font-size:10.5px;line-height:15px;color:var(--muted);
-  border:1px solid var(--line);border-radius:5px;padding:0 5px;}
+.mc.seg .segalife-kind{flex:none;font-size:10px;line-height:14px;color:var(--muted);
+  border:1px solid var(--line);border-radius:4px;padding:0 4px;}
 .mc.seg .segalife-kind.k-ev{color:#0ea5e9;border-color:rgba(14,165,233,.35);}
 .mc.seg .segalife-kind.k-pf{color:#059669;border-color:rgba(5,150,105,.35);}
 .mc.seg .segalife-kind.k-pr,.mc.seg .segalife-kind.k-re{color:#db2777;border-color:rgba(219,39,119,.35);}
 .mc.seg .segalife-kind.k-rs{color:#d97706;border-color:rgba(217,119,6,.35);}
 .mc.seg .segalife-kind.k-fa{color:#7c3aed;border-color:rgba(139,92,246,.35);}
 .mc.seg .segalife-kind.k-co{color:#0891b2;border-color:rgba(8,145,178,.35);}
-.mc.seg .segalife-body{flex:1;min-width:0;word-break:break-word;line-height:1.55;}
+.mc.seg .segalife-kind.k-sf{color:#4f46e5;border-color:rgba(79,70,229,.35);}
+.mc.seg .segalife-body{flex:1 1 0%;min-width:0;word-break:break-word;line-height:1.5;font-size:11.8px;}
 .mc.seg .segalife-chain{flex:none;font-size:10.5px;line-height:15px;color:var(--muted);max-width:180px;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;}
 .mc.seg .segalife-star{flex:none;font-size:10.5px;line-height:15px;font-weight:700;color:#f59e0b;}
@@ -766,15 +801,18 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
   font-family:ui-monospace,Consolas,monospace;}
 /* 用户 m20864 第 7 条：最近记录以前是一条 flex 行，长正文绕过左侧元信息继续排；
    改成「时间/角色/昵称一行 + 正文一行」，更像一条聊天记录。 */
-.mc.seg .segalife-recent{padding:3px 0 5px 9px;border-left:2px solid var(--line);margin-bottom:4px;}
-.mc.seg .segalife-rhead{display:flex;align-items:center;gap:6px;margin-bottom:2px;}
-.mc.seg .segalife-rt{font-size:10.5px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);font-variant-numeric:tabular-nums;}
+.mc.seg .segalife-recent{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;padding:2px 0;
+  margin:0;border:0;border-top:1px solid var(--line);}
+.mc.seg .segalife-rhead{display:flex;align-items:baseline;gap:5px;margin:0;flex:0 0 auto;max-width:100%;}
+.mc.seg .segalife-rt{font-size:10px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);font-variant-numeric:tabular-nums;}
 .mc.seg .segalife-rrole{font-size:10px;line-height:14px;font-weight:700;border-radius:4px;padding:0 4px;
   color:#0ea5e9;background:rgba(14,165,233,.12);}
 .mc.seg .segalife-rrole.a{color:#7c3aed;background:rgba(139,92,246,.12);}
 .mc.seg .segalife-rname{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  font-size:11px;color:var(--text);}
-.mc.seg .segalife-rbody{font-size:11.5px;line-height:1.6;color:var(--text);word-break:break-word;}
+  font-size:10.5px;color:var(--text);}
+.mc.seg .segalife-rdup{flex:none;font-size:9.5px;line-height:13px;padding:0 4px;border-radius:4px;
+  color:#0ea5e9;background:rgba(14,165,233,.12);}
+.mc.seg .segalife-rbody{flex:1 1 320px;min-width:0;font-size:11.5px;line-height:1.5;color:var(--text);word-break:break-word;}
 .mc.seg .segalife-rat{display:inline-block;margin-left:5px;font-size:10px;line-height:15px;color:#0ea5e9;
   background:rgba(14,165,233,.12);border-radius:4px;padding:0 5px;vertical-align:1px;}
 .mc.seg .segalife-tool{display:inline-block;margin-left:5px;font-size:10px;line-height:15px;
@@ -793,16 +831,17 @@ html[data-theme="dark"] .mc.seg .v.b{color:#c4b5fd;}
 html[data-theme="dark"] .mc-hd .segpill{color:#7dd3fc;border-color:rgba(56,189,248,.45);background:rgba(56,189,248,.14);}
 html[data-theme="dark"] .mc-hd .segpill.off{color:var(--muted);border-color:rgba(255,255,255,.14);background:rgba(255,255,255,.05);}
 html[data-theme="dark"] .mc.seg .segalife-scope{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.10);}
-html[data-theme="dark"] .mc.seg .segalife-top{background:linear-gradient(90deg,rgba(56,189,248,.14),rgba(56,189,248,.03) 55%,transparent);border-color:rgba(255,255,255,.10);}
+html[data-theme="dark"] .mc.seg .segalife-top{background:rgba(56,189,248,.08);border-left-color:rgba(56,189,248,.65);}
 html[data-theme="dark"] .mc.seg .segalife-scopebadge{color:#7dd3fc;}
 html[data-theme="dark"] .mc.seg .segalife-scopebadge:before{box-shadow:0 0 0 3px rgba(56,189,248,.20);}
 html[data-theme="dark"] .mc.seg .segalife-aliasnum{border-color:rgba(56,189,248,.35);color:#7dd3fc;background:rgba(56,189,248,.12);}
 html[data-theme="dark"] .mc.seg .segalife-foot{border-color:rgba(255,255,255,.12);}
 html[data-theme="dark"] .mc.seg .segalife-sess{border-color:rgba(255,255,255,.12);}
-html[data-theme="dark"] .mc.seg .segalife-alias{background:rgba(56,189,248,.08);border-color:rgba(56,189,248,.28);border-left-color:rgba(56,189,248,.65);}
+html[data-theme="dark"] .mc.seg .segalife-alias{background:none;border:0;}
 html[data-theme="dark"] .mc.seg .segalife-aliasrow{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.10);}
-html[data-theme="dark"] .mc.seg .segalife-aliassum:hover{background:rgba(56,189,248,.14);}
-html[data-theme="dark"] .mc.seg .segalife-item{background:rgba(255,255,255,.04);border-color:rgba(255,255,255,.10);}
+html[data-theme="dark"] .mc.seg .segalife-item{background:transparent;border-bottom-color:rgba(255,255,255,.10);border-left-color:rgba(56,189,248,.55);}
+html[data-theme="dark"] .mc.seg .segalife-item.fact{border-left-color:rgba(167,139,250,.6);}
+html[data-theme="dark"] .mc.seg .segalife-item:hover{background:rgba(255,255,255,.04);}
 html[data-theme="dark"] .mc.seg .segalife-tag{color:#7dd3fc;background:rgba(56,189,248,.16);}
 html[data-theme="dark"] .mc.seg .segalife-item.fact .segalife-tag{color:#c4b5fd;background:rgba(139,92,246,.20);}
 html[data-theme="dark"] .mc.seg .segalife-kind{border-color:rgba(255,255,255,.12);}
@@ -812,11 +851,12 @@ html[data-theme="dark"] .mc.seg .segalife-kind.k-pr,html[data-theme="dark"] .mc.
 html[data-theme="dark"] .mc.seg .segalife-kind.k-rs{color:#fbbf24;border-color:rgba(251,191,36,.35);}
 html[data-theme="dark"] .mc.seg .segalife-kind.k-fa{color:#c4b5fd;border-color:rgba(196,181,253,.35);}
 html[data-theme="dark"] .mc.seg .segalife-kind.k-co{color:#67e8f9;border-color:rgba(103,232,249,.35);}
-html[data-theme="dark"] .mc.seg .segalife-recent{border-left-color:rgba(255,255,255,.14);}
+html[data-theme="dark"] .mc.seg .segalife-recent{border-top-color:rgba(255,255,255,.12);}
+html[data-theme="dark"] .mc.seg .segalife-rdup{color:#7dd3fc;background:rgba(56,189,248,.16);}
+html[data-theme="dark"] .mc.seg .segalife-kind.k-sf{color:#a5b4fc;border-color:rgba(165,180,252,.35);}
 html[data-theme="dark"] .mc.seg .segalife-rrole{color:#7dd3fc;background:rgba(56,189,248,.16);}
 html[data-theme="dark"] .mc.seg .segalife-rrole.a{color:#c4b5fd;background:rgba(139,92,246,.20);}
 html[data-theme="dark"] .mc.seg .segalife-rat{color:#7dd3fc;background:rgba(56,189,248,.16);}
-html[data-theme="dark"] .mc.seg .segalife-aliassum:before{color:#7dd3fc;}
 .mc-hd .k{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:11.5px;}
 .mc-hd .grow{flex:1;}
 .mc-bd{padding:9px 12px;}
@@ -943,6 +983,7 @@ html[data-theme="dark"] .mc-bd .fcard .fico{background:rgba(59,130,246,.22);}
 .mc-bd .fwd{margin-top:5px;border:1px solid var(--line);border-radius:8px;background:var(--card);overflow:hidden;}
 .mc-bd .fwd-hd{padding:4px 9px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--line);background:var(--soft);display:flex;align-items:center;gap:6px;}
 .mc-bd .fwd-b{padding:4px 9px 5px;display:flex;flex-direction:column;gap:2px;}
+.mc-bd .fwd-ft{display:flex;align-items:center;gap:6px;padding:4px 9px;border-top:1px solid var(--line);background:var(--soft);}
 .mc-bd .fwd-it{display:flex;gap:6px;align-items:baseline;min-width:0;font-size:11.5px;line-height:17px;}
 .mc-bd .fwd-it .fw-w{color:var(--muted);flex:none;}
 .mc-bd .fwd-it .fw-t{color:var(--muted);opacity:.7;font-size:10px;flex:none;}
@@ -1482,7 +1523,9 @@ tr.round-detail .mini .tag{margin-right:6px;}
    模型格只剩模型名，不用再挤两行。 */
 /* 用户 m02449：渠道列不换行——以前 overflow-wrap:anywhere 会把 WorkBuddy 断成
    「WorkBud / dy」两行。装不下就省略号截尾，全名在 td 的 title 上。 */
-#ctx-rounds td.chc{font-size:11.5px;line-height:1.35;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#ctx-rounds td.chc{font-size:11.5px;line-height:1.35;color:var(--muted);white-space:nowrap;word-break:keep-all;overflow:hidden;text-overflow:ellipsis;}
+/* 用户 m17872：渠道格被列宽压到比文字还窄时仍要单行，只在这一层省略号截尾。 */
+#ctx-rounds td.chc .chw{display:block;min-width:0;max-width:100%;white-space:nowrap;word-break:keep-all;overflow:hidden;text-overflow:ellipsis;}
 /* 用户 m16262 图5：模型名太长时以前按字符硬折行（gemini-3.8-flash- / high），
    现在整格只占一行，超出部分省略号截掉，完整名字挂在 td 的 title 上。
    .mn 用 flex：名字那段可收缩（省略号），「备用」小标签不收缩，始终露在外面。 */
@@ -1501,11 +1544,15 @@ tr.round-detail .mini .tag{margin-right:6px;}
 /* token 格的步数胶囊同理：窄屏装不下就藏起来，别折到第二行。 */
 #ctx-rounds .tbl.steps-off tr.round-row td.tokc .stp{display:none;}
 /* 用户 m02449：窄到连省略号列都借光还装不下（约 1100 以下）才让结果列折行，
-   宁可两行也不能压到隔壁格（lib-4.js 的 fitCols 判断）。 */
-#ctx-rounds .tbl.res-wrap tr.round-row td.res{white-space:normal;}
+/* 用户 m18092：窄到连省略号列都借光还装不下时，原来让结果列折行，
+   四字徽标被从中间拆成上下两行；改成永远单行，并把这档的胶囊收紧凑一点。 */
+#ctx-rounds .tbl.res-wrap tr.round-row td.res{white-space:nowrap;}
+#ctx-rounds .tbl.res-wrap tr.round-row td.res .dcon{font-size:10px;line-height:19px;padding:1px 4px;letter-spacing:-.2px;}
+#ctx-rounds .tbl.res-wrap tr.round-row td.res .tag{font-size:10px;line-height:17px;padding:0 3px;}
 /* 量列宽时给整张表挂 .measuring：所有格子连同里面的小标签都按 nowrap 排，
-   才能量出「其实装不下」的自然宽（lib-4.js 的 _needAll）。 */
-#ctx-rounds .tbl.measuring td, #ctx-rounds .tbl.measuring td *{white-space:nowrap !important;}
+   才能量出「其实装不下」的自然宽（lib-4.js 的 _needAll）。
+   用户 m31994：表头一起量——「思考」那列的数据格只有「中」一个字，只量数据会把列压到 23px。 */
+#ctx-rounds .tbl.measuring th, #ctx-rounds .tbl.measuring td, #ctx-rounds .tbl.measuring td *{white-space:nowrap !important;}
 /* token 格原来是「数字绝对居中 + 步数胶囊挂在格子右边缘外面」，格子一窄胶囊就压到下一列
    （体积估算）上，读起来像「3722 步」。改成普通流：数字和胶囊都在格子里居中排，放不下就折行。 */
 #ctx-rounds .tbl td.tokc{position:static;}
@@ -1552,19 +1599,22 @@ tr.round-detail .mini .tag{margin-right:6px;}
   /* 用户 m11361：体积估算那格要排成一行（文 34.3 KB · 图 13.57 MB ≈ 132px），
      从「回复内容 / 命中预估 / 缓存命中」各让一点给它，14 列仍然不横向溢出。
      用户 m06215 又插了「推理强度」，再从说明 / 渠道 / 模型 / 窗口条数 / token / 体积估算
-     / 命中预估 / 缓存命中 / 触发类型各让一点，合计仍是 100%。 */
-  #ctx-rounds .tbl thead th:nth-child(3){width:13%;}
+     / 命中预估 / 缓存命中 / 触发类型各让一点，合计仍是 100%。
+     用户 m32058：「命中预估 / 缓存命中」不许缩成两个字，只能靠分列宽。12px 四个汉字约
+     56px、token（入/出）约 97px，按这两个下限把 12/13 列定 5.5%、10 列定 9.8%，钱从
+     回复内容 / 体积估算 / 窗口条数 / 触发类型 里出；1920 到 1366 宽都是单行，合计 100%。 */
+  #ctx-rounds .tbl thead th:nth-child(3){width:11.2%;}
   #ctx-rounds .tbl thead th:nth-child(4){width:6.3%;}
   #ctx-rounds .tbl thead th:nth-child(5){width:8.6%;}
-  #ctx-rounds .tbl thead th:nth-child(6){width:4.8%;}
+  #ctx-rounds .tbl thead th:nth-child(6){width:5.2%;}
   #ctx-rounds .tbl thead th:nth-child(7){width:3.6%;}
   #ctx-rounds .tbl thead th:nth-child(8){width:4%;}
-  #ctx-rounds .tbl thead th:nth-child(9){width:8%;}
-  #ctx-rounds .tbl thead th:nth-child(10){width:7.6%;}
-  #ctx-rounds .tbl thead th:nth-child(11){width:14.2%;}
-  #ctx-rounds .tbl thead th:nth-child(12){width:4.5%;}
-  #ctx-rounds .tbl thead th:nth-child(13){width:4.5%;}
-  #ctx-rounds .tbl thead th:nth-child(14){width:6.3%;}
+  #ctx-rounds .tbl thead th:nth-child(9){width:6.9%;}
+  #ctx-rounds .tbl thead th:nth-child(10){width:9.8%;}
+  #ctx-rounds .tbl thead th:nth-child(11){width:13%;}
+  #ctx-rounds .tbl thead th:nth-child(12){width:5.5%;}
+  #ctx-rounds .tbl thead th:nth-child(13){width:5.5%;}
+  #ctx-rounds .tbl thead th:nth-child(14){width:5.8%;}
 }
 /* 再窄一档（≤1200）：14 列在 720px 里每列只剩 51px，「1m42s」这种数字会顶出格子。
    字号再降半档、内边距收紧，列宽重新分配，保证 1000–1200 也不横向溢出。 */
@@ -1790,15 +1840,15 @@ html[data-theme="dark"] #ctx-rounds .dcon.cut{color:#67e8f9;}
 <div class="wrap">
   <header>
     <span class="navseg">
-      <button id="btn-home" class="navbtn on" title="回到首页">首页</button>
-      <button id="btn-settings" title="打开设置页" class="navbtn">设置</button>
+      <button id="btn-home" class="navbtn on">首页</button>
+      <button id="btn-settings" class="navbtn">设置</button>
       <!-- 用户 m19731：重载并进导航胶囊当第三段，紫色 + 刷新图标，跟页面切换区分开 -->
       <span class="navsep"></span>
-      <button id="btn-reload" class="navbtn nav-reload" title="重载插件：改完设置或代码后不用回桌面端重启"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>重载</button>
+      <button id="btn-reload" class="navbtn nav-reload"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>重载</button>
     </span>
     <!-- 用户 m19542 第 1 条：启用 / 自动刷新 改成折叠柱子那种「字写在轨道里」的开关 -->
-    <label class="sw sw-state" id="sw-plugin" title="插件总开关"><span class="tr"></span></label>
-    <label class="sw sw-state on" id="sw-auto" title="每 5 秒自动刷新"><span class="tr"></span></label>
+    <label class="sw sw-state" id="sw-plugin" aria-label="插件总开关"><span class="tr"></span></label>
+    <label class="sw sw-state on" id="sw-auto" aria-label="每 5 秒自动刷新"><span class="tr"></span></label>
     <!-- v3.51（用户 m07385 第 3 条）：先用等宽占位顶住，等数据回来换成「更新于 HH:MM:SS」，
          免得字一长一短把右边的东西推来推去。 -->
     <span class="sub" id="subtitle">更新于 --:--:--</span>
@@ -1813,7 +1863,7 @@ html[data-theme="dark"] #ctx-rounds .dcon.cut{color:#67e8f9;}
     <div class="list" id="ctx-list"></div>
     <div>
       <div class="panel" id="ctx-window" style="margin-bottom:12px">
-        <div class="sec-hd"><span class="pane-sw"><button data-pane="window">实时窗口</button><button data-pane="rounds">回复记录</button><button data-pane="decisions">决策记录</button></span><span class="vsw"><button data-view="pretty">美化</button><button data-view="mixed">对照</button><button data-view="raw">原文</button></span><span class="sw sw-fold" data-trend-fold="1" title="只留裁切、快照和实时柱"><span class="tr"></span></span><span class="grow"></span></div>
+        <div class="sec-hd"><span class="pane-sw"><button data-pane="window">实时窗口</button><button data-pane="rounds">回复记录</button><button data-pane="decisions">决策记录</button></span><span class="vsw"><button data-view="pretty">美化</button><button data-view="mixed">对照</button><button data-view="raw">原文</button></span><span class="sw sw-fold" data-trend-fold="1" aria-label="只留裁切、快照和实时柱"><span class="tr"></span></span><span class="grow"></span></div>
         <div data-ctx-trend></div>
       </div>
       <div class="panel" id="ctx-rounds" style="display:none"></div>

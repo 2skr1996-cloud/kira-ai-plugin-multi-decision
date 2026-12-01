@@ -797,8 +797,10 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
                     _ready_orig.append(_ref)
             # 转发卡自己有一套对齐好的图（own_media 可能比模型侧配额多），
             # 张数对不上就别替换，否则美化档会把转发里的图换少。
+            # 模型侧一张图都没记、本条却有确定的 own_media 时，索引里的原图
+            # 对不上号，不能只看张数相同就当成替换源（转发镜像会这样串进来）。
             _own_n = len(display.get("own_media") or [])
-            if _ready_orig and (not _own_n or len(_ready_orig) == _own_n):
+            if _ready_orig and (not _own_n or (_now and len(_ready_orig) == _own_n)):
                 display["orig_media"] = _ready_orig
         # 用户 m21787 图1/图2：框架把被引用那条消息的图也挂到引用它的消息上，页面分不清
         # 归属——引用块只剩「图片」占位，外层多出一排「归属未确认的附件」。按被引用消息的
@@ -933,6 +935,74 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
             continue
         _kept = [ref for ref in _orig
                  if str((ref or {}).get("path") or (ref or {}).get("url") or "") not in _qpaths]
+        if len(_kept) == len(_orig):
+            continue
+        if _kept:
+            disp["orig_media"] = _kept
+        else:
+            disp.pop("orig_media", None)
+    # 用户 m09198：被引用那条如果就在本轮窗口里、归属也已经确定，引用块只画它自己的图。
+    # 框架会把被引用转发里的图复制进这条消息目录，original_media_for_mid 又会把它们当成
+    # “这条自己的原图”写进 direct_reply.media；前几轮因此把转发图串到了外层引用卡上。
+    # 目标自己的 own_media 才是权威结论（空就是没有图），这一轮放在最后，避免再被兜底填回。
+    for row in out:
+        if not isinstance(row, dict):
+            continue
+        disp = row.get("display")
+        if not isinstance(disp, dict):
+            continue
+        quote = disp.get("direct_reply")
+        if not isinstance(quote, dict):
+            continue
+        _qid = str(quote.get("id") or "")
+        qrow = by_mid.get(_qid) if _qid else None
+        qdisp = qrow.get("display") if isinstance(qrow, dict) else None
+        if not isinstance(qdisp, dict) or qdisp.get("own_media_known") is not True:
+            continue
+        # m09198：引用卡上只允许留目标自己的图。original_media_for_mid 可能把目标目录里
+        # 镜像的转发图写进 direct_reply.media，这里按目标 own_media 过滤；目标清楚没有图
+        # 就整段去掉 media。不要反向把 own_media 填进来：前端有目标索引时会自己画。
+        _qown = qdisp.get("own_media") or []
+        _qown_paths = {str(ref.get("path") or ref.get("url") or "")
+                       for ref in _qown if isinstance(ref, dict)}
+        # 用户 m21787 / m09198：own_media 是模型侧（可能是压缩后的派生图），引用卡画的是
+        # original_media_for_mid 取回的原图；同一张图两条路径不同，合并过滤会把它误删。
+        # orig_media 只在张数与 own_media 一致时才写入（见上方替换逻辑），此时两者一一对应，
+        # 把原图路径并进来；张数不一致说明索引混进了转发镜像，仍只认 own_media。
+        _qorig = qdisp.get("orig_media") or []
+        if _qorig and len(_qorig) == len(_qown):
+            _qown_paths |= {str(ref.get("path") or ref.get("url") or "")
+                            for ref in _qorig if isinstance(ref, dict)}
+        _qmedia = quote.get("media")
+        if isinstance(_qmedia, list) and _qmedia:
+            _kept_media = [ref for ref in _qmedia
+                           if isinstance(ref, dict)
+                           and str(ref.get("path") or ref.get("url") or "") in _qown_paths]
+            _fixed = dict(quote)
+            if _kept_media:
+                _fixed["media"] = _kept_media
+            else:
+                _fixed.pop("media", None)
+            disp["direct_reply"] = _fixed
+        # 被引用那条自己引用的图（例如它引用了一条转发）同样不属于外层消息。框架镜像进
+        # 外层 orig_media 的同一批路径要剔掉，否则美化档会在引用卡外再画一遍。
+        _qsub = set()
+        _qquote = qdisp.get("direct_reply")
+        for _refs in (qdisp.get("own_media"), qdisp.get("unassigned_media"),
+                      qdisp.get("orig_media"),
+                      _qquote.get("media") if isinstance(_qquote, dict) else None):
+            for _ref in _refs or []:
+                if isinstance(_ref, dict):
+                    _p = str(_ref.get("path") or _ref.get("url") or "")
+                    if _p:
+                        _qsub.add(_p)
+        if not _qsub:
+            continue
+        _orig = disp.get("orig_media")
+        if not isinstance(_orig, list) or not _orig:
+            continue
+        _kept = [ref for ref in _orig
+                 if str((ref or {}).get("path") or (ref or {}).get("url") or "") not in _qsub]
         if len(_kept) == len(_orig):
             continue
         if _kept:

@@ -388,13 +388,13 @@
     "name": "抖动等待秒数",
     "type": "integer",
     "default": 7,
-    "hint": "固定等这么多秒再动。这期间又攒够一次触发，就再叠一档（7 → 14 → 21），最多叠到下面「防抖上限轮次」那么多档——群里一直有人说话时，这一轮最多等这么久。"
+    "hint": "固定等这么多秒再动。等待期内又攒够一次触发，就从这次触发重新等满这么多秒（第 5 秒触发就等到第 12 秒），总等待不超过下面「防抖上限轮次」× 这么多秒——群里一直有人说话时，这一轮最多等这么久。"
   },
   "jitter_max_rounds": {
     "name": "防抖上限轮次",
     "type": "integer",
     "default": 3,
-    "hint": "最多叠几次，到顶不再拖"
+    "hint": "总等待最多几轮防抖，到顶不再往后拖"
   },
   "jitter_skip_must_go": {
     "name": "必回不等防抖",
@@ -665,7 +665,7 @@
   "gif_tile": {
     "name": "单帧边长",
     "type": "integer",
-    "default": 384,
+    "default": 256,
     "hint": "拼图里每帧最长边，超了才缩，不放大；首帧模式也按它缩。"
   },
   "gif_quality": {
@@ -720,8 +720,8 @@
   "window_drop_tools": {
     "name": "丢弃工具结果",
     "type": "switch",
-    "default": false,
-    "hint": "工具调用和结果整段不进窗口，开启能省 token。"
+    "default": true,
+    "hint": "工具调用不进窗口，关闭会增加 token 消耗，但能提升窗口质量；推荐等后续优化再关闭。"
   },
   "summary_enabled": {
     "name": "启用中期摘要",
@@ -942,7 +942,7 @@
   "watchdog_seconds": {
     "name": "请求超时重试",
     "type": "integer",
-    "default": 180,
+    "default": 200,
     "hint": "发起请求后没等到回复，就强制走重试流程。"
   },
   "watchdog_total_seconds": {

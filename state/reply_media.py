@@ -15,6 +15,7 @@ import weakref
 
 
 _MARK = "_mdp_prepared_reply_media"
+_ONCE = "_mdp_final_hint_once"
 _OWNER = "_mdp_reply_media_owner"
 _PREVIOUS = "_mdp_reply_media_previous"
 _OWN = "_mdp_reply_media_previous_own"
@@ -100,6 +101,45 @@ def _remember(wrapper, owner, previous, owned):
     return wrapper
 
 
+_FAMILY_ATTR = "_mdp_reply_media_family"
+_FAMILY_ID = "multi-decision.reply_media"
+# 同一份模块里的实例共用一个令牌；重载前的旧实例没有这个令牌（或属于上
+# 一代令牌），只有它们才该被新实例关掉。
+_FAMILY_TOKEN = object()
+
+
+def _is_family(owner):
+    """是不是本插件（含重载前的旧版本）的回复媒体适配器。"""
+    if getattr(owner, _FAMILY_ATTR, None) == _FAMILY_ID:
+        return True
+    cls = type(owner)
+    # 旧版本实例没有稳定标记：按类名 + 本模块路径认，只认自己这一份模块。
+    return cls.__name__ == "ReplyMediaAdapter" and cls.__module__.endswith("state.reply_media")
+
+
+def _neutralize_family(method, keep=None):
+    """插件重载后旧实例的包装还留在链上：把它们标成关闭，让它们退化成直通。
+
+    类对象每次重载都是新的，没法按类判断；用稳定的字符串标记认亲。只动自己的
+    旧实例，别的插件与框架的包装一律不碰、也不拆。
+    """
+    node, hops = method, 0
+    while True:
+        owner = _owner(node)
+        if owner is None:
+            return method
+        same_generation = getattr(owner, "_family_token", None) is _FAMILY_TOKEN
+        if owner is not keep and _is_family(owner) and not same_generation:
+            try:
+                owner._closed = True
+            except Exception:
+                pass
+        node = getattr(node, _PREVIOUS, None)
+        hops += 1
+        if node is None or hops > 64:
+            return method
+
+
 def _restore(obj, name, wrapper):
     if getattr(obj, name, None) is not wrapper:
         return
@@ -145,16 +185,35 @@ def _forwarded_client(obj):
     return None
 
 
+def _drop_message(request, message):
+    """把这次调用前追加的「最后一轮提醒」按对象身份删掉：它只属于这一次请求，
+    不能留在 messages 里被下一步或下一轮当历史带上。"""
+    if message is None or request is None:
+        return
+    messages = getattr(request, "messages", None)
+    if not isinstance(messages, list):
+        return
+    for index, current in enumerate(messages):
+        if current is message:
+            del messages[index]
+            return
+
+
 class ReplyMediaAdapter:
-    def __init__(self, ctx=None, logger=None, on_failure=None, on_check=None):
+    def __init__(self, ctx=None, logger=None, on_failure=None, on_check=None, on_request=None):
         self.ctx, self.logger = ctx, logger
         self._on_failure = on_failure
         self._on_check = on_check
+        # 用户 m8xxx：调用模型前先给插件一次改 request 的机会（最后一轮提醒就是在这里替换）。
+        self._on_request = on_request
         self._token = object()
+        self._family_token = _FAMILY_TOKEN
         self._manager = None
         self._factory = None
         self._clients = []  # Weak refs only; bound originals live on each client.
         self._closed = False
+        # 稳定标记：插件重载后新实例靠它认出旧实例的包装，让旧的退化成直通。
+        setattr(self, _FAMILY_ATTR, _FAMILY_ID)
         # 探测失败只提醒一次：stage() 每轮都会再调 install()，不能每轮刷同一条。
         self._warned_unavailable = False
         # 客户端被别的插件套了只读代理时同样只提醒一次。
@@ -180,6 +239,8 @@ class ReplyMediaAdapter:
         self._warned_unavailable = False
         if previous is self._factory or _contains(previous, self):
             return True
+        # 重载后旧实例的工厂还挂在链上：先让它直通，再把自己的工厂包在最外层。
+        _neutralize_family(previous, self)
         owned = "get_model_client" in vars(manager)
         self._inner = previous
         self._class_previous = getattr(type(manager), "get_model_client", None)
@@ -240,6 +301,7 @@ class ReplyMediaAdapter:
             previous = getattr(target, name, None)
             if not callable(previous):
                 continue
+            _neutralize_family(previous, self)
             if _contains(previous, self):
                 wrapped = True
                 continue
@@ -274,18 +336,43 @@ class ReplyMediaAdapter:
     def _call_wrapper(self, previous, *, stream):
         async def arguments(args, kwargs):
             if self._closed:
-                return args, kwargs
+                return args, kwargs, None
             request = args[0] if args else kwargs.get("request")
+            appended = None
+            # 一次模型调用可能穿过两层客户端包装（代理会把请求浅拷贝一层）：只让最外层
+            # 改写/追加，内层直接直通，否则步数会被多算一次（实测第 1 步就报 2/2）。
+            if getattr(request, _ONCE, False):
+                return args, kwargs, None
+            if self._on_request is not None:
+                try:
+                    setattr(request, _ONCE, True)
+                except Exception:
+                    pass
+                try:
+                    appended = self._on_request(request)
+                except Exception:
+                    # 改提示词失败不能拖垮这一轮回复，只留一条调试日志。
+                    if self.logger is not None:
+                        self.logger.debug(
+                            "[multi-decision] 最后一轮提醒改写失败（已吞掉）", exc_info=True)
+                    appended = None
             try:
                 wire = self._wire_request(request)
             except ReplyMediaPreparationError as exc:
+                # 准备失败发生在 wrapped 的 try/finally 之外：这里不清掉一次性标记，
+                # 下一次调用会被当成内层直通，最后只报「回复尝试已失效」。
+                try:
+                    setattr(request, _ONCE, False)
+                except Exception:
+                    pass
+                _drop_message(request, appended)
                 await self._notify_failure(request, exc)
                 raise
             if wire is request:
-                return args, kwargs
+                return args, kwargs, appended
             if args:
-                return (wire, *args[1:]), kwargs
-            return args, {**kwargs, "request": wire}
+                return (wire, *args[1:]), kwargs, appended
+            return args, {**kwargs, "request": wire}, appended
 
         def checker(args, kwargs):
             request = args[0] if args else kwargs.get("request")
@@ -301,30 +388,46 @@ class ReplyMediaAdapter:
             @wraps(previous)
             async def wrapped(*args, **kwargs):
                 check = checker(args, kwargs)
-                args, kwargs = await arguments(args, kwargs)
-                await check()
-                async with aclosing(previous(*args, **kwargs)) as chunks:
-                    try:
-                        async for chunk in chunks:
-                            await check()
-                            yield chunk
-                    except BaseException:
-                        await check()
-                        raise
+                request = args[0] if args else kwargs.get("request")
+                args, kwargs, appended = await arguments(args, kwargs)
+                try:
                     await check()
+                    async with aclosing(previous(*args, **kwargs)) as chunks:
+                        try:
+                            async for chunk in chunks:
+                                await check()
+                                yield chunk
+                        except BaseException:
+                            await check()
+                            raise
+                        await check()
+                finally:
+                    _drop_message(request, appended)
+                    try:
+                        setattr(request, _ONCE, False)
+                    except Exception:
+                        pass
         else:
             @wraps(previous)
             async def wrapped(*args, **kwargs):
                 check = checker(args, kwargs)
-                args, kwargs = await arguments(args, kwargs)
-                await check()
+                request = args[0] if args else kwargs.get("request")
+                args, kwargs, appended = await arguments(args, kwargs)
                 try:
-                    response = await previous(*args, **kwargs)
-                except BaseException:
                     await check()
-                    raise
-                await check()
-                return response
+                    try:
+                        response = await previous(*args, **kwargs)
+                    except BaseException:
+                        await check()
+                        raise
+                    await check()
+                    return response
+                finally:
+                    _drop_message(request, appended)
+                    try:
+                        setattr(request, _ONCE, False)
+                    except Exception:
+                        pass
         return wrapped
 
     async def _notify_failure(self, request, exc):

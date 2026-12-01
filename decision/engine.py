@@ -162,9 +162,8 @@ from ..window.manager import (
 
 logger = get_logger("multi_decision", "orange")
 
-# 投递后多久还没结算就强制解锁。正常一轮 5 步以内几十秒，180s 足够宽裕。
-# 投递后多久还没结算就强制解锁。正常一轮 5 步以内几十秒，180s 足够宽裕。
-BUSY_WATCHDOG = 180.0
+# 投递后多久还没结算就强制解锁。正常一轮 5 步以内几十秒，200s 足够宽裕。
+BUSY_WATCHDOG = 200.0
 # 用户 m01587：整轮回复的总时长上限（默认 10 分钟）。看门狗改成按「无进展」计时后，
 # 单步卡住由 watchdog_seconds 兜，整轮跑太久由这个总上限兜。
 BUSY_WATCHDOG_TOTAL = 600.0
@@ -1492,7 +1491,7 @@ class DecisionEngine:
         self._reply_failure_token = object()
         self._reply_media = ReplyMediaAdapter(
             self.ctx, logger=logger, on_failure=self._handle_reply_preparation_failure,
-            on_check=self._check_reply_round)
+            on_check=self._check_reply_round, on_request=self._rewrite_reply_final_hint)
         self._reply_delivery = ReplyDeliveryGuard(self.ctx, logger=logger)
         self._reply_publication = ReplyPublicationGuard(self.ctx, logger=logger)
         # 用户 m24700 第 ⑤ 条：私有补丁先过准入层（宿主版本 + 结构），跳过也留痕。
@@ -1929,6 +1928,24 @@ class DecisionEngine:
             self._reply_tasks.discard(finished)
         task.add_done_callback(done)
 
+    def _rewrite_reply_final_hint(self, request):
+        """用户 m8xxx：最后一次模型调用前，把「最后一轮提醒」模块的正文交给模型。
+
+        3.2 及更早：框架自己在最后一步追加 <system_reminder>，这里就地换掉正文。
+        3.3 起回复链路不再注入这条提示（没有可替换的原文），改由插件把模块正文
+        追加成一条 user 消息；那条消息由 reply_media 在这次调用结束后按对象身份删掉。
+        """
+        layouts = getattr(self.plugin, "prompt_layouts", None)
+        if layouts is None:
+            return None
+        sid = getattr(request, "_mdp_reply_sid", "") or ""
+        try:
+            if layouts.rewrite_final_hint(request, sid):
+                return None
+        except Exception:
+            logger.debug("[multi-decision] 替换最后一轮提醒失败（已吞掉）", exc_info=True)
+        return layouts.append_final_hint(
+            request, sid, rounds=getattr(request, "_mdp_reply_rounds", 0) or 0)
     async def _check_reply_round(self, owner) -> None:
         """Fail closed before/after provider work and before any owned send."""
         if (not isinstance(owner, tuple) or len(owner) != 4
@@ -6003,10 +6020,10 @@ class DecisionEngine:
         st.last_trigger_ts = now
         st.trigger_wall = now
         st.last_trigger_reason = reason
-        # 用户 m05124 第 5 条：触发这一刻本轮就算「已经开跑」，_settle_input 收尾才放开。
-        # 以前只认 busy / phase，抖动的这几秒里进来的消息会被正常接纳进「马上要发出去的那一轮」；
-        # 存时间戳而不是布尔，是怕某条路径没走到收尾把会话永久卡死（超 600 秒自然失效）。
-        st.round_claimed = now
+        # 用户 m05124 第 5 条：不等防抖的立即触发要在这里封口，_settle_input 收尾才放开。
+        # 2026-12-02 反馈：防抖等待中的那几秒不算「已经开跑」——这时进来的消息要能
+        # 正常接纳并参与同一轮，否则 7 秒防抖会被第二条消息当成「排队」跳过。
+        # 真正开跑后由 _execute 的 busy / phase 闸门接管。
 
         # v3.44（用户本轮第 1 条）：抖动改成「开关 + 固定秒数」。
         # 开关默认关着——关着就立刻动，不再等；开了就固定等 jitter_seconds 秒
@@ -6028,16 +6045,22 @@ class DecisionEngine:
             rounds = 3
         rounds = max(1, min(20, rounds))
         if not jitter_on:
+            st.round_claimed = now
             st.debounce_first = now
             st.debounce_jitter = 0.0
             st.debounce_spent = 0.0
             st.debounce_deadline = now
         else:
+            # 防抖轮不提前封口：让等待期内的新消息照常进 flow.ready，
+            # 再次触发时按下面的叠加规则把 deadline 往后推。
+            st.round_claimed = 0.0
             if st.debounce_first <= 0:
                 st.debounce_first = now
                 st.debounce_jitter = 0.0
-            st.debounce_jitter = min(st.debounce_jitter + jitter, jitter * rounds)
-            st.debounce_deadline = st.debounce_first + st.debounce_jitter
+            # 用户 m11301 纠正：等待期内再次触发要「刷新」为现在 + jitter（第 5 秒触发就等到第 12 秒），
+            # 不是把 jitter 硬叠成 2 倍。总等待仍以 first + jitter * rounds 封顶，避免一直有人说话时无限拖。
+            st.debounce_deadline = min(now + jitter, st.debounce_first + jitter * rounds)
+            st.debounce_jitter = max(0.0, st.debounce_deadline - st.debounce_first)
         jitter_text = f"{int(jitter)}s" if jitter_on else ("必回不等" if must_go else "关")
 
         task = st.debounce_task
@@ -6438,6 +6461,11 @@ class DecisionEngine:
                 logger.warning("[multi-decision] 取回复模型失败（%s）：%s", key, exc)
                 client = None
             if client is not None:
+                # 用户 m19024：回复请求的 provider 超时按这个会话的看门狗现算（看门狗 - 30 秒）。
+                try:
+                    self.plugin.apply_reply_provider_timeout(client, sid)
+                except Exception:
+                    logger.debug("[multi-decision] 按会话同步回复模型超时失败（已忽略）", exc_info=True)
                 # 用户 m7217：主模型和备用模型各用自己那一档思考等级，不共用。
                 effort = (self._c("reply_fallback_reasoning_effort", sid)
                           if fallback and key == fallback
@@ -6791,6 +6819,9 @@ class DecisionEngine:
                 flow.active = []
             else:
                 flow.active, flow.ready = flow.ready, []
+                # 这一批已经整批取走；防抖等待期后到的消息也在这批里，
+                # 计数必须跟着本轮清掉，不能留给下一条消息把阈值提前顶满。
+                st.counter = 0
             # Compatibility with external/default-chat entry points which have
             # no receive registration; only use an enumerable snapshot, never a
             # selector that accepts an unknown/empty batch.
@@ -6833,8 +6864,8 @@ class DecisionEngine:
                         "[multi-decision] %s 定时轮没有触发器（reason=%s，"
                         "插件重载后上一条已丢），这一轮跳过，等下一条消息再回",
                         sid, reason_now)
-                    st.last_error = "定时冒泡没有触发器（插件重载后上一条已丢），这一轮跳过"
-                    st.last_error_at = time.time()
+                    # 这不是请求失败：只是保护性跳过。写 last_error 会让卡片亮红字「上次出错」，
+                    # 实际并没有发出请求；只留上面的 WARNING，等新消息进来再正常跑。
                     await self._settle_input(sid, epoch=epoch)
                     return
             # 用户 m06706：闸门认「有效模式」——普通决策与 JEV 都从这里进，

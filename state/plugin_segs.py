@@ -67,6 +67,11 @@ class PluginSegs:
         # 提示词模块自己的 id（pm-xxx）不是插件段。
         if raw.startswith("pm-"):
             return False
+        # 用户 m11246：输出格式拆成 format:struct 这类小块后，它们是框架自己的提示词块
+        # （prompt_layout 按切点生成），不是别的插件注入的段。以前只认整段 "format"，
+        # 于是这 12 个名字被登记成插件注入，提示词页多出一排「插件注入 · format:*」。
+        if raw.startswith("format:"):
+            return False
         return bool(_NAME_RE.match(raw))
 
     def note(self, name, chars=0, location="system", text=""):

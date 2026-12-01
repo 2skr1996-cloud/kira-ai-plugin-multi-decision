@@ -79,15 +79,14 @@
       if(!arr.length) return;
       var gfold = !!foldedGroups[g[0]];
       html += "<div class='grp'><span class='gt'>" + g[1] + "（" + arr.length + "）</span>" +
-              "<button class='grpb" + (gfold ? " on" : "") + "' data-grpfold='" + g[0] + "' title='" +
-              (gfold ? "展开这一组，看完整卡片" : "收起这一组，只留头像") + "' aria-label='" +
+              "<button class='grpb" + (gfold ? " on" : "") + "' data-grpfold='" + g[0] + "' aria-label='" +
               (gfold ? "展开这一组" : "收起这一组") + "'>" + ICON_CHEV + "</button></div>";
       // 收起后只留头像：固定 38px 圆，排不下自动换行；外圈颜色跟左边竖条同一套判定
       if(gfold){
         html += "<div class='avgrid'>" + arr.map(function(s){
           var lv = stateLvl(s);
-          return "<span class='avcell " + lv + "' data-ctx='" + esc(s.sid) + "' title='" +
-                 esc(displayName(s.sid) + " · " + stateStripeTitle(s, lv)) + "'>" +
+          return "<span class='avcell " + lv + "' data-ctx='" + esc(s.sid) + "' aria-label='" +
+                 esc(displayName(s.sid)) + "'>" +
                  avatarHtml(s.sid) + "</span>";
         }).join("") + "</div>";
         return;
@@ -114,23 +113,20 @@
         var chipsStR = stAll.filter(function(x){ return !!x.right; })
                             .map(function(x){ return ctxChipHtml(x, s.sid); }).join("");
         var own = !!(s.eff && s.eff.overridden);
-        chips += "<i class='chip scope" + (own ? "" : " global") + "' data-cfg='" + esc(s.sid) + "' title='" +
-                 (own ? "这个会话有自己的配置，点一下去改" : "跟随全局配置，点一下给这个会话单独设") + "'>" +
+        chips += "<i class='chip scope" + (own ? "" : " global") + "' data-cfg='" + esc(s.sid) + "'>" +
                  (own ? "独立配置" : "全局配置") + "</i>";
         var fold = !!foldedSids[s.sid];
         html += "<div class='it" + (s.sid === ctxSid ? " active" : "") + (on ? "" : " off") +
                 (fold ? " fold" : "") + "' data-ctx='" + esc(s.sid) + "'>";
         // 头像和名字放同一排（用户 m31259）；头像不再单独占一列，下面两行从卡片左边开始
-        html += stateStripe(s) + "<div class='nm-row'>" + avatarHtml(s.sid) + "<span class='nm' title='窗口 " + (s.window || 0) + " 条 · 请求 " +
-                (s.rounds || 0) + " 轮'>" + esc(displayName(s.sid)) + "</span>" +
-                "<button class='icon' data-rename='" + esc(s.sid) + "' title='改个名字' aria-label='改个名字'>" + ICON_PENCIL + "</button>" +
-                "<button class='icon danger' data-hide='" + esc(s.sid) + "' title='隐藏或删除这个会话的记录' aria-label='删除会话'>" + ICON_TRASH + "</button>" +
+        html += stateStripe(s) + "<div class='nm-row'>" + avatarHtml(s.sid) + "<span class='nm'>" +
+                esc(displayName(s.sid)) + "</span>" +
+                "<button class='icon' data-rename='" + esc(s.sid) + "' aria-label='改个名字'>" + ICON_PENCIL + "</button>" +
+                "<button class='icon danger' data-hide='" + esc(s.sid) + "' aria-label='删除会话'>" + ICON_TRASH + "</button>" +
                 "<span class='swm" + (on ? " on" : "") + "' data-swm='" + esc(s.sid) +
-                "' title='" + (on ? "这个会话的决策已开启，点一下关闭" : "这个会话的决策未开启，点一下开启") +
                 "' aria-label='这个会话的决策开关'></span>" +
-                "<button class='icon foldb' data-foldsid='" + esc(s.sid) + "' title='" +
-                (fold ? "展开这条卡片的运行状态和配置" : "收起运行状态和配置胶囊，按钮位置不动") +
-                "' aria-label='" + (fold ? "展开会话卡片" : "收起会话卡片") + "'>" + ICON_CHEV + "</button></div>";
+                "<button class='icon foldb' data-foldsid='" + esc(s.sid) + "' aria-label='" +
+                (fold ? "展开会话卡片" : "收起会话卡片") + "'>" + ICON_CHEV + "</button></div>";
         // 第二行只放运行状态（用户 m30428：窗口条数这类不常驻，状态要单独一行）
         html += "<div class='row2'><span class='st' data-st='" + esc(s.sid) + "'>" + stateTag(s) + "</span></div>";
         html += "<div class='cfg'>" + chips + "</div>";
@@ -188,6 +184,20 @@
     // ④ 走势图只在 #ctx-window 里（buildTrend 和骨架都插进这个面板）。以前挂在 document 上，
     // 整页每一次滚轮都要冒泡到 document 再走一遍 passive:false 的向上查找；挂到面板上，
     // 面板外的滚动根本不进这个 handler。面板还没建出来时退回 document，行为跟以前一样。
+    /* TREND_WHEEL_BEGIN */
+    // 用户 m282：滚轮一格走多远。以前每个事件固定 60px——鼠标滚得越慢、事件越密，画面反而被推得飞快；
+    // 现在按 delta 的实际大小换成像素：滚多快就走多远，最慢的滚动就是最慢的位移。
+    var TREND_WHEEL_PX = 0.6;
+    function trendWheelStep(e, box){
+      var dy = Number(e && e.deltaY) || 0, dx = Number(e && e.deltaX) || 0;
+      var d = Math.abs(dy) > Math.abs(dx) ? dy : dx;
+      if(!d) return 0;
+      var unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? ((box && box.clientWidth) || 400) : 1);
+      var step = d * unit * TREND_WHEEL_PX;
+      if(Math.abs(step) < 1) step = d > 0 ? 1 : -1;
+      return step;
+    }
+    /* TREND_WHEEL_END */
     var wheelRoot = document.getElementById("ctx-window") || document;
     wheelRoot.addEventListener("wheel", function(e){
       var el = e.target;
@@ -197,8 +207,8 @@
       // 真正横向滚的是 .trend-in（.trend 只负责定位裁切线）。
       var inner = el.querySelector(".trend-in");
       if(!inner) return;
-      var d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-      if(d) inner.scrollLeft = inner.scrollLeft + (d > 0 ? 60 : -60);
+      var step = trendWheelStep(e, inner);
+      if(step) inner.scrollLeft = inner.scrollLeft + step;
       e.preventDefault();
     }, { passive: false });
   })();
@@ -280,16 +290,16 @@
     box.innerHTML = "<div class='ip-mask' data-imgpop='close'></div>" +
       "<div class='ip-box'><img class='ip-img' alt='图片'>" +
       "<div class='ip-note'>图片加载失败</div>" +
-      "<button class='ip-x' type='button' data-imgpop='close' title='关闭' aria-label='关闭'>" +
+      "<button class='ip-x' type='button' data-imgpop='close' aria-label='关闭'>" +
         "<svg viewBox='0 0 24 24' width='13' height='13' aria-hidden='true'><path d='M6 6l12 12M18 6L6 18' " +
         "stroke='currentColor' stroke-width='2.2' stroke-linecap='round'/></svg></button></div>" +
       "<div class='ip-bar' hidden>" +
-        "<button class='ip-btn' type='button' data-ipzoom='out' title='缩小（滚轮向下 / 减号）' aria-label='缩小'>−</button>" +
-        "<span class='ip-zoom' title='当前显示比例'>自适应</span>" +
-        "<button class='ip-btn' type='button' data-ipzoom='in' title='放大（滚轮向上 / 加号）' aria-label='放大'>+</button>" +
+        "<button class='ip-btn' type='button' data-ipzoom='out' aria-label='缩小'>−</button>" +
+        "<span class='ip-zoom'>自适应</span>" +
+        "<button class='ip-btn' type='button' data-ipzoom='in' aria-label='放大'>+</button>" +
         "<span class='ip-sep'></span>" +
-        "<button class='ip-btn ip-btn-t' type='button' data-ipzoom='one' title='按原图像素 1:1 显示'>1:1</button>" +
-        "<button class='ip-btn ip-btn-t' type='button' data-ipzoom='fit' title='缩回自适应屏幕'>自适应</button>" +
+        "<button class='ip-btn ip-btn-t' type='button' data-ipzoom='one'>1:1</button>" +
+        "<button class='ip-btn ip-btn-t' type='button' data-ipzoom='fit'>自适应</button>" +
       "</div>";
     document.body.appendChild(box);
     var im = box.querySelector(".ip-img");
@@ -398,7 +408,6 @@
     bar.hidden = true;
     im.src = src;
     im.alt = title || "图片";
-    im.title = title || "";
     box.hidden = false;
     document.body.classList.add("img-pop-open");
     // 图已经在缓存里时 load 不会再触发，这里补一次
@@ -511,6 +520,23 @@
   }
 
   // 切档后给新铺进去的内容一层极短淡入，标题行不动（它是静态骨架）
+  // 用户 m3394：引用补图以前每次重画都把计数清零，于是每 5 秒又白跑 3 个 200ms 的
+  // /quote-lookup。改成按 id 记「下次什么时候再问」，同一分钟最多问 3 次，
+  // 间隔 1.5s / 5s，第三次之后要等一分钟才重新给机会。判定与记账拆成两个纯函数，方便断言。
+  var QUOTE_BACKOFF = [1500, 5000];
+  function quotePicDue(k, now){
+    var tried = QUOTE_PIC_TRIED[k] || 0;
+    if(tried && (now - (QUOTE_PIC_LAST[k] || 0)) > 60000){
+      tried = 0; QUOTE_PIC_TRIED[k] = 0; QUOTE_PIC_NEXT[k] = 0;
+    }
+    return tried < 3 && now >= (QUOTE_PIC_NEXT[k] || 0);
+  }
+  function quotePicMark(k, now){
+    var n = QUOTE_PIC_TRIED[k] || 0;
+    QUOTE_PIC_TRIED[k] = n + 1;
+    QUOTE_PIC_LAST[k] = now;
+    QUOTE_PIC_NEXT[k] = now + (QUOTE_BACKOFF[n] || 60000);
+  }
   function fillQuoteMiss(root){
     // ③ root 可选：窗口重画时传 #ctx-window，只扫这一块；不传就退回整页
     // （记录详情、引用弹层这些不在窗口里的地方仍要全文档兜底）。
@@ -560,11 +586,11 @@
       var k = keyOf(n), cached = QUOTE_IDX[k];
       if(!displayOf(cached).known) cached = QUOTE_FAR[k];
       if(displayOf(cached).known){ replaceNode(n, k, cached); return; }
-      if(k && !seen[k] && (QUOTE_PIC_TRIED[k] || 0) < 3){ seen[k] = 1; ids.push(k); }
+      if(k && !seen[k] && quotePicDue(k, Date.now())){ seen[k] = 1; ids.push(k); }
     });
     if(!ids.length) return;
     ids = ids.slice(0, 12);
-    ids.forEach(function(k){ QUOTE_PIC_TRIED[k] = (QUOTE_PIC_TRIED[k] || 0) + 1; });
+    ids.forEach(function(k){ quotePicMark(k, Date.now()); });
     quoteFarBusy = true;
     function retry(){
       quoteFarBusy = false;
@@ -823,8 +849,9 @@
     // 而决策记录是另一次请求（比窗口晚一点点到），不写进指纹就永远是「还没到」的那一版。
     var trendSig = JSON.stringify([ctxTrendReq, ctxTrendDec, ctxTrendRounds, ctxTrims,
                                    ctxDecTrend, ctxDecFolded, ctxSnapKeep, ctxSnapTotal, ctxTrimKeep]);
-    // 每次窗口 GET 都重新给 unknown 有限回查机会，指纹不变也不能永久丢图。
-    QUOTE_PIC_TRIED = Object.create(null);
+    // 用户 m3394：以前每次窗口 GET 都把回查计数清零，等于每 5 秒重跑 3 个 200ms 的
+    // /quote-lookup。现在按 id 记「上次问的时间 + 下次再问的时间」，同一分钟最多问
+    // 3 次（间隔 1.5s / 5s / 15s）；重画不再清零，图该回来时照样会回来。
     if(!force && sig === lastWinSig && trendSig === lastTrendSig){
       fillQuoteMiss(box);
       return;
@@ -841,6 +868,8 @@
       // 换了会话：上一会话回查到的原话、以及「问过但没图」的记录都不能再用
       QUOTE_FAR = {};
       QUOTE_PIC_TRIED = Object.create(null);
+      QUOTE_PIC_NEXT = Object.create(null);
+      QUOTE_PIC_LAST = Object.create(null);
     }
     QUOTE_SID = _newSid;
     // 用户 m14026 第 4 条：记下这一版之前画进 DOM 的是哪一版，记录页那边据此判断要不要作废。
@@ -877,17 +906,13 @@
     // 与走势柱口径一致；待发为 0 时整段省掉，别写「待发 0 条」。
     var cntTag = "[用户 " + userCount + " 条 · bot " + botCount + " 条" +
                  (pendCount ? " · 待发 " + pendCount + " 条" : "") + "]";
-    // 用户 m04471 第 3 条：出错那一轮的快照标题也要写清楚「重试几次、成没成」。
-    var sri = snapRetryInfo(ctxSnap);
-    var snapRetry = sri.retry;
-    var snapSent = sri.sent;
     // 用户 m00942 第 4 条：这排文字只留「本轮快照 N 条 [用户…· bot…]」和编号，
     // 后面那串「· 历史 68 · 本轮输入 3 · 实际回复 0 · 空回复」全删——数字对不上账时
     // 反而更糊涂。编号点一下复制，方便贴到别处对账。
     var winInfo = ctxSnap ?
       "<span class='hint'>本轮快照 " + histCount + " 条 " + snapTag +
         (ctxSnap.snap_id
-          ? " <span class='snap-id' data-snap-id='" + esc(ctxSnap.snap_id) + "' title='点击复制快照编号'>" + esc(ctxSnap.snap_id) + "</span>"
+          ? " <span class='snap-id' data-snap-id='" + esc(ctxSnap.snap_id) + "'>" + esc(ctxSnap.snap_id) + "</span>"
           : "") +
         "</span>" :
       // 口径、来源这些都写在行内了，标题不再挂 title（用户 m45753：尽量不要用悬停）
@@ -926,8 +951,8 @@
     } else {
       trendHtml = buildTrend(trendRows, trendCount, d.threshold || 0, ctxTrims,
                         live ? trendCount : (echo ? pendCount : 0), ctxSnap ? ctxSnap.name : "",
-                        ctxSnap ? "<span class='mini snap-back' data-snap-back='1' title='回到实时窗口'>← 返回实时</span>" : "",
-                        winInfo, echo ? "当前待发" : "实时窗口");
+                        ctxSnap ? "<span class='mini snap-back' data-snap-back='1'>← 返回实时</span>" : "",
+                        winInfo);
     }
     // v3.94（用户 m08398 图1）：顶上那条「最近一次判定」横幅删掉。判定记录现在是一条
     // 真的 assistant 消息，直接落在它促成的回复前面（后端 window/manager.py 的
@@ -1017,7 +1042,7 @@
       // 连续同一个发言人并成一块（用户 m31327 / m31526）：组头只留一份头像 + 名字，
       // 组内每条只剩「左时间 / 正文 / 右字数」。分组键是 role + 发言人，不是纯 role——
       // 一条 user 消息里常拼着好几个人，按 role 并会把不同人合成一组、名字只剩一个。
-      var grpKey = null, grpRole = null, grpUid = "", grpBuf = "", grpHead = "", grpNote = "", grpTools = 0, grpSkip = false, grpBlk = false;
+      var grpKey = null, grpRole = null, grpUid = "", grpBuf = "", grpHead = "", grpNote = "", grpTools = 0, grpSkip = false, grpBlk = false, grpOpenKey = "";
       // v3.94（用户 m08398 图2/图3）：还没有对应回复的决策记录（判定不回那种）要画在
       // 待发区之后——它判的就是那几条待发，画在前面像在事前预言。
       var flushGrp = function(){
@@ -1026,16 +1051,27 @@
         var ghead = grpToolsChip(grpHead, grpTools);
         // 用户 m06193：拉黑的人整组默认折叠（只留组头），点「展开」才看内容
         // 用户 m16754：快照里那条拉黑消息按「当时被拉黑」折叠，不看现在的名单。
+        // 用户 m10867：折叠键按「组」算，不按 QQ 号——同一个人前后两组要能各自折。
         var blkCls = ((grpBlk || (UBLK_ON && grpRole === "user" && grpUid && UBLK[grpUid])))
-          ? (" blk" + (UBLK_OPEN[grpUid] ? " open" : "")) : "";
+          ? (" blk" + (UBLK_OPEN[grpOpenKey || grpUid] ? " open" : "")) : "";
         // 用户 m32048 第 3 条：整组都是被拉黑挡下来的消息时，折叠后只剩组头，
         // 「未进入上下文」得挂在组头上，不然点开才知道这组没给模型看。
         if(grpSkip && ghead){
-          ghead = ghead.replace(/<\/span><\/div>$/,
-            "<span class='chb tag skiptag'>未进入上下文</span></span></div>");
+          // 用户 m32048 第 3 条：整组都是被拉黑挡下来的消息时，折叠后只剩组头，
+          // 「未进入上下文」得挂在组头上，不然点开才知道这组没给模型看。
+          // 用户 m12387 图1/图2：标签顺序与卡片一致，「未进入上下文」排最前，
+          // 再是「已拉黑」，最后才是展开按钮；整组靠右对齐。
+          var stag = "<span class='chb tag skiptag'>未进入上下文</span>";
+          if(ghead.indexOf("<span class='gh-blk") >= 0){
+            ghead = ghead.replace(/(<span class='gh-blk)/, stag + "$1");
+          } else if(ghead.indexOf("<button type='button' class='gh-exp") >= 0){
+            ghead = ghead.replace(/(<button type='button' class='gh-exp)/, stag + "$1");
+          } else {
+            ghead = ghead.replace(/<\/span><\/div>$/, stag + "</span></div>");
+          }
         }
         html += "<div class='mgrp " + esc(grpRole || "user") + blkCls + "'>" + ghead + grpBuf + "</div>";
-        grpBuf = ""; grpHead = ""; grpTools = 0; grpUid = ""; grpSkip = false; grpBlk = false;
+        grpBuf = ""; grpHead = ""; grpTools = 0; grpUid = ""; grpSkip = false; grpBlk = false; grpOpenKey = "";
       };
       // 用户 m17018 图2：被「文件/视频不进上下文」挡下来的消息不再单独挂在末尾，
       // 按时间插回上下文原位——虚线框 + 斜纹遮罩 + 「未进入上下文」标签，
@@ -1063,7 +1099,7 @@
       var emitSkips = function(list){
         if(!list || !list.length) return;
         flushGrp();
-        grpKey = null; grpRole = null; grpUid = "";
+        grpKey = null; grpRole = null; grpUid = ""; grpOpenKey = "";
         list.forEach(function(s){
           skipNo++;
           // 用户 m16754：拉黑那条在快照里要跟实时窗一样——组头（头像 + 昵称）+
@@ -1071,17 +1107,23 @@
           // raw 原文自己解析，所以走 msgCards 的正常消息那条路，不另拼一张裸卡。
           if(String((s && s.reason) || "") === "blacklist"){
             var bm = blkSkipMsg(s);
-            grpKey = "\u0000blk" + skipNo;
+            // 用户 m12387 图3：折叠键不能带 NUL——写进 HTML 属性后浏览器会换成
+            // U+FFFD，点击时读回来的键跟 UBLK_OPEN 里存的永远对不上，展开按钮点了没反应。
+            grpKey = "blk" + skipNo;
+            grpOpenKey = grpKey;
             grpRole = "user";
             grpUid = String((s && s.sender) || "");
-            grpHead = grpHeadHtml("user", String((s && s.name) || ""), grpUid, false, "", "\u0001", true);
+            grpHead = grpHeadHtml("user", String((s && s.name) || ""), grpUid, false, "", "\u0001", true, "", grpOpenKey);
             grpSkip = true;
             grpBlk = true;
-            var bc = msgCards(bm, skipNo, VIEW, "", true, "");
+            // 用户 m12387 图2/图3：展开后的卡要跟主窗口那条拉黑消息同款——
+            // 正文末尾也带「未进入上下文」，不只挂在组头上。
+            var bc = msgCards(bm, skipNo, VIEW, "", true,
+              "<span class='chb tag skiptag'>未进入上下文</span>");
             bc = String(bc).replace(/<div class='mc (user|assistant|summary)/g, "<div class='mc skip $1");
             grpBuf += bc;
             flushGrp();
-            grpKey = null; grpRole = null; grpUid = "";
+            grpKey = null; grpRole = null; grpUid = ""; grpOpenKey = "";
             return;
           }
           grpBuf += skipCards(Object.assign({}, s, { __skip: true }), skipNo, VIEW, true);
@@ -1110,12 +1152,12 @@
         var gk = groupKeyOf(m, i);
         if(gk !== grpKey){
           flushGrp();
-          grpKey = gk; grpRole = m.role || "user"; grpUid = uidOf(m);
+          grpKey = gk; grpOpenKey = "g" + i; grpRole = m.role || "user"; grpUid = uidOf(m);
           grpNote = (VIEW === "mixed" && (m.role === "user" || m.role === "assistant") && !multiOf(m))
             ? mixNoteOf(m) : "";
           // 用户 m09986 第 3 条：插件注入段自己带标题，不画头像/昵称那一行。
           grpHead = ((m.role === "user" || m.role === "assistant") && !multiOf(m) && !m.seg)
-            ? grpHeadHtml(m.role, whoOf(m), uidOf(m), youOf(m), grpNote, "\u0001", false, gnickOf(m)) : "";
+            ? grpHeadHtml(m.role, whoOf(m), uidOf(m), youOf(m), grpNote, "\u0001", false, gnickOf(m), grpOpenKey) : "";
         }
         if(m.tools) grpTools += Number(m.tools) || 0;
         // v3.89（用户 m05321 第 1 条）：裁切快照里的待发要标出来——卡尾挂「待发」，
@@ -1149,7 +1191,9 @@
       // commit 那一刻决定；前端不再按旧落点把它挪进待发序列（那套锚点已经废了）。
       // 待发也接着拼：不然底部又冒出一堆独立气泡框，跟上面的色块对不上
       pend.forEach(function(m, j){
-        emitSkips(skipAt[msgs.length + j]);
+        // 无 at 锚点的跳过项已经在 rows 之后按 skipAt[msgs.length] 画过一次；
+        // 待发循环 j=0 取的是同一个桶，再画就重复（实测 7 条画成 14 张）。
+        if(j > 0) emitSkips(skipAt[msgs.length + j]);
         var prole = (m.mark === "bot") ? "assistant" : "user";
         // 待发项的 sender 是 QQ 号、name 才是昵称，组头要昵称（头像再用号）
         var pwho = String(m.name || m.sender || "");
@@ -1157,8 +1201,8 @@
         var gk2 = prole + "|" + pwho + "|" + puid;
         if(gk2 !== grpKey){
           flushGrp();
-          grpKey = gk2; grpRole = prole; grpUid = puid;
-          grpHead = grpHeadHtml(prole, pwho, puid, false, "", "", false, gnickOfRaw(rawOf(m)));
+          grpKey = gk2; grpOpenKey = "\u0000p" + j; grpRole = prole; grpUid = puid;
+          grpHead = grpHeadHtml(prole, pwho, puid, false, "", "", false, gnickOfRaw(rawOf(m)), grpOpenKey);
         }
         grpBuf += pendCards(m, msgs.length + j + 1, VIEW, true);
       });
@@ -1302,6 +1346,59 @@
   // 用户觉得「点了有点卡」。这里做三件事：①点下去立刻把选中框移过去，不等数据；
   // ②读过的轮次留在内存里（最多 24 份），再点同一根是秒开；③鼠标扫过柱子就悄悄预取，
   // 等点下去多半已经在手里了。缓存只放在页面内存里，刷新即失效，不写盘。
+  // v4.9x（task-9）：鼠标扫过表格就预取，以前是每扫过一行立刻发一个 /request。后端单条
+  // /request 要读原生消息库和最多 50 轮快照（实测 0.13~9.7 秒、200~500 KB），扫 6 行就是
+  // 6 个重任务并发（合计 1.74 MB），把宿主线程占满 —— 5 秒/15 秒轮询和用户真正点开的那
+  // 一条都被挤慢。现在只保留「1 个在途 + 最新 1 个待取」：在途期间只记住最后扫到的那行，
+  // 上一个回来时若鼠标还停在它上面才取。
+  var snapPrefetchHold = 0;     // 用户点开某条详情期间 >0，暂停扫行预取
+  var snapPrefetchBusy = null;  // 正在预取的一行 {sid, name}
+  var snapPrefetchNext = "";    // 在途期间又扫到的最后一行
+  // 详情读取只在途一次，且与悬停预取共用 lib-3 的快照缓存：同一份记录无论点几次、预取
+  // 是否在跑，都只发一个请求（以前悬停预取进 snapCache、点开走 roundRecCache，同一份
+  // 300~500 KB 记录会被下载两遍）。
+  var rowRecPending = {};
+  function loadRowRecord(sid, name){
+    var k = sid + "|" + name;
+    var hit = snapCacheGet(sid, name);
+    if(hit) return Promise.resolve({ok: true, record: hit, cached: true});
+    if(rowRecPending[k]) return rowRecPending[k];
+    var p = fetchRound(sid, name).then(function(d){
+      if(rowRecPending[k] === p) delete rowRecPending[k];
+      return d;
+    }, function(e){
+      if(rowRecPending[k] === p) delete rowRecPending[k];
+      throw e;
+    });
+    rowRecPending[k] = p;
+    return p;
+  }
+  function snapPrefetchKick(name){
+    var sid = ctxSid;
+    if(!sid || !name || snapPrefetchHold) return;
+    if(snapCacheGet(sid, name)) return;
+    if(snapPrefetchBusy){ snapPrefetchNext = name; return; }
+    snapPrefetchRun({sid: sid, name: name});
+  }
+  function snapPrefetchRun(job){
+    snapPrefetchBusy = job;
+    snapPrefetchAt = Date.now();
+    function done(){
+      if(snapPrefetchBusy === job) snapPrefetchBusy = null;
+      var nxt = snapPrefetchNext;
+      snapPrefetchNext = "";
+      // 只补「鼠标还停着的那一行」，扫过去的不再取。
+      if(!nxt || snapPrefetchHold || nxt === job.name || nxt !== snapPrefetchLast) return;
+      if(snapPrefetchTimer) clearTimeout(snapPrefetchTimer);
+      snapPrefetchTimer = setTimeout(function(){
+        snapPrefetchTimer = null;
+        snapPrefetchKick(nxt);
+      }, 60);
+    }
+    var p = null;
+    try{ p = loadRowRecord(job.sid, job.name); }catch(e){ p = null; }
+    if(p && p.then) p.then(done, done); else done();
+  }
   document.addEventListener("pointerover", function(ev){
     var t = ev.target && ev.target.closest ? ev.target : null;
     if(!t || !ctxSid) return;
@@ -1313,16 +1410,14 @@
       var tr = t.closest("tr.round-row[data-round]");
       if(tr) name = tr.getAttribute("data-round") || "";
     }
-    if(!name || name === snapPrefetchLast || snapCacheGet(ctxSid, name)) return;
+    if(!name || name === snapPrefetchLast || snapPrefetchHold) return;
+    if(snapCacheGet(ctxSid, name)) return;
     snapPrefetchLast = name;
     if(snapPrefetchTimer) clearTimeout(snapPrefetchTimer);
     var wait = Math.max(20, 120 - (Date.now() - snapPrefetchAt));
     snapPrefetchTimer = setTimeout(function(){
       snapPrefetchTimer = null;
-      var sid = ctxSid;
-      if(!sid || snapCacheGet(sid, name)) return;
-      snapPrefetchAt = Date.now();
-      try{ fetchRound(sid, name).catch(function(){}); }catch(e){}
+      snapPrefetchKick(name);
     }, wait);
   }, true);
   // 用户 m17375 第 3 条：列表画好后空闲预取最新两份快照。用户十有八九点的是最新那条，
@@ -1347,7 +1442,11 @@
     }
     // 先把选中框移过去，手指底下立刻有回应；数据回来后再整块重画
     markTrendSel(barEl);
-    fetchRound(sid, name).then(function(d){
+    // 用户 m3394 图1：取这一份期间让慢定时器的三份大 JSON 先让路，别跟它抢宿主线程。
+    snapPrefetchHold++;
+    var snapP = fetchRound(sid, name), holdOff = function(){ if(snapPrefetchHold > 0) snapPrefetchHold--; };
+    snapP.then(holdOff, holdOff);
+    snapP.then(function(d){
       if(sid !== ctxSid || requestId !== ctxSnapRequest) return;
       if(!d.ok || !d.record){ mdAlert("那一轮的记录已经不存在了"); return; }
       var r = d.record;
@@ -1428,6 +1527,9 @@
       }
       // 不滚到面板顶部：点柱子只是换右栏内容，页面滚动位置要留在原处（用户 m40932）。
       // renderCtxWindow 内部已经用 keepWinY + restoreWinScroll 把整页滚动位置放回去了。
+      // 用户 m30814 第 4 项：点开记录时趋势可能还没就绪；先读缓存，缺的立刻补，
+      // 别让快照区停在「正在读取快照…」等 1.5 秒的预取。
+      ensureCtxTrends(sid);
       renderCtxWindow(ctxWin, true);
     }).catch(function(){ if(sid === ctxSid && requestId === ctxSnapRequest) mdAlert("读取那一轮记录失败"); });
   }
@@ -1660,6 +1762,7 @@
   var SLOW_MS = 15000;
   var ctxTrendInFlight = null, ctxTrendInFlightSid = "";
   var ctxTrendRequest = 0;
+  var ctxTrendAt = 0;   // 用户 m30814 第 4 项：趋势数据最近一次到手的时刻，预取据此跳过重复请求。
   function refreshCtxTrends(sid){
     if(!sid || sid !== ctxSid) return;
     // 守卫自带 sid：lib-4 的 invalidateCtxRequests 只重置 ctxWindowInFlight，
@@ -1673,6 +1776,7 @@
       get(API + "/decision-rounds?sid=" + querySid + "&limit=0&light=1&_" + Date.now()).catch(function(){ return null; })
     ]).then(function(res){
       if(!current()) return;
+      if(res[0] || res[1]) ctxTrendAt = Date.now();
       if(res[0]){
         ctxTrims = res[0].items || [];
         ctxTrimKeep = Number(res[0].keep || 0) || 0;
@@ -1702,7 +1806,20 @@
     ctxTrendInFlightSid = sid;
     return p;
   }
-  // 正文单独一路：切会话时它先发，走势图延后到 queueCtxPrefetch 的 1.5 秒之后。
+
+  // 用户 m30814 第 4 项：趋势的 cache-first 入口——缓存先画，缺哪一路就立刻补哪一路。
+  // loadRoundLane / refreshCtxTrends 自带 in-flight 守卫，重复调用不会多发请求。
+  function ensureCtxTrends(sid){
+    if(!sid || sid !== ctxSid) return null;
+    hydrateCtxTrends();
+    var jobs = [];
+    if(!ctxTrendReq) jobs.push(loadRoundLane(sid, "trend"));
+    if(!ctxTrendDec) jobs.push(refreshCtxTrends(sid));
+    if(!jobs.length) return null;
+    return Promise.all(jobs.map(function(p){ return p && p.then ? p.catch(function(){}) : p; }));
+  }
+  // 正文单独一路：切会话时它先发；走势图由 refreshSelectedCtx 立刻补缺的那几路（cache-first），
+  // queueCtxPrefetch 里那一步只是 1.5 秒后的兜底刷新，数据新鲜就跳过。
   function refreshCtxWinBody(sid){
     if(!sid || sid !== ctxSid) return;
     if(ctxWindowInFlight) return ctxWindowInFlight;
@@ -1729,6 +1846,9 @@
   }
 
   function openCtx(sid){
+    // 用户 m30814 第 9 项：已经在这个群组时再点一次只保证选中，不重建右栏、不重发请求。
+    // 首屏第一次打开（ctxSid 为空）和切到别的群组仍然照常加载。
+    if(sid && sid === ctxSid && ((ctxWin && ctxWin.ok) || ctxWindowInFlight)) return;
     invalidateCtxRequests();
     ctxSid = sid;
     lastWinSig = "";
@@ -1745,8 +1865,10 @@
     renderCtxList();
     paintCtxPaneFromCache();
     if(ctxPane !== "window") swapWinBody("");
-    refreshSelectedCtx(sid, {skipTrends: true});
-    // ⑥ /windows 与 /decision-rounds 挪到 1.5 秒后的预取里，别跟首屏抢带宽。
+    // 用户 m30814 第 4 项：趋势缓存已经由 paintCtxPaneFromCache 先画上；缺的两路立刻发，
+    // 不再等 1.5 秒的预取（以前「正在读取快照…」要停 1.5 秒 + 请求时间）。
+    // 预取仍按 1.5 秒串行跑，趋势那一步看到数据新鲜就跳过，不会重复请求。
+    refreshSelectedCtx(sid);
     queueCtxPrefetch(sid);
   }
 
@@ -1794,7 +1916,7 @@
           secs.forEach(function(s, i){
             if(!s.chars) return;
             h += "<span class='s" + i + "' style='width:" + (s.chars / tot * 100).toFixed(2) +
-                 "%' title='" + esc(s.label) + " " + s.chars + " 字符'></span>";
+                 "%'></span>";
           });
           h += "</div><div class='lg'>";
           secs.forEach(function(s, i){
@@ -2154,11 +2276,36 @@
     };
     var ckey = String(ctxSid) + "|" + name;
     if(roundRecCache[ckey]){ paint(roundRecCache[ckey]); return; }
-    get(API + "/request?sid=" + encodeURIComponent(ctxSid) + "&name=" + encodeURIComponent(name)).then(function(d){
-      roundRecCache[ckey] = d;
-      paint(d);
-    }).catch(function(e){
-      target.innerHTML = "<td colspan='" + cspan + "'><div class='hint'>读取失败：" + esc(e.message) + "</div></td>";
+    // v4.9x（task-9）：悬停预取把同一份记录写进 lib-3 的快照缓存，以前这里只认自己的
+    // roundRecCache，预取过也照样再下载一遍（实测点开一行 329 KB 的记录被请求两次）。
+    // 现在预取过就直接画；没预取过就发请求，并在途去重（来回点也只发一个）。
+    var cached = snapCacheGet(ctxSid, name);
+    if(cached){
+      var c = {ok: true, record: cached, cached: true};
+      roundRecCache[ckey] = c;
+      paint(c);
+      return;
+    }
+    var openSid = ctxSid;
+    snapPrefetchHold++;   // 用户点开的这份优先：先别让扫行预取抢宿主线程
+    var slowHint = setTimeout(function(){
+      if(target.getAttribute("data-loaded") || target.style.display === "none") return;
+      target.innerHTML = "<td colspan='" + cspan + "'><div class='hint'>这条记录较大，正在读取…（已暂停后台预取，读完自动补上刷新）</div></td>";
+    }, 1200);
+    var finish = function(){ clearTimeout(slowHint); releaseUserWait(); };
+    loadRowRecord(openSid, name).then(function(d){
+      if(openSid !== ctxSid){ finish(); return; }
+      if(d){
+        roundRecCache[ckey] = d;
+        try{ paint(d); }finally{ finish(); }
+        return;
+      }
+      finish();
+    }, function(e){
+      if(openSid === ctxSid){
+        target.innerHTML = "<td colspan='" + cspan + "'><div class='hint'>读取失败：" + esc((e && e.message) || String(e)) + "</div></td>";
+      }
+      finish();
     });
   }
 
@@ -2257,19 +2404,55 @@
 
   function setAuto(on){
     if(autoTimer){ clearInterval(autoTimer); autoTimer = null; }
-    if(on){ autoTimer = setInterval(function(){ if(!document.hidden) load(false, true); }, 5000); startStateTimer(); startSlowTimer(); }
-    else { stopStateTimer(); stopSlowTimer(); }
+    if(on){
+      autoTimer = setInterval(function(){ if(!document.hidden) load(false, true); }, 5000);
+      if(headTimer) clearInterval(headTimer);
+      headTimer = setInterval(headTick, 1000);
+      startStateTimer(); startSlowTimer();
+    }
+    else { if(headTimer){ clearInterval(headTimer); headTimer = null; } headSid = ""; stopStateTimer(); stopSlowTimer(); }
     setSwitch("sw-auto", !!on);
+  }
+  // 用户 m3394 图2：新记录以前要等 5 秒那一轮整表重拉才发现。改成每秒问一次
+  // 「记录指纹」（几十字节，后端只 scandir 一次目录），指纹变了才拉正文与列表。
+  var headTimer = null;
+  var headSid = "", headSig = "";
+  function headTick(){
+    if(document.hidden || !ctxSid || ctxListLoad) return;
+    var sid = ctxSid;
+    get(API + "/records-head?sid=" + encodeURIComponent(sid)).then(function(d){
+      if(!d || !d.ok || sid !== ctxSid) return;
+      var sig = String(d.count) + ":" + String(d.newest_ns);
+      if(sid !== headSid){ headSid = sid; headSig = sig; return; }
+      if(sig === headSig) return;
+      headSig = sig;
+      refreshSelectedCtx(sid, { skipTrends: true, skipTrendLane: true });
+    }).catch(function(){});
   }
   // ⑤ 走势图三件套单独一个慢定时器：/windows、/decision-rounds、/requests?light=1
   // 只为柱子服务，没必要跟正文一样 5 秒一次。受同一个「自动刷新」开关管。
   var slowTimer = null;
+  var slowMissed = false;
+  function slowTick(){
+    if(document.hidden || !ctxSid) return;
+    // v4.9x（task-9）：用户正等一条记录时（单条常 0.1~2 秒，慢的要 8~9 秒），这一轮的
+    // /windows(243 KB) + /decision-rounds(263 KB) + /requests light(50 KB) 并发只会把它
+    // 挤得更慢。这一轮让给用户那份并记下来，等它回来立刻补跑，刷新语义不丢。
+    if(snapPrefetchHold){ slowMissed = true; return; }
+    slowMissed = false;
+    refreshCtxTrends(ctxSid);
+    loadRoundLane(ctxSid, "trend");
+  }
+  function releaseUserWait(){
+    if(snapPrefetchHold > 0) snapPrefetchHold--;
+    if(snapPrefetchHold || !slowMissed) return;
+    slowMissed = false;
+    slowTick();
+  }
   function startSlowTimer(){
     if(slowTimer) return;
     slowTimer = setInterval(function(){
-      if(document.hidden || !ctxSid) return;
-      refreshCtxTrends(ctxSid);
-      loadRoundLane(ctxSid, "trend");
+      slowTick();
     }, SLOW_MS);
   }
   function stopSlowTimer(){
@@ -2359,7 +2542,7 @@
     if(old && old.parentNode) old.parentNode.removeChild(old);
     if(!missing || !missing.length) return;
     var names = missing.map(function(it){ return it.label || it.key || ""; }).filter(function(s){ return s; });
-    b.insertAdjacentHTML("beforeend", "<span class='mdot' title='" + esc(names.join("、") + " 还没配") + "'></span>");
+    b.insertAdjacentHTML("beforeend", "<span class='mdot' aria-label='" + esc(names.join("、") + " 还没配") + "'></span>");
   }
   function loadModelDot(){
     var now = Date.now();
@@ -2379,18 +2562,39 @@
     if(!opts.skipTrendLane) loadRoundLane(sid, "trend");
   }
   var ctxPrefetchTimer = null;
+  var ctxPrefetchChain = "";
   function queueCtxPrefetch(sid){
     if(ctxPrefetchTimer !== null) clearTimeout(ctxPrefetchTimer);
     ctxPrefetchTimer = setTimeout(function(){
       ctxPrefetchTimer = null;
-      if(sid !== ctxSid || document.hidden) return;
-      if(ctxPane !== "rounds" && !ctxRoundsFull) loadRoundLane(sid, "table");
+      if(sid !== ctxSid || document.hidden || ctxPrefetchChain === sid) return;
+      // v4.9x（task-9）：首屏这四份大 JSON（回复表 275 KB、windows 243 KB、决策 276 KB、
+      // 决策轻量 263 KB）以前一起发。宿主对这几份大响应没有并行收益：实测 4 个并发各自
+      // 0.85~1.5 秒，单独跑只要 17~94 毫秒。改成一份接一份，请求份数不变，峰值并发从 4
+      // 降到 1~2，首屏不再自己把后端排队。
+      var steps = [];
+      if(ctxPane !== "rounds" && !ctxRoundsFull) steps.push(function(){ return loadRoundLane(sid, "table"); });
       if(ctxPane !== "decisions" && ctxDecPrefetched !== sid){
-        ctxDecPrefetched = sid;
-        loadCtxDecisions(sid);
+        steps.push(function(){ ctxDecPrefetched = sid; return loadCtxDecisions(sid); });
       }
       // ⑥ 切会话时 /windows + /decision-rounds 不跟首屏抢带宽，挪到这 1.5 秒之后。
-      refreshCtxTrends(sid);
+      // 用户 m30814 第 4 项：首屏已经立刻发过趋势；两路都新鲜、或在途，就不再补一份。
+      steps.push(function(){
+        if(ctxTrendReq && ctxTrendDec && ctxTrendAt && (Date.now() - ctxTrendAt) < SLOW_MS) return null;
+        if(ctxTrendInFlight && ctxTrendInFlightSid === sid) return ctxTrendInFlight;
+        var lane = ctxRoundsLoads ? ctxRoundsLoads.trend : null;
+        if(lane && lane.promise && ctxTrendDec && ctxTrendAt && (Date.now() - ctxTrendAt) < SLOW_MS) return lane.promise;
+        return refreshCtxTrends(sid);
+      });
+      ctxPrefetchChain = sid;
+      var i = 0;
+      function next(){
+        if(i >= steps.length || sid !== ctxSid || document.hidden){ ctxPrefetchChain = ""; return; }
+        var p = null;
+        try{ p = steps[i++](); }catch(e){ p = null; }
+        if(p && p.then) p.then(next, next); else next();
+      }
+      next();
     }, 1500);
   }
   var ctxListLoad = null;

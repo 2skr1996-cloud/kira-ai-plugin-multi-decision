@@ -42,6 +42,7 @@ from .state.decision_phase import (
     DEFAULT_DECISION_PROMPT,
     TOOL_HEAD,
     DecisionPhase,
+    guard_tool_call,
     options_from_config,
 )
 from .state.decision_log import DecisionLog
@@ -62,6 +63,7 @@ from .state.jev_phase import load_secret as jev_load_secret
 from .state.jev_phase import load_secrets as jev_load_secrets
 from .state.link_title import LinkTitles
 from .state.github_repo import GitHubRepos
+from .state.repo_version import RepoVersion
 from .state.jev_phase import make_api as jev_make_api
 from .state.jev_phase import normalize_api_id as normalize_jev_api_id
 from .state.jev_phase import parse_apis as jev_parse_apis
@@ -262,12 +264,28 @@ def _test_window_messages(messages, limit: int = TEST_WINDOW_LIMIT) -> list:
     return out
 
 
-#: 左栏竖杠判「卡住」的秒数上限。看门狗（schema 的 watchdog_seconds，默认 180 秒）要等满
+#: 左栏竖杠判「卡住」的秒数上限。看门狗（schema 的 watchdog_seconds，默认 200 秒）要等满
 #: 才强制释放，但用户 m04917 第 2 条要求「出错时立刻变色」——一轮投递后几十秒没动静就已经不正常，
 #: 所以指示灯先一步转红（只影响展示，不影响看门狗释放时机与重试逻辑）。
-#: 实际用 self._stall_seconds(sid)：看门狗还是 180 秒时就是这里的 60 秒；用户把看门狗
+#: 实际用 self._stall_seconds(sid)：看门狗还是 200 秒时就是这里的 60 秒；用户把看门狗
 #: 调小（30-600）时按 watchdog_seconds/3 跟着缩，保证红灯不会比看门狗还晚亮。
 STALL_SECONDS = 60
+
+#: 回复模型每次 HTTP 请求的 provider 超时 = 当前看门狗 - 这个余量。
+#: 用户 m19024：不要写死 170；看门狗设置一变就跟着重算。
+REPLY_TIMEOUT_GAP_SECONDS = 30
+#: 看门狗默认秒数。main.py 的兜底、ui_schema.json 的 default、
+#: engine.py 的 BUSY_WATCHDOG 必须是同一个值。
+DEFAULT_WATCHDOG_SECONDS = 200
+
+
+def _reply_provider_timeout(watchdog) -> int:
+    """把看门狗秒数换算成回复模型的 provider 超时（至少 1 秒）。"""
+    try:
+        value = float(watchdog)
+    except (TypeError, ValueError):
+        value = float(DEFAULT_WATCHDOG_SECONDS)
+    return max(1, int(round(value - REPLY_TIMEOUT_GAP_SECONDS)))
 
 #: /media 单张图片的读取上限。以前直接 read_bytes() 把整个文件读进内存、且没有上限，
 #: 一张超大图就能把内存与事件循环一起拖住（审查报告）。超过这个大小回 413，
@@ -769,7 +787,8 @@ _BOUNDS = {
     "window_keep": (1, None),
     "history_images": (0, 500),
     # 用户 m10267：动图参数的范围跟 ui_schema 的 min/max 对齐。
-    "gif_tile": (128, 512),
+    # 用户 m09722：512 档砍掉，384 做顶档。
+    "gif_tile": (128, 384),
     "gif_quality": (1, 100),
     # 用户 m30656：拼图抽几帧，界面上只有 9 / 16 / 25 三档，范围放宽到 4–36 兜底。
     # 用户 m13967：多一个 0 = 自动，所以下限放到 0。
@@ -1287,21 +1306,44 @@ def _install_agent_limit_patch() -> bool:
     except Exception:
         logger.exception("[multi-decision] 找不到框架配置类，代理设置接管失效")
         return False
-    if getattr(KiraConfig, "_kira_md_limits_patched", False):
+    # 用户实测（23:47）：插件重载后本函数会再跑一次，但类属性 _kira_md_limits_patched 早退，
+    # 补丁闭包仍读上一个模块实例的 _REPLY_LIMITS（重载后永远 None），四项接管静默失效。
+    # 改成：原始 get_config 只存一次；每次加载都重打补丁，取值经类属性 _kira_md_limits_getter
+    # 转发到当前模块的 ContextVar，重载即自动接管新实例。
+    pristine = getattr(KiraConfig, "_kira_md_pristine_get_config", None)
+    if not callable(pristine):
+        pristine = KiraConfig.get_config
+        KiraConfig._kira_md_pristine_get_config = pristine
+
+    def _reply_limits_now():
+        try:
+            return _REPLY_LIMITS.get()
+        except Exception:
+            return None
+
+    current = KiraConfig.get_config
+    if getattr(current, "_kira_md_wrapper", False):
+        # 同一进程里重复安装：wrapper 已经在类上，只把取值转发指向本模块的
+        # ContextVar（重载后闭包要读新实例），不替换函数对象、不再包一层。
+        KiraConfig._kira_md_limits_getter = _reply_limits_now
+        KiraConfig._kira_md_limits_patched = True
         return True
-    original = KiraConfig.get_config
 
     def get_config(self, key, default=None, splitter="."):
-        value = original(self, key, default, splitter)
-        limits = _REPLY_LIMITS.get()
+        value = pristine(self, key, default, splitter)
+        getter = getattr(KiraConfig, "_kira_md_limits_getter", None)
+        limits = getter() if callable(getter) else _reply_limits_now()
         if limits:
             field = _AGENT_LIMIT_KEYS.get(key)
             if field is not None and field in limits:
                 return limits[field]
         return value
 
+    # 稳定标记：重复调用据此认出「已经装过本补丁」，只更新取值转发。
+    get_config._kira_md_wrapper = True
     KiraConfig.get_config = get_config
     KiraConfig._kira_md_limits_patched = True
+    KiraConfig._kira_md_limits_getter = _reply_limits_now
     logger.info(
         "[multi-decision] 已接管框架代理设置四项（回复侧）："
         + "、".join(_AGENT_LIMIT_KEYS)
@@ -1402,6 +1444,15 @@ def _skip_stamp_of(item, ref_ts: float = 0.0) -> float:
     elif d < -720:
         d += 1440
     return ref_ts + d * 60.0
+
+
+@on.tool_call(priority=Priority.LOW)
+async def _guard_missing_tool_args(ctx):
+    """回复链也走宿主 ToolExecutor：缺必填参数时回喂一句能看懂的说明，别让模型只看到 Python TypeError。"""
+    try:
+        guard_tool_call(ctx)
+    except Exception:
+        logger.debug("[multi-decision] 工具参数钩子异常（已吞掉）", exc_info=True)
 
 
 class MultiDecisionPlugin(BasePlugin):
@@ -1665,9 +1716,9 @@ class MultiDecisionPlugin(BasePlugin):
         self.retry_max = max(0, _as_int(cfg.get("retry_max"), 2))
         self.retry_delay = max(0, _as_int(cfg.get("retry_delay"), 5))
         # 看门狗超时（用户 2026-10-24 第 4 条：放进「重试」里由用户自己设）。
-        # 30-600 秒，ui_schema.json 里的 default 必须与这里的兜底值一致（都是 180），
+        # 30-600 秒，ui_schema.json 里的 default 必须与这里的兜底值一致（都是 200），
         # 否则前端显示的默认值和实际生效的值会对不上。
-        self.watchdog_seconds = max(30, min(600, _as_int(cfg.get("watchdog_seconds"), 180)))
+        self.watchdog_seconds = max(30, min(600, _as_int(cfg.get("watchdog_seconds"), DEFAULT_WATCHDOG_SECONDS)))
         # 用户 m01587：整轮时长上限（默认 600 秒）。看门狗改成按「无进展」计时后，
         # 单步卡住由 watchdog_seconds 兜，整轮跑太久由这个总上限兜；60-3600 秒。
         self.watchdog_total_seconds = max(60, min(3600, _as_int(cfg.get("watchdog_total_seconds"), 600)))
@@ -1713,9 +1764,9 @@ class MultiDecisionPlugin(BasePlugin):
         self.history_gif_first = _as_bool(cfg.get("history_gif_first"), False)
         # 用户 m03205：动图设置这三项（单帧边长 / 质量 / 拼图帧数）以前只写进配置文件，
         # 从没读进实例属性——eff() 拿到 None，window/manager.py 的 _int_eff 就一路回落到
-        # 写死的 384 / 90 / 9，设置页选「自动」（0）也还是按 9 帧拼。这里补上，
+        # 写死的 256 / 90 / 9，设置页选「自动」（0）也还是按 9 帧拼。这里补上，
         # 范围与 _BOUNDS 一致；0 = 自动，按去重后的关键帧数决定拼几格。
-        self.gif_tile = max(128, min(512, _as_int(cfg.get("gif_tile"), 384)))
+        self.gif_tile = max(128, min(384, _as_int(cfg.get("gif_tile"), 256)))
         self.gif_quality = max(1, min(100, _as_int(cfg.get("gif_quality"), 90)))
         self.gif_frames = max(0, min(36, _as_int(cfg.get("gif_frames"), 9)))
         # 用户 2026-11-06：转发消息怎么进请求——off 不展开 / text 只给文字 /
@@ -1736,9 +1787,9 @@ class MultiDecisionPlugin(BasePlugin):
         # 冷启动一律不灌历史，见 window/manager.py 的 collect()。
         # 用户 m25921：保护工具锁死开启（见 _LOCKED_ON），配置里的旧值不再读取。
         self.protect_tool_groups = True
-        # v4.92（用户 m13535、m13870）：工具结果默认照旧进实时窗——现在还不能一刀切，
-        # 有些工具结果对后续判断有用。开关打开才整段摘掉，请求那边补全配对。
-        self.window_drop_tools = _as_bool(cfg.get("window_drop_tools"), False)
+        # v4.92（用户 m13535、m13870）：工具结果默认不进实时窗，省 token；
+        # 关掉才整段进窗，请求那边补全配对。老配置里显式关着的照旧保留。
+        self.window_drop_tools = _as_bool(cfg.get("window_drop_tools"), True)
         self.trim_strategy = str(cfg.get("trim_strategy") or "mechanical")
         self.summary_enabled = _as_bool(cfg.get("summary_enabled"), False)
         self.summary_max_chars = max(60, _as_int(cfg.get("summary_max_chars"), 300))
@@ -1938,6 +1989,17 @@ class MultiDecisionPlugin(BasePlugin):
         self.stats = None
 
     async def initialize(self):
+        # 用户 m18831：把 OpenAI SDK 的重试日志接进宿主日志；只开 INFO，
+        # 避免 DEBUG 的 Request options 把整段 base64 请求体写进 log.log。
+        if usage_probe.register_openai_retry_logging() is not None:
+            logger.info("[multi-decision] 已把 openai._base_client 重试日志接入宿主日志（INFO）")
+        # 用户 m19024、m19406：回复 / 决策 / JEV 模型请求的 provider 超时统一按
+        # 「看门狗 - 30 秒」现算；设置页保存插件配置会重新 initialize()，所以看门狗
+        # 一改这里就跟着重算并落盘。
+        try:
+            self.sync_provider_timeout()
+        except Exception:
+            logger.warning("[multi-decision] 同步模型请求超时失败（已忽略）", exc_info=True)
         try:
             data_dir = self.ctx.get_plugin_data_dir()
         except Exception:
@@ -2043,6 +2105,8 @@ class MultiDecisionPlugin(BasePlugin):
         # 用户 m18492：github.com 的裸链接画成仓库卡，描述 / star / 主语言由后端补；
         # 只认 github.com 与 gist.github.com，抓不到就只留 owner/repo 的骨架。
         self.github_repos = GitHubRepos(data_dir)
+        # 用户 m30814 第 8 条：仓库版本每日缓存；snapshot 只读，刷新走后台线程。
+        self.repo_version = RepoVersion(data_dir)
         self.retry_history = RetryHistory(data_dir)
         # v4.54（用户 m18227）：按会话缓冲的缓存把「有效上限」注入各自的裁剪点。
         # 单群覆盖 > 全局默认；0 = 不限。
@@ -2498,17 +2562,26 @@ class MultiDecisionPlugin(BasePlugin):
     # 不会往 user_prompt 里加东西，所以排在它们前面也不会漏内容。
     @on.llm_request(priority=Priority.LOW)
     async def _on_llm_request(self, event, request, tag_set):
+        sid = normalize_sid(self._sid_of(event))
         await self.engine.guard_reply_request(event)
         # 用户 m13442 第 4 条：这一轮回复的代理参数由插件接管——框架在 ExecuteAgentStage
         # 与工具循环里现读这四项，都在本钩子之后、同一个任务里，所以在这里塞进 contextvar。
         try:
-            self._apply_agent_limits(self._sid_of(event))
+            self._apply_agent_limits(sid)
+            # 用户 m8xxx：最后一轮提醒由客户端包装替换，先把 sid 记在这次请求上（同一对象进执行阶段）。
+            try:
+                setattr(request, "_mdp_reply_sid", sid)
+                # 用户 m8xxx：最后一次调用前追加提醒，得知道这一轮的总轮数（与下发框架的值同源）。
+                _limits = self.reply_tool_limits(sid) or {}
+                setattr(request, "_mdp_reply_rounds", int(_limits.get("rounds") or 0))
+            except Exception:
+                pass
         except Exception:
             logger.exception("[multi-decision] 接管代理设置失败（沿用框架值）")
         # 仅抄原模板，不渲染尚未绑定的 format；素材严格按当前 sid 隔离。
         layouts = getattr(self, "prompt_layouts", None)
         if layouts is not None:
-            layouts.capture_native(request, self._sid_of(event))
+            layouts.capture_native(request, sid)
             # 用户 m00998 第 3 条：框架在 assemble 阶段才填 format 段的标签清单，那时插件已装配完；
             # 这里趁 tag_set 已含内置标签先抄一份，设置页预览就能显示真内容。
             try:
@@ -2529,13 +2602,13 @@ class MultiDecisionPlugin(BasePlugin):
         # 不参与「回不回」的判断，所以从决策那一份里撤掉了。插完顺手抄一份给设置页预览。
         try:
             if getattr(self, "prompt_layouts", None) is None:
-                self.reply_prompt.apply(request, self._sid_of(event))
+                self.reply_prompt.apply(request, sid)
         except Exception:
             logger.debug("[multi-decision] 注入聊天规则失败（已吞掉）", exc_info=True)
         # 用户 m11103：回复链挂哪些工具也由提示词页的勾选决定——以前这里是框架全量，
         # 勾选只改了「工具说明」那段文字，勾掉工具照样能调。
         try:
-            self._apply_reply_tools(request, self._sid_of(event))
+            self._apply_reply_tools(request, sid)
         except Exception:
             logger.exception("[multi-decision] 回复工具按勾选注入失败（保留框架全量）")
         await self._trace_begin(event, request)
@@ -2845,31 +2918,30 @@ class MultiDecisionPlugin(BasePlugin):
         if why:
             logger.debug("[multi-decision] %s", why, exc_info=True)
         return client
-    def _trace_model_hint(self, event) -> str:
-        """这一轮真正拿去发请求的模型名（用户 m02939 第 2 条）。
+    def _trace_client(self, event):
+        """这一轮真正拿去发请求的模型客户端（用户 m17729：身份要在请求阶段拿到）。
 
         框架的 LLMResponse 只有 token、没有模型身份，回复轮的轨迹于是全是空身份，
-        价目表把回复用量整片挂在「未记录模型」上。这里在请求阶段就把模型问出来：
-        先看 event.model_group 的第一个（agent_executor 就是拿它发请求，失败才往后换），
-        再问 provider_mgr 要默认 LLM —— 框架的 BuildRequestStage 也是这么兜底的，
-        拿到的是同一个客户端。都取不到返回空串，宁可继续记成「未记录模型」，
-        也不拿配置文件里的默认值去猜历史归属。
+        价目表把回复用量整片挂在「未记录模型」上。agent_executor 的回退顺序就是
+        event.model_group → 会话自己选的 → 框架默认；这里跟着走一遍，都取不到给 None。
         """
         try:
             group = list(getattr(event, "model_group", None) or [])
         except Exception:
             group = []
         for one in group:
-            name = str(getattr(getattr(one, "model", None), "model_name", "") or "").strip()
-            if name:
-                return name[:80]
+            if getattr(one, "model", None) is not None:
+                return one
         # 3.2.1 起框架自己会按「会话覆盖 → 全局默认」解析（get_default_llm(session=)），
         # 直接问它最准；会话选的模型被删了它会抛错，那就退回下面那套手工顺序。
-        if compat.has_session_llm():
+        try:
+            has_session_llm = compat.has_session_llm()
+        except Exception:
+            has_session_llm = False
+        if has_session_llm:
             client = self._default_llm_client(getattr(event, "session", None))
-            name = str(getattr(getattr(client, "model", None), "model_name", "") or "").strip()
-            if name:
-                return name[:80]
+            if client is not None and getattr(client, "model", None) is not None:
+                return client
         # 3.2.0 起会话可以单独选模型：BuildRequestStage 的顺序是 event.model_group →
         # session.data["llm_model"] → 默认 LLM。这里跟着走一遍，否则会话选了自己的模型时，
         # 回复用量会被记到默认模型名下（价目页归属错）。
@@ -2885,9 +2957,8 @@ class MultiDecisionPlugin(BasePlugin):
                     picked = mgr.get_llm(sid_model)
             except Exception:
                 picked = None
-            name = str(getattr(getattr(picked, "model", None), "model_name", "") or "").strip()
-            if name:
-                return name[:80]
+            if picked is not None and getattr(picked, "model", None) is not None:
+                return picked
         client = self._default_llm_client()
         if client is None:
             try:
@@ -2896,13 +2967,40 @@ class MultiDecisionPlugin(BasePlugin):
                     client = mgr.get_default_llm()
             except Exception:
                 client = None
+        if client is not None and getattr(client, "model", None) is not None:
+            return client
+        return None
+
+    def _trace_model_hint(self, event) -> str:
+        """这一轮真正拿去发请求的模型名（用户 m02939 第 2 条）。"""
+        client = self._trace_client(event)
         try:
             name = str(getattr(getattr(client, "model", None), "model_name", "") or "").strip()
-            if name:
-                return name[:80]
         except Exception:
-            logger.debug("[multi-decision] 取本轮模型名失败（已吞掉）", exc_info=True)
-        return ""
+            name = ""
+        return name[:80]
+
+    def _trace_identity(self, event) -> dict:
+        """请求阶段能拿到的真实模型身份（用户 m17729：记录时绑定当时的渠道）。
+
+        回复轮的响应没有模型身份，只能在这里取：让账本行按 provider_id/model_id
+        冻结当时渠道，后面删掉旧渠道、再挂一个同名新渠道，也不会把历史算过去。
+        """
+        client = self._trace_client(event)
+        model = getattr(client, "model", None) if client is not None else None
+        if model is None:
+            return {}
+        out = {}
+        for field in ("provider_id", "provider_name", "model_id", "model_name"):
+            try:
+                val = str(getattr(model, field, "") or "").strip()
+            except Exception:
+                val = ""
+            if val:
+                out[field] = val[:120]
+        if not out.get("model_name") and not out.get("provider_id"):
+            return {}
+        return out
 
     async def _trace_begin(self, event, request):
         if self.tracer is None:
@@ -2924,8 +3022,10 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m30734：这里以前写成「开了 JEV 就给回复轮标 jev」，结果回复的 token
             # 全被算进 JEV 决策柱、普通决策反而归零。回复轮一律留空，JEV 只由决策轮
             # 自己按 decision_mode 标（见 state/tracer.py 的 decision()）。
+            hint = self._trace_identity(event) or {}
             self.tracer.begin(event, request, trigger_at=trig, debounce=jit, decision=dec,
-                              model_hint=self._trace_model_hint(event), mode="")
+                              model_hint=str(hint.get("model_name") or "")[:80],
+                              identity_hint=hint, mode="")
         except Exception:
             logger.exception("[multi-decision] 轨迹记录（请求）异常（已吞掉）")
 
@@ -3084,6 +3184,119 @@ class MultiDecisionPlugin(BasePlugin):
             return _coerce(key, value, default)
         except Exception:
             return default
+
+    def watchdog_provider_timeout(self, sid: str = "") -> int:
+        """当前会话看门狗对应的 provider 超时（看门狗 - 30 秒，回复/决策/JEV 共用）。"""
+        try:
+            watchdog = self.eff("watchdog_seconds", sid)
+        except Exception:
+            watchdog = getattr(self, "watchdog_seconds", DEFAULT_WATCHDOG_SECONDS)
+        return _reply_provider_timeout(watchdog)
+
+    @staticmethod
+    def _apply_provider_timeout(client, timeout: int) -> bool:
+        """把超时写进模型配置；返回是否真的改动了。"""
+        model = getattr(client, "model", None)
+        config = getattr(model, "model_config", None)
+        if not isinstance(config, dict):
+            return False
+        if config.get("timeout") == timeout:
+            return False
+        config["timeout"] = timeout
+        return True
+
+    def apply_provider_timeout(self, client, sid: str = "") -> int:
+        """按当前会话看门狗给一个模型客户端设超时（只改内存，不落盘）。"""
+        timeout = self.watchdog_provider_timeout(sid)
+        try:
+            self._apply_provider_timeout(client, timeout)
+        except Exception:
+            logger.debug("[multi-decision] 设置模型超时失败（已忽略）", exc_info=True)
+        return timeout
+
+    def apply_reply_provider_timeout(self, client, sid: str = "") -> int:
+        """兼容旧调用名：回复模型也走同一个 provider 超时。"""
+        return self.apply_provider_timeout(client, sid)
+
+    def _provider_timeout_refs(self, sid: str = "") -> list:
+        """收集回复 / 决策 / JEV 实际会用到的宿主模型引用。"""
+        refs = []
+        for key in ("reply_model", "reply_fallback_model",
+                    "decision_model", "decision_fallback_model",
+                    "jev_model", "jev_fallback_model"):
+            try:
+                ref = str(self._decision_get(key, getattr(self, key, ""), sid) or "").strip()
+            except Exception:
+                ref = str(getattr(self, key, "") or "").strip()
+            if ref and not ref.startswith("custom:") and ref not in refs:
+                refs.append(ref)
+        return refs
+
+    def _provider_client_for(self, ref: str):
+        """按引用取宿主模型客户端；先按普通 LLM 取，取不到再按 decision 取。"""
+        ctx = getattr(self, "ctx", None)
+        if ctx is None:
+            return None
+        try:
+            client = ctx.get_llm_client(ref)
+        except Exception:
+            client = None
+        if client is not None:
+            return client
+        try:
+            provider_id, _, model_id = str(ref or "").partition(":")
+            mgr = getattr(ctx, "provider_mgr", None)
+            model_type = compat.model_type()
+            if mgr is not None and provider_id and model_id and model_type is not None:
+                return mgr.get_model_client(provider_id, model_id, model_type.DECISION)
+        except Exception:
+            logger.debug("[multi-decision] 按 decision 类型取模型失败（%s）", ref, exc_info=True)
+        return None
+
+    def sync_provider_timeout(self, sid: str = "", persist: bool = True) -> int:
+        """把回复 / 决策 / JEV 用到的模型超时同步成看门狗 - 30 秒。
+
+        用户 m19024、m19406：宿主 provider 的 timeout 是全局配置，不能在设置页写死。
+        这里读当前看门狗现算；设置页保存插件配置后宿主会重新 initialize()，所以改完
+        看门狗就会自动重算并落盘。单会话覆盖只改内存，不落盘，避免每换一个群就重写
+        一次 system_config.json。外层等待（决策 / JEV 的 asyncio.wait_for）仍保留看门狗
+        秒数，只把真正发请求的 provider / HTTP 超时压到看门狗 - 30 秒。
+        """
+        timeout = self.watchdog_provider_timeout(sid)
+        refs = self._provider_timeout_refs(sid)
+        ctx = getattr(self, "ctx", None)
+        clients = []
+        if ctx is not None:
+            for ref in refs:
+                client = self._provider_client_for(ref)
+                if client is not None:
+                    clients.append(client)
+            if not refs:
+                try:
+                    client = ctx.get_default_llm_client()
+                except Exception:
+                    client = None
+                if client is not None:
+                    clients.append(client)
+        changed = False
+        for client in clients:
+            try:
+                changed = self._apply_provider_timeout(client, timeout) or changed
+            except Exception:
+                logger.debug("[multi-decision] 同步模型超时要写模型配置失败（已忽略）", exc_info=True)
+        if changed and persist:
+            try:
+                self.ctx.config.save_config()
+            except Exception:
+                logger.warning("[multi-decision] 模型超时已改内存，写 system_config.json 失败", exc_info=True)
+            else:
+                logger.info("[multi-decision] 回复 / 决策 / JEV 模型请求超时已同步为 %s 秒（按看门狗 - 30 秒）", timeout)
+        return timeout
+
+    def sync_reply_provider_timeout(self, sid: str = "", persist: bool = True) -> int:
+        """兼容旧调用名：同步回复模型（实际也覆盖决策 / JEV 模型）。"""
+        return self.sync_provider_timeout(sid, persist)
+
 
     def purge_session(self, sid: str) -> dict:
         """删掉某个会话在本插件里产生的全部记录（不动框架数据库）。
@@ -3839,7 +4052,8 @@ class MultiDecisionPlugin(BasePlugin):
             except Exception:
                 return default
         return {
-            "rounds": _read("reply_tool_rounds", 5) + 1,
+            # 用户 m8xxx：轮数直接按设置值下发（框架第 N 步自己会追加收尾提醒），不再 +1。
+            "rounds": _read("reply_tool_rounds", 5),
             "calls_per_turn": _read("reply_tool_calls_per_turn", 5),
             "timeout": _read("reply_tool_timeout", 180),
             "output_tokens": _read("reply_tool_output_tokens", 10000),
@@ -4952,7 +5166,9 @@ class MultiDecisionPlugin(BasePlugin):
         try:
             if self.pricing is not None:
                 # 用户 m04493：同一个模型可能落成 pid:mid 与模型名两个 key，先归并再计价
-                _tk = today.get("tokens") or {}
+                # 用户 m30814 第 6 条：第三方插件的探针花费也并进这份 totals，只并一次；
+                # 不写回 today["tokens"]，token 卡仍只算回复/决策的账本。
+                _tk = self._merge_probe_totals(today.get("tokens") or {}, 24)
                 _alias = self._model_alias(_tk, extra=self.pricing.all().keys())
                 today["cost"] = self.pricing.summarize(
                     self._merge_model_totals(_tk, _alias),
@@ -5799,6 +6015,8 @@ class MultiDecisionPlugin(BasePlugin):
             "enabled": bool(self.enabled),
             "decision": bool(self.decision_enabled),
             "pending_finals": max(0, int(h.get("delivered") or 0) - int(h.get("finals") or 0)),
+            # 用户 m30814 第 8 条：当前版本与仓库最新 tag（缓存，后台刷新，不阻塞 /health）
+            "version": (self.repo_version.snapshot() if getattr(self, "repo_version", None) else {}),
             # 用户 m24700 第 ③⑤ 条：宿主版本、兼容探测、私有补丁准入结果都给页面。
             "host": compat.host_version(),
             "compat": compat.flags(),
@@ -6188,15 +6406,17 @@ class MultiDecisionPlugin(BasePlugin):
             return auto
         pid = str(stat.get("provider_id") or "").strip()
         mid = str(stat.get("model_id") or "").strip()
+        pid_from_name = False
         if not pid and ":" in str(name or ""):
             pid, _, mid = str(name or "").partition(":")
+            pid_from_name = True
         if pid == "custom":
             return self._custom_api_label(mid)
         if self.tracer is None:
             return ""
         model_name = str(stat.get("model_name") or mid or name)
         keys = (str(name or ""), model_name, mid)
-        auto = ""
+        store = getattr(self, "provider_bind", None)
         used_pid = ""
         if pid:
             try:
@@ -6205,20 +6425,40 @@ class MultiDecisionPlugin(BasePlugin):
                 auto = ""
             if auto:
                 used_pid = pid
+                _remember_provider(store, keys, auto, used_pid)
+                return auto
+        # 用户 m17729：历史记录已经冻结了当时渠道，先认历史绑定，再按当前配置猜。
+        # 旧渠道被删掉后，配置里查不到它的 pid，但绑定文件还记着当时的渠道名；
+        # 这时必须用记忆里的名字，不能按同名模型回退到新渠道。
+        if pid:
+            bound = _bound_provider(store, (), pid)
+            if bound:
+                return bound
+            # 用户 m17729：真正来自 stat.provider_id 的 pid 已知、配置与历史里都没有时，
+            # 宁可空着等下一次请求写入身份，也不能按模型名猜成别的渠道（同名新渠道
+            # 会被串到旧渠道上）。但模型名本身带冒号（WorkBuddy 的
+            # cn:deepseek-v4.1-flash）时，冒号前不是 provider_id，要按整名继续查。
+            if not pid_from_name:
+                return ""
+            pid = ""
+        bound = _bound_provider(store, keys, pid)
+        if bound:
+            return bound
         # 模型 id 本身可能带冒号（框架里 WorkBuddy 那个就叫 cn:deepseek-v4.1-flash），
         # 按冒号拆出来的 pid 在配置里查不到，provider_label 会直接返回空。
         # 这时拿整名再当模型名找一次，别让这一行白着。
-        if not auto:
-            try:
-                auto = self.tracer.provider_label("", str(name or ""))
-            except Exception:
-                auto = ""
+        # 按冒号拆出来的 pid 在配置里查不到，provider_label 会直接返回空。
+        # 这时拿整名再当模型名找一次，别让这一行白着。
+        try:
+            auto = self.tracer.provider_label("", str(name or ""))
+        except Exception:
+            auto = ""
         if auto:
             # 用户 m22269 第 3 条：第一次认出来就记下来（pid 与模型名各记一份），
             # 以后供应商那边把模型删了、配置里再也查不到，也还能按记忆把渠道补回来。
-            _remember_provider(getattr(self, "provider_bind", None), keys, auto, used_pid)
+            _remember_provider(store, keys, auto, used_pid)
             return auto
-        return _bound_provider(getattr(self, "provider_bind", None), keys, pid)
+        return ""
 
     @staticmethod
     def _display_model_name(name: str) -> str:
@@ -6286,20 +6526,26 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             gone = set()
         alias = {}
+        used = set()
         for (_prov, label), names in groups.items():
             if len(names) == 1:
                 alias[names[0]] = names[0]
+                used.add(names[0])
                 continue
             # 代表优先用「key 就是模型名」的那个，其次有价的，最后 token 最多的；
             # 但只在没被删掉的 key 里挑，全被删了才退回全部（整组一起藏）。
             pool = [n for n in names if n not in gone] or names
-            if label in pool:
+            # 用户 m17729：两个渠道同名时会各成一组，代表不能撞在同一个 key 上，
+            # 否则新渠道那行会被 alias 并进旧渠道，看起来还是继承了历史。
+            free = [n for n in pool if n not in used] or pool
+            if label in free:
                 rep = label
             else:
-                priced = [n for n in pool if n in prices]
-                pool = priced or pool
-                rep = max(pool, key=lambda n: (int((models.get(n) or {}).get("input") or 0)
-                                               + int((models.get(n) or {}).get("output") or 0)))
+                priced = [n for n in free if n in prices]
+                pool2 = priced or free
+                rep = max(pool2, key=lambda n: (int((models.get(n) or {}).get("input") or 0)
+                                                + int((models.get(n) or {}).get("output") or 0)))
+            used.add(rep)
             for n in names:
                 alias[n] = rep
         return alias
@@ -6329,6 +6575,30 @@ class MultiDecisionPlugin(BasePlugin):
                 old["provider"] = val["provider"]
             if not old.get("peak") and val.get("peak"):
                 old["peak"] = copy.deepcopy(val["peak"])
+        return out
+
+    def _seed_channel_prices(self, price_view: dict, seen: dict, alias: dict) -> dict:
+        """新渠道分桶后 key 是 pid:model_id，价目表只认得模型名。
+
+        用户 m17729：删旧渠道、挂同名新渠道后，新渠道要有自己的一行，不能显示
+        「未定价」，也不能继承旧渠道手填的渠道名。这里按模型名复制一份价目。
+        """
+        out = price_view if isinstance(price_view, dict) else {}
+        try:
+            prices = self.pricing.all() if self.pricing is not None else {}
+        except Exception:
+            prices = {}
+        for name in (seen or {}):
+            key = str(name)
+            if key in out or alias.get(key, key) != key:
+                continue
+            canon = self._model_canon(key)
+            base = out.get(canon) or prices.get(canon)
+            if not isinstance(base, dict):
+                continue
+            row = copy.deepcopy(base)
+            row["provider"] = ""
+            out[key] = row
         return out
 
     def _merge_model_totals(self, totals: dict, alias: dict) -> dict:
@@ -6403,6 +6673,7 @@ class MultiDecisionPlugin(BasePlugin):
             if self.pricing is not None:
                 # 用户 m04493：价目表按归并后的 key 重排，否则有量的那行查不到价
                 price_view = self._canon_prices(models, alias)
+                price_view = self._seed_channel_prices(price_view, seen, alias)
                 cost = self.pricing.summarize(totals, prices=price_view)
         except Exception:
             seen = {}
@@ -6420,7 +6691,7 @@ class MultiDecisionPlugin(BasePlugin):
         # （例如删掉的 deepseek-flash 并进有价的 uuid 行）不能把代表一起藏掉。
         gone = {k for k in gone if alias.get(k, k) == k}
         if price_view is None:
-            price_view = self._canon_prices(models, alias)
+            price_view = self._seed_channel_prices(self._canon_prices(models, alias), seen, alias)
         # 用户 m19842：不做折叠了，只把「所选区间里一次都没调用过」的模型藏起来。
         # 用户 m20332：一次都没产生 token、也没花钱的模型不算「在用」——账本里
         # 可能只留了它的空行（失败轮），图例和表格里不该冒出来。
@@ -6596,7 +6867,7 @@ class MultiDecisionPlugin(BasePlugin):
             for plugins in (days or {}).values():
                 for plugin, kinds_map in (plugins or {}).items():
                     pid = str(plugin or "").strip()
-                    if not pid or pid == "unknown":
+                    if not pid or pid == "unknown" or pid in usage_probe.TRANSPARENT_PLUGINS:
                         continue
                     bucket = kinds.setdefault(pid, set())
                     for kind in (kinds_map or {}):
@@ -6649,6 +6920,30 @@ class MultiDecisionPlugin(BasePlugin):
                 except OSError:
                     pass
 
+    def _ledger_call_keys(self, start: float) -> dict:
+        """本插件账本里已有调用的模型名与时间，用来给探针去重。
+
+        透明代理插件（kira_accelerator）的调用会同时被本插件账本和探针各记
+        一次；账本记的是请求结束、探针记的是请求开始，两边时间差几百毫秒到
+        几十秒，所以按「模型名 + 时间相近」比对，同一条只认账本那条，否则
+        价目表会把同一笔钱算两遍。
+        """
+        keys = {}
+        try:
+            rows = self.tracer.ledger_rows(start)
+        except Exception:
+            return keys
+        for row in rows or []:
+            try:
+                ts = int(float(row.get("ts") or 0.0))
+                name = str(row.get("model_name") or row.get("model") or "").strip()
+                if not name:
+                    continue
+                keys.setdefault(name, set()).add(ts)
+            except (TypeError, ValueError):
+                continue
+        return keys
+
     def _probe_model_stats(self, span: int) -> dict:
         """探针账本里这段时间的模型用量，摊成价目表能用的 {模型名: 统计}。
 
@@ -6666,8 +6961,10 @@ class MultiDecisionPlugin(BasePlugin):
                 return out
             end = time.time()
             start = end - max(1, int(span)) * 3600
+            ledger_keys = None
             for row in usage_probe.iter_records(start, end):
-                if str(row.get("plugin") or "unknown") == "unknown":
+                plugin = str(row.get("plugin") or "unknown").strip() or "unknown"
+                if plugin == "unknown":
                     continue
                 ref = str(row.get("model") or "").strip()
                 key = str(row.get("model_name") or "").strip() or ref
@@ -6680,6 +6977,18 @@ class MultiDecisionPlugin(BasePlugin):
                     ts = float(row.get("ts") or 0.0)
                 except (TypeError, ValueError):
                     ts = 0.0
+                # 透明代理只是把请求转给真正的调用方，不能作为归属插件。
+                # 没有 token 的调用不产生费用，也不进价目表；账本已经记过的
+                # 同一次调用直接跳过，避免和本插件自己的用量重复相加。
+                transparent = plugin in usage_probe.TRANSPARENT_PLUGINS
+                if transparent and inp <= 0 and outp <= 0:
+                    continue
+                if transparent:
+                    if ledger_keys is None:
+                        ledger_keys = self._ledger_call_keys(start)
+                    stamps = ledger_keys.get(key) or ()
+                    if any(abs(int(ts) - s) <= 30 for s in stamps):
+                        continue
                 stat = out.get(key)
                 if stat is None:
                     pid, mid = "", ""
@@ -6700,7 +7009,7 @@ class MultiDecisionPlugin(BasePlugin):
                 stat["output"] += outp
                 stat["cached"] += cached
                 stat["calls"] += 1
-                _pid = str(row.get("plugin") or "").strip()
+                _pid = "" if transparent else plugin
                 if _pid:
                     stat["plugins"][_pid] = int(stat["plugins"].get(_pid) or 0) + 1
                     _pu = stat["plugin_usage"].get(_pid)
@@ -6828,7 +7137,7 @@ class MultiDecisionPlugin(BasePlugin):
             for plugins in days.values():
                 for plugin, kinds in plugins.items():
                     for kind in kinds:
-                        if str(plugin) == "unknown":
+                        if str(plugin) == "unknown" or str(plugin) in usage_probe.TRANSPARENT_PLUGINS:
                             continue
                         keys.add((str(plugin), str(kind)))
             keys = sorted(keys)
@@ -6859,7 +7168,7 @@ class MultiDecisionPlugin(BasePlugin):
                     if day_ts is None or not (p_start <= day_ts < p_end):
                         continue
                     for plugin, kinds in plugins.items():
-                        if str(plugin) == "unknown":
+                        if str(plugin) == "unknown" or str(plugin) in usage_probe.TRANSPARENT_PLUGINS:
                             continue
                         for kind, bucket in kinds.items():
                             key = str(plugin) + "_" + str(kind)
@@ -8684,6 +8993,17 @@ class MultiDecisionPlugin(BasePlugin):
         return await asyncio.to_thread(self._requests_payload, sid, limit, "request",
                                        bool(light), bool(trim), evidence)
 
+    @_api("GET", "/records-head")
+    async def api_records_head(self, sid: str):
+        """记录指纹：只报快照文件数与最新修改时间，毫秒级。
+
+        用户 m3394 图2：记录页原来每 5 秒整轮拉一次正文与列表，新记录最坏要等 5 秒
+        多才出现。前端改成每秒问一次这里，指纹变了才去拉正文；这里只 scandir 一次
+        目录、不读文件，几十字节就能回。
+        """
+        sig = self.request_log.records_sig(sid) if self.request_log else (0, 0)
+        return {"ok": True, "count": int(sig[0]), "newest_ns": int(sig[1])}
+
     async def _session_key_of(self, sid: str) -> str:
         """插件里的 sid（gm:1145141974）→ 框架记忆用的 session_key（人格:gm:1145141974）。"""
         cache = getattr(self, "_sid_key_cache", None)
@@ -9916,8 +10236,15 @@ class MultiDecisionPlugin(BasePlugin):
         v4.75（用户 m02928）：老记录里 event_id 会串到一两个小时前那一轮上去（空闲巡检
         裁的那一刀还记着上一轮的 event_id），以前只认 id、不看时间，就把这刀硬塞给那一
         轮，它自己那根柱子反被当成重复的抹掉。现在 id 对得上还得时间挨着，否则退回按
-        时间就近归属（trim_owner_of，自带 180 秒上限）。
+        时间就近归属（trim_owner_of）。请求前裁切不认下一轮的 event_id，只按时间
+        找裁切前最后开始的一轮；两次请求之间可能隔很久，不受 180 秒上限限制。
         """
+        if (str(cut.get("trigger") or "") == "before_request"
+                and not cut.get("deferred")):
+            # v4.81（G18）：请求前裁切把下一轮的 event_id 记在日志里，但被裁掉的
+            # 是上一轮攒下的窗口；按 event_id 会认到裁完才开始的下一轮，橙标
+            # 和柱高就一起跑到短柱上。这里只按时间找裁切前最后开始的一轮。
+            return self._trim_owner_by_time(universe, cut)
         eid = str(cut.get("event_id") or "")
         if eid:
             try:
@@ -10875,6 +11202,132 @@ class MultiDecisionPlugin(BasePlugin):
             content=blob,
             media_type=mime,
             headers={"Cache-Control": "private, max-age=86400"},
+        )
+    # 用户 m24259（G21 / G22）：动图设置里的「效果预览」。素材不随插件分发，
+    # 点「下载示例」才从仓库拉到 plugin_data/<插件>/gif_preview/，每一槽都能换成
+    # 用户自己的图；拼图直接调 window/manager.py 的 _grid_jpeg，跟真实出图同一套参数，
+    # 预览和实发不会两套结果。
+    def _gif_preview(self):
+        store = getattr(self, "_gif_preview_store", None)
+        if store is not None:
+            return store
+        from pathlib import Path
+
+        from .state.gif_preview import GifPreview
+
+        try:
+            data_dir = Path(self.ctx.get_plugin_data_dir())
+        except Exception:
+            from core.utils.path_utils import get_data_path
+
+            data_dir = Path(str(get_data_path())) / "plugin_data" / PLUGIN_ID
+        store = GifPreview(data_dir)
+        self._gif_preview_store = store
+        return store
+
+    @_api("GET", "/gif-preview")
+    async def api_gif_preview(self):
+        """三槽状态：有没有图、是仓库那版还是用户换的、多少帧多大。"""
+        try:
+            return await asyncio.to_thread(self._gif_preview().status)
+        except Exception as exc:
+            logger.warning("[multi-decision] 读预览素材状态失败：%s", exc)
+            return {"ok": False, "detail": "读不出预览素材（%s）" % type(exc).__name__}
+
+    @_api("GET", "/gif-preview/counts")
+    async def api_gif_preview_counts(self):
+        """三槽 9 / 16 / 25 三档各能拼出多少格（用户 m08564：页面据此隐藏跟上一档一样的格子）。"""
+        try:
+            return await asyncio.to_thread(self._gif_preview().counts_all)
+        except Exception as exc:
+            logger.warning("[multi-decision] 读预览格数失败：%s", exc)
+            return {"ok": False, "detail": "读不出预览格数（%s）" % type(exc).__name__}
+
+    @_api("POST", "/gif-preview/download")
+    async def api_gif_preview_download(self, body: dict):
+        """去仓库把 3 张示例动图拉下来；一槽失败不影响别的槽。"""
+        try:
+            slots = (body or {}).get("slots")
+            out = await asyncio.to_thread(self._gif_preview().download, slots)
+            if not out.get("ok"):
+                logger.info("[multi-decision] 预览示例下载未全成功：%s", out.get("results"))
+            return out
+        except Exception as exc:
+            logger.warning("[multi-decision] 下载预览示例失败：%s", exc)
+            return {"ok": False, "detail": "下载失败（%s）" % type(exc).__name__}
+
+    @_api("POST", "/gif-preview/upload")
+    async def api_gif_preview_upload(self, body: dict):
+        """把用户自己选的图换到某一槽（GIF / WebP / PNG / JPEG 都行）。"""
+        from .state.gif_preview import decode_upload
+
+        try:
+            slot = int((body or {}).get("slot") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "槽位不对"}
+        blob, name = decode_upload(body)
+        if not blob:
+            return {"ok": False, "error": "没有收到图片数据"}
+        try:
+            out = await asyncio.to_thread(self._gif_preview().save_user, slot, blob, name)
+            if out.get("ok"):
+                logger.info("[multi-decision] 预览素材已替换：slot=%s %s 字节", slot, len(blob))
+            return out
+        except Exception as exc:
+            logger.warning("[multi-decision] 保存预览替换图失败：%s", exc)
+            return {"ok": False, "error": "保存失败（%s）" % type(exc).__name__}
+
+    @_api("POST", "/gif-preview/reset")
+    async def api_gif_preview_reset(self, body: dict):
+        """把某一槽恢复成仓库那版。"""
+        try:
+            slot = int((body or {}).get("slot") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "槽位不对"}
+        try:
+            return await asyncio.to_thread(self._gif_preview().reset, slot)
+        except Exception as exc:
+            return {"ok": False, "error": "恢复失败（%s）" % type(exc).__name__}
+
+    @_api("GET", "/gif-preview/image")
+    async def api_gif_preview_image(self, slot: int = 1, v: str = ""):
+        """吐左侧那张原图：动图要能动，所以原样返回，不转码。"""
+        from fastapi import Response
+
+        try:
+            blob, mime = await asyncio.to_thread(self._gif_preview().read, int(slot or 1))
+        except Exception as exc:
+            logger.warning("[multi-decision] 读预览原图失败：%s", exc)
+            return Response(status_code=404, content=b"")
+        if not blob:
+            return Response(status_code=404, content=b"")
+        # v 是页面带的时间戳：换了图 URL 就变，免得浏览器拿旧缓存。
+        return Response(content=blob, media_type=mime or "image/gif",
+                        headers={"Cache-Control": "no-store"})
+
+    @_api("GET", "/gif-preview/grid")
+    async def api_gif_preview_grid(self, slot: int = 1, want: int = 9,
+                                   tile: int = 256, quality: int = 90, v: str = ""):
+        """按页面当前档位现拼一张 9 / 16 / 25 格缩略图。"""
+        from fastapi import Response
+
+        got, err = await asyncio.to_thread(
+            self._gif_preview().grid,
+            int(slot or 1), int(want or 9), int(tile or 256), int(quality or 90),
+        )
+        if not got:
+            logger.debug("[multi-decision] 预览拼图没有结果：%s", err)
+            return Response(status_code=404, content=b"")
+        jpeg, cols, rows, k = got
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Grid-Cols": str(cols),
+                "X-Grid-Rows": str(rows),
+                "X-Grid-Frames": str(k),
+            },
         )
 
     # v4.49（用户 m25038 第 5 项）：新版 QQ 表情库（gitee 那套）在浏览器里直连会被

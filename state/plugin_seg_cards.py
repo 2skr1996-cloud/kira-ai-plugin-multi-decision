@@ -105,6 +105,14 @@ class PluginSegCards:
         mods = doc.get("modules")
         if not isinstance(mods, list):
             return doc
+        # 用户 m11246：输出格式拆成 format:struct 这类块以后，登记表曾把框架自己的提示词块
+        # 当成插件注入段，布局里于是多出一排「插件注入 · format:*」卡。它们不是插件段——
+        # 读的时候直接丢掉（只读迁移，不回写盘），登记表那边也不再收 format:* 名字。
+        cleaned = [m for m in mods
+                   if not (isinstance(m, dict) and str(m.get("type") or "") == "plugin_seg"
+                           and str(m.get("key") or "").startswith("format:"))]
+        dropped = len(cleaned) != len(mods)
+        mods = cleaned
         reg = self.registry()
         if reg is None:
             return doc
@@ -119,7 +127,7 @@ class PluginSegCards:
         except Exception:
             logger.exception("[multi-decision] 取插件注入段清单失败，布局按原样")
             return doc
-        if not wanted:
+        if not wanted and not dropped:
             return doc
         locs = dict(wanted)
         # 已有卡：注入位置跟着清单走（插件改了实现时卡片要跟着换），其余字段一律不动。
@@ -140,7 +148,7 @@ class PluginSegCards:
         have = {str(m.get("key") or "") for m in mods
                 if isinstance(m, dict) and str(m.get("type") or "") == "plugin_seg"}
         missing = [(n, loc) for n, loc in wanted if n not in have]
-        if not missing and rest == mods:
+        if not missing and rest == mods and not dropped:
             return doc
         out = dict(doc)
         used = {str(m.get("id") or "") for m in rest if isinstance(m, dict)}

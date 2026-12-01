@@ -124,7 +124,16 @@ class ProviderBindings:
             if not name:
                 continue
             row = self._models.get(name)
-            if isinstance(row, dict) and row.get("label"):
+            if not isinstance(row, dict):
+                continue
+            row_pid = _clean_key(row.get("provider_id"))
+            if row_pid:
+                # 用户 m17729：同名新渠道会把模型名的绑定改成新渠道名；只要旧 pid
+                # 还在，就以 providers 里记的渠道名为准，旧记录不能被新渠道顶掉。
+                known = self._providers.get(row_pid)
+                if isinstance(known, dict) and known.get("label"):
+                    return str(known["label"])
+            if row.get("label"):
                 return str(row["label"])
         return ""
 
@@ -159,12 +168,24 @@ class ProviderBindings:
             if not name or name in _SKIP_KEYS:
                 continue
             cur = self._models.get(name) or {}
+            cur_pid = _clean_key(cur.get("provider_id"))
+            cur_label = _clean_label(cur.get("label"))
+            # 用户 m17729：模型名绑定第一次认出来就固定。按模型名兜底解析时拿不到
+            # pid，旧渠道删掉、新渠道用同名模型，不能把旧 pid 的绑定改成新渠道名。
+            # 只有同一个 pid 改名/补名，或旧行只有名字且同名，才允许更新。
+            if cur_label:
+                if not pid:
+                    continue
+                if cur_pid and cur_pid != pid:
+                    continue
+                if not cur_pid and cur_label != label:
+                    continue
             row = {
                 "label": label,
                 "first_seen": float(cur.get("first_seen") or now),
                 "updated": now,
             }
-            pid_of = pid or _clean_key(cur.get("provider_id"))
+            pid_of = pid or cur_pid
             if pid_of:
                 row["provider_id"] = pid_of
             if cur.get("label") == label and cur.get("provider_id", "") == row.get("provider_id", ""):

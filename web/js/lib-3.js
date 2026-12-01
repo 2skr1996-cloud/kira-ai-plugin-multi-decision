@@ -17,13 +17,12 @@
   }
   function fileHtml(f){
     if(!f || !f.name) return "";
-    var pt = String(f.path || "");
     var ext = fileExt(f.name);
     var ic = FILE_ICON[ext] || (String(f.kind || "").indexOf("archive") >= 0 ? "🗜" : "📄");
     var size = fmtSize(f.size);
     // v4.22（用户 m21783）：文件消息画成 QQ 那样的文件卡——图标 + 文件名 + 大小。
-    // 路径只在 title 里留着，正文里不再露一长串。
-    return "<div class='fcard' title='" + esc(pt ? f.name + " · " + pt : f.name) + "'>" +
+    // 路径不露在正文，也不挂悬停。
+    return "<div class='fcard'>" +
            "<span class='fico' aria-hidden='true'>" + esc(ic) + "</span>" +
            "<span class='fmain'><span class='fname'>" + esc(f.name) + "</span>" +
            (size ? "<span class='fsub'>" + esc(size) + "</span>" : "") +
@@ -73,7 +72,7 @@
       var p = obj.path || "", direct = obj.url || "";
       // 用户 m02993 图11：缺失占位没有 path，先判 missing 再判空，否则占位被吞。
       if(obj.missing){
-        out += "<span class='thumb bad' title='这张图没留下来：框架清理掉了，插件里也没有副本'></span>";
+        out += "<span class='thumb bad'></span>";
         return;
       }
       if(!p && !direct) return;
@@ -81,7 +80,7 @@
       // 用户 m03343 第 2 条：点图就地弹大图（data-img），不再 href 开新标签页；
       // data-imgt 给弹层做 title，也方便排查是哪张。
       out += "<span class='thumb' role='button' tabindex='0' data-img='" + esc(url) + "' data-imgt='" + esc(p || direct) + "'" +
-             " title='" + esc(p || direct) + "'>" +
+             "'>" +
              // decoding=async（用户 m11091 第 8 条）：原图动辄一两千像素，同步解码会
              // 卡在滚动那一帧上；交给浏览器在后台线程解
              "<img loading='lazy' decoding='async' data-src='" + esc(url) + "' src='" + esc(url) +
@@ -379,7 +378,7 @@
     var foot = TW_LOGO + " X（推特）" + (d.when ? " · " + esc(d.when) : "") +
                (stats.length ? " · " + esc(stats.join(" ")) : "");
     return "<a class='qcard tw' href='" + esc(d.url || ("https://x.com/i/status/" + d.id)) + "'" +
-           " target='_blank' rel='noopener noreferrer' title='" + esc(name + " · X") + "'>" +
+           " target='_blank' rel='noopener noreferrer'>" +
            "<span class='tw-hd'>" +
            (av ? "<img class='tw-av' loading='lazy' referrerpolicy='no-referrer' src='" + esc(av) +
                  "' alt='' onerror=\"this.remove()\">"
@@ -537,7 +536,7 @@
     return "<a class='qcard gh'" + (o.fill ? " data-gh='" + esc(o.href) + "'" : "") +
       (o.pre ? " data-gh-t='" + esc(o.pre) + "'" : "") +
       " href='" + esc(o.href) + "' target='_blank' rel='noopener noreferrer'" +
-      " title='" + esc((o.pre || o.title) + " · GitHub") + "'>" + head + foot + "</a>";
+      ">" + head + foot + "</a>";
   }
   function ghFromUrl(p, href, preTitle){
     return ghCard({ href: href, title: preTitle || ghLocalTitle(p), desc: ghLocalDesc(p),
@@ -731,7 +730,7 @@
     t = t.replace(/`([^`\n]{1,220}?)`/g, function(_, x){ return keep("<code class='ic'>" + esc(x) + "</code>"); });
     return richText(t).replace(/\u0000QB(\d+)\u0000/g, function(_, i){ return stash[+i]; });
   }
-  function botCardHtml(m, idx, mode, ts, extra, grp){
+  function botCardHtml(m, idx, mode, ts, extra, grp, tailExtra){
     var raw = String((mode === "mixed" ? rawOf(m) : m.text) || "");
     // 图片地址必须趁原文还没洗之前抠出来：tidyBody 会把 ![img …](url) 换成「[图片]」，
     // 链接一丢就点不开了
@@ -770,22 +769,22 @@
     var ats = (meta.at || []).map(function(a){
       return "<span class='k at'>@" + esc(a) + "</span>";
     }).join("");
-    var chip = bodyText ? "<span class='chb count'>" + visLen(bodyText) + " 字</span>" : "";
+    var chip = (bodyText ? "<span class='chb count'>" + visLen(bodyText) + " 字</span>" : "") + (tailExtra || "");
     var hd = "";
     if(!grp){
       hd = "<span class='rq bot'>bot</span>" + (extra || "") + ats;
       hd += "<span class='k nm'>" + (dispNameHtml(meta.name, meta.gnick) || "机器人") + "</span>";
       if(meta.you) hd += "<span class='k you'>@你</span>";
-      if(meta.ts) hd += "<span class='k weak' title='" + esc(meta.ts) + "'>" + esc(shortTs(meta.ts)) + "</span>";
+      if(meta.ts) hd += "<span class='k weak'>" + esc(shortTs(meta.ts)) + "</span>";
       hd += "<span class='grow'></span>";
-      if(meta.mid) hd += "<span class='id' title='" + esc(meta.mid) + "'>#" + esc(meta.mid.slice(0, 8)) + "</span>";
+      if(meta.mid) hd += "<span class='id'>#" + esc(meta.mid.slice(0, 8)) + "</span>";
     }
     function botThumbs(list){
       var inner = list.map(function(u){
         var url = safeWebUrl(u);
         if(!url) return "";
         return "<span class='thumb' role='button' tabindex='0' data-img='" + esc(url) + "'" +
-               " data-imgt='机器人消息配图' title='点开看大图'>" +
+               " data-imgt='机器人消息配图'>" +
                "<img loading='lazy' decoding='async' src='" + esc(url) + "' alt='图片'" +
                " onerror=\"this.parentNode.classList.add('bad');this.parentNode.removeChild(this);\"></span>";
       }).join("");
@@ -812,6 +811,9 @@
       bd += h;
     });
     if(!bd) bd = bodyHtml("", pics.length ? null : "(空)", 0, "bot-txt");
+    // 被拉黑 / 跳过这类消息的标签必须落在卡片里；正文为空或最后一段是图时，
+    // QQMD_TAIL 没地方可插，补一个卡内小尾巴（用户 m10535）。
+    if(tailExtra && bd.indexOf(tailExtra) < 0) bd += "<div class='mc-tail'>" + tailExtra + "</div>";
     if(grp){
       if(ats) bd = "<div class='segh'>" + ats + "</div>" + bd;
       return "<div class='mc user botcard'><div class='mc-hd'>" +
@@ -907,7 +909,7 @@
     m = Object.assign({}, m, { chars: displayCharCount(m, preMeta), media: ownerDisplay.own });
     if(role === "user"){
       // 用户 m11091 第 3 条：官方机器人的 markdown 消息整条折成一张机器人卡片
-      if(isBotMarkdown(raw)) return botCardHtml(m, idx, mode, ts, ex, grp);
+      if(isBotMarkdown(raw)) return botCardHtml(m, idx, mode, ts, ex, grp, tailExtra);
       // preMeta：外面已经把一条消息拆成多张卡时，直接用拆好的那段元数据
       var parts = preMeta ? [{ meta: preMeta, body: raw }]
                           : splitMetaAll(tidyBody(raw));
@@ -952,14 +954,14 @@
                 (names.length > 4 ? " 等 " + names.length + " 人" : "") + "</span>";
         }
       } else {
-        if(p.meta.ts) h2 += "<span class='k' title='" + esc(p.meta.ts) + "'>" + esc(shortTs(p.meta.ts)) + "</span>";
+        if(p.meta.ts) h2 += "<span class='k'>" + esc(shortTs(p.meta.ts)) + "</span>";
         var pn = dispNameHtml(p.meta.name, p.meta.gnick);
         if(pn) h2 += "<span class='k'>" + pn + "</span>";
         if(p.meta.you) h2 += "<span class='k you'>@你</span>";
       }
       if(m.chars) h2 += "<span class='k weak'>" + m.chars + " 字</span>";
       h2 += "<span class='grow'></span>";
-      if(p.meta.mid) h2 += "<span class='id' title='" + esc(p.meta.mid) + "'>#" + esc(p.meta.mid.slice(0, 8)) + "</span>";
+      if(p.meta.mid) h2 += "<span class='id'>#" + esc(p.meta.mid.slice(0, 8)) + "</span>";
       }
       var bd2;
       // 字数做成紧贴正文末尾的小气泡（用户 m31639）
@@ -1042,7 +1044,7 @@
         bd2 = "";
         parts.forEach(function(q, qi){
           var lab = "";
-          if(q.meta.ts) lab += "<span class='k' title='" + esc(q.meta.ts) + "'>" + esc(shortTs(q.meta.ts)) + "</span>";
+          if(q.meta.ts) lab += "<span class='k'>" + esc(shortTs(q.meta.ts)) + "</span>";
           var qn = dispNameHtml(q.meta.name, q.meta.gnick);
           if(qn) lab += "<span class='k'>" + qn + "</span>";
           if(q.meta.you) lab += "<span class='k you'>@你</span>";
@@ -1173,7 +1175,7 @@
     var h4 = "<span class='rq " + esc(role) + "'>" + esc(role) + "</span>" +
              (m.name ? "<span class='tname'>" + esc(m.name) + "</span>" : "") + ex +
              (failed ? "<span class='k bad'>失败</span>" : "") + jk +
-             (m.tool_call_id ? "<span class='id' title='" + esc(m.tool_call_id) + "'>" + esc(shortId(m.tool_call_id)) + "</span>" : "") +
+             (m.tool_call_id ? "<span class='id'>" + esc(shortId(m.tool_call_id)) + "</span>" : "") +
              (m.chars ? "<span class='k weak'>" + m.chars + " 字</span>" : "") + "<span class='grow'></span>";
     // system 段（动态段、系统提示词）原来当纯文本铺，标题、列表、粗体都不渲染
     // （用户 m33400 图4：「## 核心记忆 (Core Memory)」原样躺着）。这里走 mdLite。
@@ -1255,9 +1257,8 @@
     var oldFace = n <= 211;
     var fb1 = oldFace ? ("https://qzonestyle.gtimg.cn/qzone/em/e" + (n + 100) + ".gif") : "";
     var fb2 = oldFace ? ("https://qzonestyle.gtimg.cn/qzone/em/e" + n + ".gif") : "";
-    return "<span class='emoji'><img class='em-img' loading='lazy' alt='" + label + "' title='QQ 表情 " + n +
-           (name ? " · " + esc(name) : "") +
-           "' src='" + NEW_SRC + "' data-fb='" + fb1 + "' data-fb2='" + fb2 + "'" +
+    return "<span class='emoji'><img class='em-img' loading='lazy' alt='" + label + "'" +
+           " src='" + NEW_SRC + "' data-fb='" + fb1 + "' data-fb2='" + fb2 + "'" +
            " onerror=\"var f=this.dataset;if(!f.tried1&&f.fb){f.tried1='1';this.src=f.fb;}else if(!f.tried2&&f.fb2){f.tried2='1';this.src=f.fb2;}else{this.parentNode.classList.add('miss');}\"" +
            " onload=\"this.parentNode.classList.remove('miss')\">" +
            "<span class='em-txt'>[" + label + "]</span></span>";
@@ -1419,7 +1420,7 @@
     return n > 0 ? head.replace("工具 ×\u0001", "工具 ×" + n)
                  : head.replace("<span class='chb'>工具 ×\u0001</span>", "");
   }
-  function grpHeadHtml(role, who, uid, you, note, tools, forcedBlk, gnick){
+  function grpHeadHtml(role, who, uid, you, note, tools, forcedBlk, gnick, openKey){
     // 用户本轮（G3）：组头显示「昵称 · 群昵称」；who 本身仍是纯昵称（分组键、拉黑名单都用它）。
     // 用户 m03205：群昵称单独上色（.gnick），跟昵称区分开；who 仍是纯昵称。
     // 用户 m15963 第 2 条：私聊消息宿主不给昵称（messages.sender_name 是空串），
@@ -1437,10 +1438,12 @@
     // 用户 m16754：快照里那条拉黑消息按「当时被拉黑」画，不看现在的名单——
     // 事后解黑了，历史记录也不该变回普通消息。
     if(role === "user" && uid && (UBLK_ON || forcedBlk)){
+      // 用户 m10867：折叠状态按「组」存，同一 QQ 号前后两组各折各的。
+      var bkey = openKey || uid;
       blkChip = (forcedBlk || UBLK[uid])
         ? ("<span class='gh-blk on'>已拉黑</span>" +
-           "<button type='button' class='gh-exp' data-blk-exp='" + esc(uid) + "'>" +
-           (UBLK_OPEN[uid] ? "折叠" : "展开") + "</button>")
+           "<button type='button' class='gh-exp' data-blk-exp='" + esc(bkey) + "'>" +
+           (UBLK_OPEN[bkey] ? "折叠" : "展开") + "</button>")
         : ("<button type='button' class='gh-blk' data-blk-uid='" + esc(uid) +
            "' data-blk-name='" + esc(who || "") + "'>拉黑</button>");
     }
@@ -1488,8 +1491,8 @@
   // 段名右边那个可点标签：写的是当前档位，点一下换到另一档（app.js 的 segStyleClick 接）。
   function segStylePill(){
     return segStylePref() === "alife"
-      ? "<span class='chb segpill' data-segstyle='alife' title='Alife 记忆段专属排版；点一下退回通用美化，方便对比别的插件'>联动美化</span>"
-      : "<span class='chb segpill off' data-segstyle='generic' title='通用排版；点一下换回 Alife 联动美化'>通用美化</span>";
+      ? "<span class='chb segpill' data-segstyle='alife'>联动美化</span>"
+      : "<span class='chb segpill off' data-segstyle='generic'>通用美化</span>";
   }
 
   // 行内标记：**粗体** 与 `代码`。先转义再替换，用户文本里的尖括号不会被当成标签。
@@ -1554,7 +1557,7 @@
   // 认不出结构（事实 + 记忆少于 2 条）就返回空串，调用方退回通用美化。
   var SEG_ALIFE_KIND = {
     ev: "事件", pf: "偏好", pr: "关系", rs: "资源", re: "关系",
-    fa: "事实", co: "结论"
+    fa: "事实", co: "结论", sf: "自我"
   };
   // 用户 m15963 第 3 条：专属美化还不够。首行 `【记忆·全局】会话｜k=名|名、k=名…` 以前原样铺
   // 四行，事实行的 uid 也不翻名字，fa/co 两种类型认不出来被甩到卡片最底下。这里把名单折成
@@ -1597,14 +1600,79 @@
     var mt = t.match(/^\[(\d{1,2}:\d{2})\]\s*/);
     if(mt) t = t.slice(mt[0].length);
     t = t.replace(/\[message_id:[^\]]*\]\s*/g, "");
-    var um = t.match(/\[user_nickname:\s*([^,\]]+)(?:,\s*user_id:\s*[^\]]*)?\]\s*/);
+    // 用户 m30814 第 3 条：上游存的群聊原始包带 group_nickname，旧写法只认紧跟着 user_id 的那种，
+    // 群名片那一截会留在正文里；这里把 user_nickname 之后到 ] 的其它字段一并当元信息去掉。
+    var um = t.match(/\[user_nickname:\s*([^,\]]+)[^\]]*\]\s*/);
     if(um){ nm = String(um[1]).trim(); t = t.replace(um[0], ""); }
     if(/\[@[^\]]*\]/.test(t)){ at = true; t = t.replace(/\[@[^\]]*\]\s*/g, ""); }
     t = t.replace(/^[｜|]\s*/, "").replace(/\s+/g, " ").trim();
     return {text: t, name: nm, at: at};
   }
+  // 用户 m30814 第 3 条：上游记忆插件会把原始消息包（{"role":"user","content":…}）
+  // 整串当摘要存下来，记录页直接渲染就成了「没脱壳」的 JSON。这里只在展示层解包，
+  // 不动存储：认 role=user/assistant 的消息包，content 是字符串直接取，是数组只拼
+  // type=text 的 text；解出来还是消息包就再解一层；解析失败、非消息包都原样返回。
+  function segAlifePkg(v){
+    var n = 0;
+    while(n < 3){
+      if(v && typeof v === "object" && !Array.isArray(v)) return v;
+      if(typeof v !== "string") return null;
+      var s = v.trim();
+      if(s.charAt(0) !== "{") return null;
+      try{ v = JSON.parse(s); }catch(e){ return null; }
+      n++;
+    }
+    return null;
+  }
+  function segAlifeIsMsg(o){
+    return !!o && (o.role === "user" || o.role === "assistant");
+  }
+  function segAlifeContent(c){
+    if(typeof c === "string") return c;
+    if(!Array.isArray(c)) return null;
+    var out = [];
+    c.forEach(function(p){
+      if(p && typeof p === "object" && p.type === "text" && typeof p.text === "string") out.push(p.text);
+    });
+    if(!out.length) return null;
+    return out.join("\n");
+  }
+  function segAlifeUnpack(v){
+    var pkg = segAlifePkg(v), tools = [], txt = null, n = 0;
+    while(segAlifeIsMsg(pkg) && n < 4){
+      var body = segAlifeContent(pkg.content);
+      if(body == null) return null;
+      (Array.isArray(pkg.tool_calls) ? pkg.tool_calls : []).forEach(function(c){
+        var name = c && c.function && c.function.name;
+        if(name) tools.push(String(name));
+      });
+      txt = body;
+      pkg = segAlifePkg(body);
+      n++;
+    }
+    return txt == null ? null : {text: txt, tools: tools};
+  }
+  function segAlifeUnwrap(v){
+    var u = segAlifeUnpack(v);
+    if(u) return u.text;
+    if(typeof v === "string") return v;
+    return v == null ? "" : JSON.stringify(v);
+  }
+  function segAlifeBody(s){
+    var raw = String(s == null ? "" : s);
+    var u = segAlifeUnpack(s);
+    // 普通文本解不出消息包就原样还回去，不额外压缩空白、不动封装。
+    if(!u || (!u.text && !u.tools.length)) return raw;
+    return segAlifeMsgMeta(u.text).text;
+  }
   function segAlifeRecent(body){
     var s = String(body == null ? "" : body).trim();
+    // 用户 m30814 第 3 条：最近记录里也可能是上游原始消息包，先整包解一层再走原有处理。
+    var pkg = segAlifeUnpack(s);
+    if(pkg){
+      var pmeta = segAlifeMsgMeta(String(pkg.text).replace(/<\/?text>/g, ""));
+      if(pmeta.text || pkg.tools.length) return {text: pmeta.text, tools: pkg.tools, name: pmeta.name, at: pmeta.at};
+    }
     if(s.charAt(0) !== "{") return {text: s, tools: []};
     var v = null;
     try{ v = JSON.parse(s); }catch(e){ v = null; }
@@ -1612,6 +1680,13 @@
       // 长正文会被上游截断成「…」，整串解析不了，退回正则抽 content 与工具名。
       var cm = s.match(/"content"\s*:\s*"((?:[^"\\]|\\.)*)/);
       var t2 = cm ? cm[1] : "";
+      // 用户 m30814 第 3 条：content 是数组时上面抽不到；被上游截断的数组整串又解析不了，
+      // 这里只认 type=text 的 part，拼起来当正文，拼不出内容就仍然原样显示。
+      if(!cm && /"content"\s*:\s*\[/.test(s)){
+        var parts = [], re2 = /"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"/g, mm2;
+        while((mm2 = re2.exec(s))) parts.push(mm2[1]);
+        if(parts.length) t2 = parts.join(" ");
+      }
       t2 = t2.replace(/\\n/g, " ").replace(/\\"/g, "\"").replace(/<\/?text>/g, "").replace(/\s+/g, " ").trim();
       var tl = [], re = /"name"\s*:\s*"([^"]+)"/g, mm;
       while((mm = re.exec(s))) tl.push(mm[1]);
@@ -1658,7 +1733,7 @@
       var mm = s.match(/^(\d{1,3})\|([^|]*)\|([^|]*)\|([^|]*)\|(.+)$/);
       if(mm){ mems.push({tag: mm[2].trim(), ts: mm[3].trim(), body: mm[5].trim()}); return; }
       // 事实行：<uid> <类型> <正文> [★N] [>关系链] <日期>
-      var fm = s.match(/^([A-Za-z0-9_\-]{2,})\s+(ev|pf|pr|rs|re|fa|co)\s+(.+)$/);
+      var fm = s.match(/^([A-Za-z0-9_\-]{2,})\s+(ev|pf|pr|rs|re|fa|co|sf)\s+(.+)$/);
       if(fm){
         var body = fm[3], star = "", ts = "", chain = "";
         var dm = body.match(/\s(\d{2}-\d{2}(?:~\d{2}-\d{2})?)\s*$/);
@@ -1681,10 +1756,10 @@
       // 最近记录：- MM-DD HH:MM U|A <uid>｜内容　来自 <别名>
       if(/^[-*]\s+/.test(s)){
         var r = s.replace(/^[-*]\s+/, "");
-        var rm = r.match(/^(\d{2}-\d{2})\s+(\d{2}:\d{2})\s+([UA])\s*(\d+)?\s*[｜|]\s*([\s\S]*)$/);
+        var rm = r.match(/^(\d{2}-\d{2})\s+(\d{2}:\d{2})\s+([UA])\s*(.*?)\s*[｜|]\s*([\s\S]*)$/);
         if(rm){
           var content = rm[5], from = "";
-          var f2 = content.match(/^([\s\S]*?)\s*来自\s*(\S+)\s*$/);
+          var f2 = content.match(/^([\s\S]*?)\s*来自\s*(.+?)\s*$/);
           if(f2){ content = f2[1]; from = f2[2]; }
           recents.push({date: rm[1], time: rm[2], role: rm[3], uid: rm[4],
                         body: content.trim(), from: from});
@@ -1702,29 +1777,28 @@
     var sess = (alias && alias.session) ? alias.session : scopeSession;
     var h = "<div class='segbox segalife'>";
     // 用户 m19461 图2：顶上原来是「作用域 + 三项计数 + 一大段空白 + 会话串」挤在一行，
-    // 屏幕一宽会话串就甩到最右边、层级也糊。现在拆成两行、全部靠左：
-    // 第一行作用域与会话（这一段是谁的），第二行三项计数（这一段有多少）。
+    // 屏幕一宽会话串就甩到最右边、层级也糊。现在全部靠左，不再拉满整行。
+    // 用户 m29202：统计跟着「记忆·全局」排在同一行；卡头已经写了字数，这里不再重复。
     h += "<div class='segalife-top'>" +
          "<div class='segalife-head'>" +
          (scopeName ? "<span class='segalife-scopebadge'>" + esc(scopeName) + "</span>" : "") +
-         (sess ? "<span class='segalife-sess' title='" + esc(sess) + "'>" + esc(sess) + "</span>" : "") +
-         "</div>" +
          "<div class='segalife-metrics'>" +
          "<span class='segalife-metric'><b>" + mems.length + "</b> 条记忆</span>" +
          "<span class='segalife-metric'><b>" + facts.length + "</b> 条事实</span>" +
-         "<span class='segalife-metric'><b>" + text.length + "</b> 字</span>" +
+         "</div>" +
+        (sess ? "<span class='segalife-sess'>" + esc(sess) + "</span>" : "") +
          "</div>" +
          "</div>";
     if(alias && alias.list.length){
-      h += "<details class='segalife-alias'><summary class='segalife-aliassum'>" +
+      h += "<div class='segalife-alias'><div class='segalife-aliashead'>" +
            "<span class='segalife-aliaslabel'>名单</span>" +
            "<span class='segalife-aliasnum'>" + alias.list.length + " 个</span>" +
-           "</summary><div class='segalife-aliasgrid'>" +
+           "</div><div class='segalife-aliasgrid'>" +
            alias.list.map(function(a){
              return "<span class='segalife-aliasrow'><span class='segalife-aliasid'>" +
                     esc(a.key) + "</span><span class='segalife-aliasnm'>" + esc(segAlifeName(amap, a.key)) + "</span></span>";
            }).join("") +
-           "</div></details>";
+           "</div></div>";
     }
     // 会话= 跟名单里的会话串一样就是重复，只在不一样时单独画一行。
     if(scopeSession && scopeSession !== sess){
@@ -1733,20 +1807,23 @@
     scopes.forEach(function(s){ h += "<div class='segalife-scope'>" + esc(s) + "</div>"; });
     if(mems.length){
       h += "<div class='segalife-sec'>记忆<span class='k'>" + mems.length + "</span></div>";
+      h += "<div class='segalife-list'>";
       mems.forEach(function(it){
         h += "<div class='segalife-item'>" +
              "<span class='segalife-lead'><span class='segalife-tag'>" + esc(it.tag || "记忆") + "</span></span>" +
-             "<span class='segalife-body'>" + segInline(it.body) + "</span>" +
+             "<span class='segalife-body'>" + segInline(segAlifeBody(it.body)) + "</span>" +
              (it.ts ? "<span class='segalife-ts'>" + esc(it.ts) + "</span>" : "") +
              "</div>";
       });
+      h += "</div>";
     }
     if(facts.length){
       h += "<div class='segalife-sec'>事实<span class='k'>" + facts.length + "</span></div>";
+      h += "<div class='segalife-list'>";
       facts.forEach(function(it){
         h += "<div class='segalife-item fact'>" +
              "<span class='segalife-lead'>" +
-             "<span class='segalife-tag' title='" + esc(it.uid) + "'>" + esc(segAlifeName(amap, it.uid)) + "</span>" +
+             "<span class='segalife-tag'>" + esc(segAlifeName(amap, it.uid)) + "</span>" +
              "<span class='segalife-kind k-" + esc(it.kind) + "'>" + esc(SEG_ALIFE_KIND[it.kind] || it.kind) + "</span>" +
              "</span>" +
              "<span class='segalife-body'>" + segInline(it.body) + "</span>" +
@@ -1755,24 +1832,36 @@
              (it.ts ? "<span class='segalife-ts'>" + esc(it.ts) + "</span>" : "") +
              "</div>";
       });
+      h += "</div>";
     }
     if(recents.length){
-      h += "<div class='segalife-sec'>最近<span class='k'>" + recents.length + "</span></div>";
+      var recRows = [], recIndex = {};
       recents.forEach(function(it){
         var rb = segAlifeRecent(it.body);
+        var dk = [it.date, it.time, it.role, it.from, rb.text, (rb.tools || []).join(",")].join("|");
+        var row = recIndex[dk];
+        if(row){ row.n++; return; }
+        row = {it: it, rb: rb, n: 1};
+        recIndex[dk] = row;
+        recRows.push(row);
+      });
+      h += "<div class='segalife-sec'>最近<span class='k'>" + recents.length + "</span></div>";
+      recRows.forEach(function(row){
+        var it = row.it, rb = row.rb;
         var body = segInline(rb.text) + segAlifeTools(rb.tools) +
                    (rb.at ? "<span class='segalife-rat'>@你</span>" : "");
+        var dup = row.n > 1 ? "<span class='segalife-rdup'>×" + row.n + "</span>" : "";
         if(!it.date){
-          h += "<div class='segalife-recent'><div class='segalife-rbody'>" + body + "</div></div>";
+          h += "<div class='segalife-recent'><div class='segalife-rbody'>" + body + dup + "</div></div>";
           return;
         }
-        var nm = it.from ? segAlifeName(amap, it.from) : "";
-        if(!nm && rb.name) nm = rb.name;
+        var nm = rb.name || (it.from ? segAlifeName(amap, it.from) : "");
         h += "<div class='segalife-recent'>" +
              "<div class='segalife-rhead'>" +
              "<span class='segalife-rt'>" + esc(it.date + " " + it.time) + "</span>" +
              "<span class='segalife-rrole " + (it.role === "A" ? "a" : "u") + "'>" + esc(it.role) + "</span>" +
              (nm ? "<span class='segalife-rname'>" + esc(nm) + "</span>" : "") +
+             dup +
              "</div>" +
              "<div class='segalife-rbody'>" + body + "</div>" +
              "</div>";
@@ -1784,7 +1873,7 @@
       var nm = String(s).match(/^[（(]\s*另有\s*(\d+)\s*条未展示/);
       if(nm){
         // 用户 m19461 图2：尾部从「一条通栏虚线」改成居左的小胶囊，跟上面的条目分开
-        h += "<div class='segalife-foot' title='这一段还有 " + esc(nm[1]) + " 条没塞进本轮'>" +
+        h += "<div class='segalife-foot'>" +
              "<span class='segalife-footmark'>\u22ef</span>" +
              "<span class='segalife-foottxt'>还有 <b>" + esc(nm[1]) + "</b> 条未展示</span></div>";
         return;
@@ -1947,9 +2036,57 @@
     var a = norm(head), b = norm(label);
     return !!a && !!b && a === b;
   }
+  // 用户 task-10 第 6 条：同一条动态段在回复记录里跟着 system_relocated 走，按「## 标题」
+  // 切成几张卡；决策记录里动态段是当注入段塞进 user_prompt_parts 的，injRows 给不出 head，
+  // 于是只剩一张卡、卡头标题退化成段名「dynamic_tail」。这里用和 relocParts 一样的切法补
+  // 一次，两边的卡头就都是「N · 动态段 格式强化（Format）」。
+  // 老模板没有「## 标题」、只以「【格式强化】」起头时，把那一行提到卡头，正文里不再重复。
+  function segDynParts(text){
+    var raw = String(text == null ? "" : text);
+    var parts = [], cur = null;
+    raw.split(/\r?\n/).forEach(function(ln){
+      var hm = ln.match(/^\s{0,3}##\s+(.+?)\s*$/);
+      if(hm){
+        if(cur) parts.push(cur);
+        cur = {head: hm[1], lines: []};
+        return;
+      }
+      if(!cur) cur = {head: "", lines: []};
+      cur.lines.push(ln);
+    });
+    if(cur) parts.push(cur);
+    if(!parts.length) return [];
+    if(parts.length === 1 && !parts[0].head){
+      var box = parts[0].lines.slice(), k = 0;
+      while(k < box.length && !String(box[k]).trim()) k++;
+      var bm = (k < box.length) ? String(box[k]).match(/^\s*【(.+?)】\s*$/) : null;
+      if(!bm) return [];
+      var rest = box.slice(k + 1).join("\n").replace(/^\s*\n+/, "").replace(/\s+$/, "");
+      return rest ? [{head: bm[1], text: rest, name: bm[1]}] : [];
+    }
+    return parts.map(function(p, i){
+      var body = p.lines.join("\n").replace(/^\s*\n+/, "").replace(/\s+$/, "");
+      return {head: p.head, text: body, name: p.head || ("part" + (i + 1))};
+    }).filter(function(p){ return !!p.text || !!p.head; });
+  }
   function segCardHtml(m, idx, mode, ts, grp, tail){
     var name = String(m.seg || "");
-    // 用户 m11094 第 1 条：宿主把动态段挪到本轮末尾时也占一个 part（dynamic_tail），
+    // 用户 task-10 第 6 条：动态段还没拆过（没有卡头标题）时，先按「## 标题」拆成几张卡再画。
+    // 子卡都带标题，不会再进来拆第二遍；外层已经有 mgrp seg 包着，这里只把卡并排放。
+    if(name === "dynamic_tail" && !String(m.head || "").trim()){
+      var dynParts = segDynParts(m.raw == null ? m.text : m.raw);
+      if(dynParts.length){
+        var dynBase = (idx === "" || idx === null || idx === undefined) ? null : Number(idx);
+        var dynHtml = "";
+        dynParts.forEach(function(p, i){
+          dynHtml += segCardHtml({seg: "dynamic_tail", segname: p.name, head: p.head,
+                                  text: p.text, raw: p.text, chars: p.text.length,
+                                  dynNote: (i === dynParts.length - 1)},
+                                 dynBase === null ? "" : (dynBase + i), mode === "mixed" ? "raw" : mode, ts, grp, tail);
+        });
+        return dynHtml;
+      }
+    }
     // 它不是插件注入，别跟着写「插件注入」。
     var isDyn = name === "dynamic_tail";
     // 用户 m12780 第 ② 条：动态段是几个段拼起来的（dynamic_tail · memory · time），
@@ -1975,7 +2112,7 @@
                  ((isDyn || label === head || segKeyRedundant(head, label)) ? "" : "<span class='chb segkey'>" + esc(label) + "</span>")
                : "<span class='segname'>" + esc(label) + "</span>") +
              (name === "alife_memory" ? segStylePill() : "") +
-             "<span class='k'>" + raw.length + " 字</span><span class='grow'></span>" +
+             "<span class='k'>" + raw.length + " 字</span>" +
              (mode === "raw" ? "<span>原文</span>"
                : (m.dynNote === false ? "" : "<span class='k weak'>" + (isDyn ? "宿主挪到本轮末尾的动态段" : "别的插件塞进本轮消息") + "</span>"));
     var body = (mode === "raw")
@@ -2097,6 +2234,20 @@
     return isBot ? h : h.replace(/^<div class='mc /, "<div class='mc pend ");
   }
 
+  // 用户 task-10 第 8 条：没进上下文的内容默认折叠，占位行留在卡里（名字 + 两枚标签 + 展开）。
+  // 正文（视频/文件卡或原文）包进 data-foldbody，展开/收起交给 app.js 的 toggleFold，
+  // 虚线卡和斜纹遮罩都不动；没有正文时不折，免得出现点了没反应的按钮。
+  function foldSkipBody(h, ph, key){
+    var s = String(h == null ? "" : h);
+    var open = "<div class='mc-bd'>", close = "</div></div>";
+    var at = s.indexOf(open);
+    if(at < 0 || s.slice(-close.length) !== close) return s;
+    var inner = s.slice(at + open.length, s.length - close.length);
+    if(!inner.trim()) return s;
+    return s.slice(0, at + open.length) + ph +
+           "<div class='skip-bd' data-foldbody='" + key + "' style='display:none'>" + inner + "</div>" +
+           close;
+  }
   // 用户 m5411：被「文件/视频不进上下文」挡下来的消息单独画一张虚线卡，挂「未进入上下文」标签。
   // 它不在窗口里、也不在待发里，只是让页面能看出「这条我收到了，但没给模型看」。
   function skipCards(m, idx, mode, grp){
@@ -2126,7 +2277,7 @@
     if(grp && stamp && mode !== "raw") shown = "[" + stamp + "] " + shown;
     var vm = { role: "user", text: shown, raw: rawShown,
                media: [], display: m.display, who: "",
-               chars: visLen(body), tools: 0, tool_call_id: "" };
+               chars: 0, tools: 0, tool_call_id: "" };
     // 用户 m32048 第 4 条：被拉黑挡下来的那条，标签写「拉黑」而不是媒体类型——
     // 它跟文件那条一样没进上下文，但原因不同，混在一起看不出为什么。
     var reason = String(m.reason || "");
@@ -2134,8 +2285,25 @@
                (reason === "blacklist"
                  ? "<span class='chb'>拉黑</span>"
                  : (kind ? "<span class='chb'>" + esc(MEDIA_LABEL[kind] || kind) + "</span>" : ""));
-    // 用户 m19461 图1：小标签跟着卡片走（分享卡塞进页脚、紧挨「打开」左边）
-    var h = mcHtml(vm, idx, mode, grp ? "" : tags, null, grp ? full : full.slice(6, 11), grp, grp ? tags : "", true);
+    // 用户 task-10 第 8 条：这两枚标签原来当 tailExtra 挂到正文末尾——跳过卡整段只有一张
+    // 卡时 chipInto 走 chip-line，卡片在左、标签飘在卡右边的外面，看着跟卡脱开；现在收进
+    // 卡内占位行。同一改动把没进上下文的内容默认折叠起来：占位行先给出内容名（文件名 /
+    // 视频 / 正文首句），点「展开」才看原文或视频卡，虚线卡和斜纹遮罩都不变。拉黑那条走
+    // blkSkipMsg + msgCards，不经过这里，默认折叠不受影响。
+    var phName = names.length ? names.join("、") : "";
+    if(!phName && kind) phName = MEDIA_LABEL[kind] || "";
+    if(!phName) phName = String(body).replace(/^\s*\[[^\]]*\]\s*/, "").trim().slice(0, 60);
+    var phIcon = kind === "video" ? "🎬" : (kind === "file" ? "📎"
+                 : (kind === "image" ? "🖼" : (kind ? "📄" : "💬")));
+    var foldKey = "sk" + ((idx === "" || idx === null || idx === undefined) ? "x" : idx);
+    var ph = "<div class='skip-ph'>" +
+             "<span class='skip-icon'>" + phIcon + "</span>" +
+             "<span class='skip-t'>" + esc(phName || "未进入上下文的消息") + "</span>" +
+             (grp ? tags : "") +
+             "<span class='mini skip-fold' data-fold='" + esc(foldKey) + "'>展开</span>" +
+             "</div>";
+    var h = mcHtml(vm, idx, mode, grp ? "" : tags, null, grp ? full : full.slice(6, 11), grp, "", true);
+    h = foldSkipBody(h, ph, foldKey);
     return h.replace(/^<div class='mc /, "<div class='mc skip ");
   }
 
@@ -2317,7 +2485,7 @@
     "<button data-view='raw'>原文</button></span>" +
     // 用户 m00942 第 5 条：切换按钮右边加一个滑动开关，折叠掉没意义的柱子。
     "<span class='sw sw-fold" + (TREND_FOLD ? " on" : "") + "' data-trend-fold='1' " +
-    "title='只留裁切、快照和实时柱'><span class='tr'></span></span>" +
+    "aria-label='只留裁切、快照和实时柱'><span class='tr'></span></span>" +
     "<span class='grow'></span></div>";
 
   // v3.62（用户 m18059 第 6 条）：走势图能整块横向滚动后，选中的那根（点旧柱子进来的、
@@ -2569,17 +2737,13 @@
   function recordPageSummary(rows){
     if(!rows.length) return "";
     var a = recordPageStats(rows);
-    var tip = "本页 " + a.count + " 轮；入/出为上游原始 usage 合计。命中和预估按输入 token 加权，明确的 0% 也参与；缺失值不当作 0。" +
-      "命中有值 " + a.hitCount + " 轮，预估有值 " + a.estCount + " 轮；偏差只按同时有两个值的 " + a.pairCount + " 轮计算，等于预估减命中。";
-    tip += "请求体为本页各记录保存的文本和图片 base64 投影估算之和，不是多步全过程的网络流量；M/K 按 1024 换算。";
-    if(a.partial) tip += "部分体积缺失或仅有旧版文本数据，显示已知下限。";
     var hit = a.hit === null ? "—" : a.hit.toFixed(1) + "%";
     var est = a.estimate === null ? "—" : a.estimate.toFixed(1) + "%";
     var delta = a.delta === null ? "—" : a.delta.toFixed(1) + "pp";
     var size = a.bytes === null ? "请求体 —" : "请求体" + (a.partial ? "≥ " : "约 ") +
       (a.bytes === 0 ? "0 B" : fmtBytes(a.bytes).replace(/([KM])B$/, "$1"));
     // 用户 m14026 第 3 条：顺序跟表头一致——先「命中预估」再「缓存命中」。
-    return "<span class='hint' title='" + esc(tip) + "'>本页：入 " + tokText(a.input) + " · 出 " + tokText(a.output) +
+    return "<span class='hint'>本页：入 " + tokText(a.input) + " · 出 " + tokText(a.output) +
       " · 预估 " + est + " · 命中 " + hit + " · 偏差 " + delta + " · " + size + "</span>";
   }
 
