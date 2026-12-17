@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import bisect
 import copy
-import hashlib
 import json
 import math
 import os
@@ -27,7 +26,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from core.logging_manager import get_logger
 
-from . import token_calib
+from . import subagent_pricing, token_calib
 from .sids import normalize_sid
 
 # v3.47：账本/统计的异常一律只记日志，不影响业务
@@ -151,11 +150,6 @@ def _range_starts(range_key: str) -> List[datetime]:
 #: 中日韩字符与全角标点：一个字符约等于一个 token（英文按 4 字符 1 token 折）。
 _CJK_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
 
-#: 单张图片在 provider 侧折算的 token 数（v4.87 用户 m13442 第 2 条）。
-#: Gemini 按 768×768 切 tile、每 tile 258 token，聊天里这些图都够 4 tile，
-#: 45 轮真实记录反推出来稳定在 1,025～1,033，取 1,032。跟图片字节数无关
-#: （381KB 和 232KB 的图都是这个数），所以不用按体积估。
-IMAGE_TOKENS = int(token_calib.DEFAULT_IMAGE_TOKENS)   # v4.9x：默认值，实际按模型取
 
 #: 反推命中时，首步上报值要小于完整 prompt 的这个比例才认（否则说明 provider
 #: 报的就是完整 input，这一轮真没命中）。
@@ -170,11 +164,6 @@ INFER_DELTA_RATIO = 0.9
 #: 一个模型至少要有这么多轮「cached 全是 0」的记录，才认定它不回报缓存命中。
 INFER_MIN_ROUNDS = 3
 
-#: 文本 token 的实测折算系数（v4.9x 用户 m10585 第 1 条）：_approx_tokens 按
-#: 「CJK 1 字 1 token、其余 4 字 1 token」估，但 Gemini 侧实测只有它的 1/1.2。
-#: 6 条有真值的回复轮（11:51 / 12:46 / 17:43 / 17:44 / 17:51 / 19:01）按此折算后，
-#: 完整 prompt 与「上报 + 缓存读取」的误差 ≤1.1%，反推命中误差 ≤0.2pp。
-TEXT_TOKEN_SCALE = token_calib.DEFAULT_TEXT_SCALE   # v4.9x：默认值，实际按模型取
 
 
 def _approx_tokens(text: str) -> int:
@@ -333,12 +322,6 @@ def _finish_kinds(out: dict) -> None:
             bucket["avg_elapsed"] = round(bucket["elapsed_sum"] / bucket["elapsed_rounds"], 1)
         bucket.pop("elapsed_sum", None)
 
-_BAD = re.compile(r"[^0-9A-Za-z_.-]+")
-
-
-def _safe(name: str) -> str:
-    s = _BAD.sub("_", str(name or "unknown"))
-    return s[:60] or "unknown"
 
 
 def chain_text(chain: Any) -> str:
@@ -696,44 +679,24 @@ def clip(text: str, limit: int = MAX_TEXT) -> str:
     return text[:limit] + "\n…（共 %d 字，已截断）" % len(text)
 
 
-def _msg_view(msg: Any) -> dict:
-    role = _attr(msg, "role", "") or ""
-    text = content_text(_attr(msg, "content", ""))
-    view = {"role": role, "chars": len(text), "text": clip(text)}
-    tool_calls = _attr(msg, "tool_calls", None)
-    if tool_calls:
-        view["tool_calls"] = [
-            {
-                "id": _attr(tc, "id", "") or "",
-                "name": ((_attr(tc, "function", {}) or {}).get("name") if isinstance(_attr(tc, "function", {}), dict) else ""),
-            }
-            for tc in tool_calls
-        ]
-    if _attr(msg, "tool_call_id", None):
-        view["tool_call_id"] = _attr(msg, "tool_call_id")
-    return view
 
 
-def _prompt_view(p: Any) -> dict:
-    text = _attr(p, "content", "")
-    if not isinstance(text, str):
-        text = content_text(text)
-    return {
-        "name": _attr(p, "name", "") or "",
-        "chars": len(text),
-        "text": clip(text),
-    }
 
 
-def _tool_name_of(call: dict) -> str:
+def _trace_tool_call(call: dict) -> dict:
     fn = call.get("function") if isinstance(call, dict) else None
-    return (fn or {}).get("name", "") if isinstance(fn, dict) else ""
-
-
-def _tool_args_of(call: dict) -> str:
-    fn = call.get("function") if isinstance(call, dict) else None
-    raw = (fn or {}).get("arguments", "") if isinstance(fn, dict) else ""
-    return clip(str(raw or ""), 2000)
+    if not isinstance(fn, dict):
+        return {"name": "", "args": ""}
+    raw = fn.get("arguments") or ""
+    row = {"name": fn.get("name", ""), "args": clip(str(raw), 2000)}
+    if row["name"] == "spawn_agent":
+        row["id"] = call.get("id") or ""
+        # Long tasks clip the JSON before preset_name. Keep only this bounded field.
+        if row["args"] != raw:
+            preset = subagent_pricing.spawn_preset(raw)
+            if preset and len(preset) <= 100:
+                row["preset_name"] = preset
+    return row
 
 
 def timing_fields(rec: dict) -> dict:
@@ -920,6 +883,18 @@ class Tracer:
         self._hints[key] = str(model_hint or "").strip()[:80]
         return rec
 
+    def note_reply_model(self, key: tuple[str, str], model: Any) -> None:
+        """请求阶段只是推测；实际调用时串联本步轨迹、用量和供应商 ID。"""
+        rec = self._open.get(key)
+        if rec is None:
+            return
+        hint = self._identity(model)
+        if hint.get("model_name"):
+            if not rec.get("steps"):
+                rec.update(hint)
+            self._identity_hints[key] = hint
+            self._hints[key] = hint["model_name"]
+
     def _identity(self, obj: Any) -> dict:
         """Resolve internal IDs only through an exact, unique config key."""
         identity = usage_identity(obj)
@@ -1009,7 +984,7 @@ class Tracer:
                 "timestamp_source": "request_hook" if first else "response_observed",
                 "text": clip(text),
                 "reasoning": clip(reasoning),
-                "tool_calls": [{"name": _tool_name_of(c), "args": _tool_args_of(c)} for c in calls],
+                "tool_calls": [_trace_tool_call(c) for c in calls],
                 "input_tokens": token["input"],
                 "output_tokens": token["output"],
                 "cached_tokens": token["cached"],
@@ -1067,6 +1042,28 @@ class Tracer:
                 "chars": len(text),
             }
         )
+
+    def stickers_sent(self, event, texts):
+        """Record acknowledged out-of-band sends alongside regular messages.
+
+        A sticker row carries the readable label in text and the host echo in raw,
+        so the original view keeps the tag and reminder while the pretty view stays
+        short. Plain strings still work and stay label-only.
+        """
+        rec = self._open.get(self._key(event)) if self.enabled else None
+        if rec is not None:
+            for item in texts:
+                if isinstance(item, dict):
+                    text = str(item.get("text") or "")
+                    raw = str(item.get("raw") or "") or text
+                else:
+                    text = raw = str(item)
+                if not text.strip():
+                    continue
+                rec["sent"].append({"ts": time.time(), "ok": True, "err": "",
+                                    "text": clip(text, 2000), "full_text": text,
+                                    "raw": clip(raw, 2000), "sticker": True,
+                                    "chars": len(text)})
 
     def note_injection(self, sid: Any, text: Any, after: Any = 0,
                        rounds: int = 0, kind: str = "final_hint") -> bool:
@@ -1515,15 +1512,27 @@ class Tracer:
                         yield hit[2]
                     continue
                 row = None
+                receipts = ()
+                embedded = None
                 try:
-                    row = self._snapshot_row(json.loads(Path(ent.path).read_text(encoding="utf-8")))
+                    payload = json.loads(Path(ent.path).read_text(encoding="utf-8"))
+                    row = self._snapshot_row(payload)
+                    receipts = subagent_pricing.spawn_receipts(payload)
+                    if isinstance(payload, dict) and payload.get("kind") != "subagent_flow":
+                        embedded = subagent_pricing.flow_projection(payload)
                 except Exception:
-                    row = None
+                    pass
                 if len(memo) >= 4096:
                     memo.clear()
-                memo[ent.path] = (st.st_mtime_ns, st.st_size, row)
+                memo[ent.path] = (st.st_mtime_ns, st.st_size, row, receipts, embedded)
                 if row is not None:
                     yield row
+
+    def subagent_receipts(self):
+        """Reuse parsed native spawn results; never read full transcripts twice."""
+        memo = getattr(self, "_snap_rows_cache", {})
+        return [(path, item[0], item[1], item[3], item[4]) for path, item in memo.items()
+                if len(item) > 4 and (item[3] or item[4])]
 
     def decision(self, sid: str, rec: dict) -> None:
         """Persist one business decision, with evidence from every actual response."""
@@ -2006,7 +2015,8 @@ class Tracer:
                 # 逐事件计价时得知道这次是不是 JEV，所以把 mode 也带上。
                 item["mode"] = mode
             # 用户 m05422：item 是 usage_event 新造的扁平字典，浅拷一层就够。
-            bucket["usage"].append(dict(item))
+            # In-memory only: retain participation across tool steps when billing splits a day.
+            bucket["usage"].append(dict(item, _billing_round=out["rounds"]))
             if name not in participating:
                 participating.add(name)
                 bucket["rounds"] += 1
@@ -2063,39 +2073,6 @@ class Tracer:
                 seen.add(key)
                 yield row
 
-    def today_totals(self) -> dict:
-        """今天的 token 汇总（输入 / 输出 / 缓存复用），给概览卡片用。
-
-        v3.47：口径与 recent_totals 一样走 24 小时账本（traces 只补历史）。
-        结果缓存 5 秒：日志页 5 秒自动刷一次，不能每次都去读几百个 JSON。
-        """
-        now = time.time()
-        today = time.strftime("%Y-%m-%d")
-        cache = getattr(self, "_today_cache", None)
-        if cache and cache[1] == today and (now - cache[0]) < 5.0:
-            return _clone_totals(cache[2])
-        start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
-        out = {"input": 0, "output": 0, "cached": 0, "total": 0, "rounds": 0, "cache_hit": None,
-               "decision_rounds": 0, "reply_rounds": 0, "calls": 0, "models": {}, "elapsed_rounds": 0,
-               "kinds": {"reply": _blank_kind(), "decision": _blank_kind()}}
-        memo: dict = {}
-        try:
-            # v3.47：口径跟 recent_totals 一样——账本优先、traces 补历史并去重，
-            # 不再只扫 traces（轮数一多就被 keep 截断，今日数字也跟着少）。
-            # v4.87：先收齐窗口内的行，才能按模型判断「谁不回报缓存命中」，
-            # 再逐轮累加（反推要改 input/cached，必须在求和之前做）。
-            rows = list(self._round_rows(start))
-            silent = self._silent_cache_models(rows)
-            for row in rows:
-                self._add_round(out, row, memo, silent)
-        except Exception:
-            logger.debug("[multi-decision] 统计今日 token 失败", exc_info=True)
-        out["total"] = out["input"] + out["output"]
-        if out["input"]:
-            out["cache_hit"] = round(out["cached"] * 100.0 / out["input"], 1)
-        _finish_kinds(out)
-        self._today_cache = (now, today, _clone_totals(out))
-        return _clone_totals(out)
 
     def recent_totals(self, hours: int = 24) -> dict:
         """最近 N 小时的 token 与用时汇总（v3.19）。
@@ -2460,6 +2437,42 @@ class Tracer:
         except Exception:
             return ""
 
+    def name_cache_stats(self) -> dict:
+        """缓存记录页用：模型名缓存有多少条、占多少字节（用户 m17864，只读不写）。"""
+        path = self._name_mem_path()
+        try:
+            size = int(path.stat().st_size)
+        except OSError:
+            return {"count": 0, "bytes": 0}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {"count": 0, "bytes": size}
+        return {"count": len(data) if isinstance(data, dict) else 0, "bytes": size}
+    def clear_name_cache(self, cutoff=None) -> int:
+        """缓存记录页用：清模型名缓存。没有时间戳，30 天清理不动，只有全清才删。"""
+        path = self._name_mem_path()
+        if cutoff is not None:
+            return 0
+        if self._name_mem is not None:
+            removed = len(self._name_mem)
+        else:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                removed = len(data) if isinstance(data, dict) else 0
+            except OSError:
+                removed = 0
+            except Exception:
+                removed = 0
+        self._name_mem = {}
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.debug("[multi-decision] 清模型名缓存失败（不影响业务）", exc_info=True)
+        return removed
+
     def _name_mem_path(self) -> Path:
         return self._data_dir / "model_names.json"
 
@@ -2616,3 +2629,37 @@ class Tracer:
             return out
         except Exception:
             return {}
+
+    def today_totals(self) -> dict:
+        """今天的 token 汇总（输入 / 输出 / 缓存复用），给概览卡片用。
+
+        v3.47：口径与 recent_totals 一样走 24 小时账本（traces 只补历史）。
+        结果缓存 5 秒：日志页 5 秒自动刷一次，不能每次都去读几百个 JSON。
+        """
+        now = time.time()
+        today = time.strftime("%Y-%m-%d")
+        cache = getattr(self, "_today_cache", None)
+        if cache and cache[1] == today and (now - cache[0]) < 5.0:
+            return _clone_totals(cache[2])
+        start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+        out = {"input": 0, "output": 0, "cached": 0, "total": 0, "rounds": 0, "cache_hit": None,
+               "decision_rounds": 0, "reply_rounds": 0, "calls": 0, "models": {}, "elapsed_rounds": 0,
+               "kinds": {"reply": _blank_kind(), "decision": _blank_kind()}}
+        memo: dict = {}
+        try:
+            # v3.47：口径跟 recent_totals 一样——账本优先、traces 补历史并去重，
+            # 不再只扫 traces（轮数一多就被 keep 截断，今日数字也跟着少）。
+            # v4.87：先收齐窗口内的行，才能按模型判断「谁不回报缓存命中」，
+            # 再逐轮累加（反推要改 input/cached，必须在求和之前做）。
+            rows = list(self._round_rows(start))
+            silent = self._silent_cache_models(rows)
+            for row in rows:
+                self._add_round(out, row, memo, silent)
+        except Exception:
+            logger.debug("[multi-decision] 统计今日 token 失败", exc_info=True)
+        out["total"] = out["input"] + out["output"]
+        if out["input"]:
+            out["cache_hit"] = round(out["cached"] * 100.0 / out["input"], 1)
+        _finish_kinds(out)
+        self._today_cache = (now, today, _clone_totals(out))
+        return _clone_totals(out)

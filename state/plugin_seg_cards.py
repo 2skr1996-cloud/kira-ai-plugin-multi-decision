@@ -2,7 +2,7 @@
 
 用户 m20722 / m23037 / m09699：别的插件往 system_prompt / user_prompt 里塞的段，
 第一次见到就登记（见 state/plugin_segs.py），布局侧据此自动补一张只读卡；装配时
-system 那批原样放回同一个 Prompt 对象，user 那批本来就不重拼、只负责可见与可关。
+两侧都按布局放回本轮原始 Prompt，user 插件段排在整批窗口消息之后。
 
 这里只放「跟布局无关」的那部分——判据、发现、建卡、取样本、拼 part、收集原始对象。
 真正插进 _render / apply_reply 的分支仍留在 prompt_layout.py：它们要动 parts 列表
@@ -13,6 +13,7 @@ from core.logging_manager import get_logger
 
 from .plugin_segs import FRAMEWORK_NAMES
 from .sids import normalize_sid
+from .subagent_reply_modules import PRESET_LIST_MODULE, RETIRED_SYSTEM_MODULES
 
 logger = get_logger("multi_decision", "orange")
 
@@ -45,6 +46,14 @@ class PluginSegCards:
         """用户 m20722：框架自己的段名——按布局走，不在布局里就照旧丢。"""
         return str(name or "") in FRAMEWORK_NAMES
 
+    def owns_system(self, name):
+        name = str(name or "").strip()
+        if name == PRESET_LIST_MODULE or name in RETIRED_SYSTEM_MODULES:
+            return True
+        reg = getattr(self.layouts.plugin, "prompt_modules", None)
+        location = getattr(reg, "location", None)
+        return callable(location) and location(name) == "system"
+
     # ---------- 发现 ----------
 
     def note(self, request):
@@ -59,7 +68,7 @@ class PluginSegCards:
         for attr, loc in (("system_prompt", "system"), ("user_prompt", "user")):
             for p in getattr(request, attr, []) or []:
                 name = str(getattr(p, "name", "") or "")
-                if not reg.is_plugin_name(name):
+                if self.owns_system(name) or not reg.is_plugin_name(name):
                     continue
                 try:
                     body = self.layouts._text(p)
@@ -96,8 +105,9 @@ class PluginSegCards:
         # 延迟导入：prompt_layout 在模块级 import 本文件，这里再在模块级反向 import 会成环。
         from .prompt_layout import module, type_label
 
-        # 用户 m09986 第 7 条：决策与 JEV 也建卡，但默认关着——那两路请求是插件自己拼的，
+        # 用户 m09986 第 7 条：决策也建卡，默认关着——那一路请求是插件自己拼的，
         # 没有别的插件往里注入，卡片里放的是上一次抓到的正文；要不要让判断模型看见由用户决定。
+        # 用户本轮图4：JEV 提示词不注入插件——JEV 布局不建卡，旧布局里已有的也读时摘掉。
         # 用户 m10826：位置照登记表走，不再一律塞进 system——回复那边怎么分，这两路就怎么分。
         default_on = kind == "reply"
         if not isinstance(doc, dict) or doc.get("mode") != "modules":
@@ -105,6 +115,14 @@ class PluginSegCards:
         mods = doc.get("modules")
         if not isinstance(mods, list):
             return doc
+        if kind == "jev":
+            kept = [m for m in mods
+                    if not (isinstance(m, dict) and str(m.get("type") or "") == "plugin_seg")]
+            if len(kept) == len(mods):
+                return doc
+            out = dict(doc)
+            out["modules"] = kept
+            return out
         # 用户 m11246：输出格式拆成 format:struct 这类块以后，登记表曾把框架自己的提示词块
         # 当成插件注入段，布局里于是多出一排「插件注入 · format:*」卡。它们不是插件段——
         # 读的时候直接丢掉（只读迁移，不回写盘），登记表那边也不再收 format:* 名字。
@@ -119,7 +137,7 @@ class PluginSegCards:
         try:
             wanted = []
             for name in reg.names():
-                if not name:
+                if not name or self.owns_system(name):
                     continue
                 info = reg.info(name) or {}
                 loc = "user" if str(info.get("location") or "").strip().lower() == "user" else "system"
@@ -227,8 +245,7 @@ class PluginSegCards:
         有原始 Prompt 对象就带 passthrough，装配时原样 extend 回去（不重造，保留它自己的
         render_template / persist / end）；没有就只给预览看上一轮抓到的正文。
 
-        用户 m23037：注入在 user_prompt 里的段（Alife 的记忆块）不走 passthrough——
-        user_prompt 本来就不重拼，这里只负责让它出现在预览里、以及关掉时把它摘掉。
+        Reply user slots place the original objects after the live messages.
         """
         key = str(m.get("key") or "")
         loc = "user" if str(m.get("location") or "").strip().lower() == "user" else "system"
@@ -256,8 +273,7 @@ class PluginSegCards:
         if loc == "user":
             # 拼在本轮消息里，不进 system 预览正文。
             part["dynamic"] = True
-            # 用户 m10826：回复那边这段本来就在 user_prompt 里，不能再标 inject（会重复拼一次）；
-            # 决策 / JEV 的请求是插件自己拼的，得靠 inject 才会进动态段。
+            # Reply consumes the original Prompt by name, not a second text copy.
             if kind in ("decision", "jev"):
                 part["inject"] = True
         elif live:

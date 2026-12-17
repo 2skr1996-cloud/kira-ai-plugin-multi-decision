@@ -15,7 +15,7 @@ import asyncio
 import inspect
 import contextvars
 import copy
-import ctypes
+import math
 import os
 import json
 import mimetypes
@@ -27,7 +27,8 @@ from core.plugin import BasePlugin, logger, on, Priority, register
 from core.agent.tool import ToolResult
 
 from .decision.engine import DecisionEngine, _norm_phrase, _quote_body_of
-from .decision.output_guard import dedupe_reply, wrap_plain_reply
+from .decision.output_guard import dedupe_reply, merge_soft_breaks, repair_reply_xml, wrap_plain_reply
+from .decision.reference_guard import filter_reference_replies, remove_blocked_receipts
 from .state.adaptive import AdaptiveStats
 from .state.aliases import Aliases
 from .state.user_blacklist import UserBlacklist
@@ -35,7 +36,7 @@ from .state.band_stats import BandStats
 from .state.band_rhythm import BandRhythm
 from .state.band_tune import BandTuner
 from .state import compat
-from .state import usage_probe
+from .state import pricing_merge, subagent_pricing, usage_probe
 from .state.patch_gate import PatchGate
 from .state.decision_phase import (
     DEFAULT_CHAT_RULES,
@@ -91,32 +92,45 @@ from .state.display_projection import (
     read_native_rows,
 )
 from .state.hidden import Hidden
+from .state.model_pool import NoReplyModel
 from .state.overrides import Overrides
 from .state.pricing import PRICE_UNIT, Pricing, _CURRENCY, _UNKNOWN_NAMES
-from .state.reply_prompt import PERSONA_NAME, ReplyPrompt, apply_reply_tools
+from .state.billing_periods import BillingPeriods, probe_event
+from .state.reply_prompt import ReplyPrompt
+from .state.subagent_tools import preset_display_rows, use_search_preset_title
+from .state.subagent_final import FinalPresets, install_final_guard
 from .state.prompt_layout import PromptLayouts
+from .state.reminder_sources import ReminderSources
+from .state.sticker_delivery import capture_sends
 from .state.prompt_modules import PromptModuleRegistry
+from .state.summary_module import SummaryTaskModule
+from .state.subagent_reply_modules import SubagentPresetsModule
 from .state.plugin_segs import PluginSegs
 from .state.nick_names import NickNames
 from .state.provider_bind import ProviderBindings
-from .state.request_log import RequestLog, _safe_sid, payload_metrics
+from .state.request_log import (
+    RequestLog, _safe_sid, payload_metrics, is_subagent_flow_record,
+)
 from .state.retry_history import RetryHistory
 from .state.round_stats import merge_rounds
 from .state.session_registry import SessionRegistry
 from .state.sids import normalize_sid
 from .state.state_store import StateStore
-from .state.summaries import Summaries
 from .state.tracer import Tracer, infer_cached_steps, infer_gate
+from .window import observations as window_observations
+from .window.record_view import decision_note, decision_note_timing, project_record
 from .window.manager import (
     WindowManager,
+    clean_decision_timing,
     view_of,
+    project_display_rows,
     media_list,
     media_render_begin,
     media_render_resume,
     media_render_state,
     public_media,
-    _media_by_ids,
     original_media_for_mid,
+    burst_media_for_mid,
     media_cache_by_digest,
     _assistant_prefix,
     _sniff_image_mime,
@@ -141,28 +155,6 @@ PLUGIN_ID = "kira-ai-plugin-multi-decision"
 _SID_RE = re.compile(r"^[A-Za-z0-9_\-:.]{1,80}$")
 
 
-def _quote_media_by_mid(mid: str, raw_sid: str) -> list:
-    """按 message_id 反查「那条消息的图」，给引用块用（用户 m12256）。
-
-    请求快照里带着 media 时用不上这里；被引用那条早就滑出窗口、当轮快照也没
-    留下图时，只能顺着 message_id 去 session_media / 插件索引 / 归档库里认回来，
-    再过一遍 public_media 把副本落进插件缓存。
-    """
-    out: list = []
-    try:
-        refs = _media_by_ids("[message_id: %s]" % str(mid or ""), raw_sid)
-    except Exception:
-        refs = []
-    for ref in (refs or [])[:6]:
-        if not isinstance(ref, dict):
-            continue
-        try:
-            got = public_media(str(ref.get("path") or ""), str(ref.get("mime") or ""), raw_sid)
-        except Exception:
-            got = {}
-        if got and (got.get("path") or got.get("url")):
-            out.append(got)
-    return out
 
 
 def _forward_media_attach(messages, raw_sid: str = "") -> list:
@@ -192,6 +184,24 @@ def _forward_media_attach(messages, raw_sid: str = "") -> list:
             pass
         out.append(m)
     return out
+
+
+def _sent_item_texts(item):
+    """Split one sent record into (pretty text, raw text).
+
+    A sticker row keeps the host echo in raw and the short label in text, so the
+    original view shows the tag and reminder while the pretty view stays short.
+    Everything else keeps the earlier rule: raw wins when present.
+    """
+    raw = item.get("raw")
+    has_raw = isinstance(raw, str) and bool(raw.strip())
+    if item.get("sticker") and has_raw:
+        label = item.get("full_text", item.get("text") or "")
+        label = label.strip() if isinstance(label, str) else ""
+        return (label or raw), raw
+    if has_raw:
+        return raw, raw
+    return item.get("full_text", item.get("text") or ""), None
 
 
 def _sid_ok(sid: str) -> bool:
@@ -292,21 +302,6 @@ def _reply_provider_timeout(watchdog) -> int:
 #: 页面会按「图片加载失败」画占位，不影响其它记录。
 MAX_MEDIA_BYTES = 32 * 1024 * 1024
 
-class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-    """Windows 的 PROCESS_MEMORY_COUNTERS，只用到其中三个数。"""
-
-    _fields_ = [
-        ("cb", ctypes.c_uint32),
-        ("PageFaultCount", ctypes.c_uint32),
-        ("PeakWorkingSetSize", ctypes.c_size_t),
-        ("WorkingSetSize", ctypes.c_size_t),
-        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-        ("PagefileUsage", ctypes.c_size_t),
-        ("PeakPagefileUsage", ctypes.c_size_t),
-    ]
 
 
 def _framework_bot_identity() -> dict:
@@ -420,7 +415,7 @@ def _disk_usage(ttl: float = 60.0) -> dict:
 
 #: 缓存表（_cache_kinds）的行 → 概览卡片 parts 的名字。
 #: 前端 web/index.html 的 MEM_GROUPS 按这几个名字分组（图片缓存 / 快照 / 窗口快照 /
-#: 消息日志 / 会话统计 / 摘要），名字不能改；没列在这里的行（未归属图片、其他图片
+#: 消息日志 / 会话统计），名字不能改；没列在这里的行（未归属图片、其他图片
 #: 缓存、转发图片、转发原图记录、自动重试记录、私聊上下文存档）前端会并进「其他」。
 _MEM_PART_NAMES = {
     "media": "media_cache",
@@ -429,7 +424,6 @@ _MEM_PART_NAMES = {
     # 用量账本单独一行（ledger）。
     "logs": "logs",
     "ledger": "ledger",
-    "summaries": "summaries",
 }
 
 
@@ -454,30 +448,6 @@ def _mem_parts_from_kinds(kinds) -> list:
     return parts
 
 
-def _process_memory() -> dict:
-    """当前进程的内存占用（MB）。取不到就返回空字典，页面显示「—」。
-
-    不引 psutil：KiraAI 的运行环境里没装，ctypes 调 kernel32 就够了。
-    """
-    if not hasattr(ctypes, "windll"):  # 非 Windows
-        return {}
-    try:
-        counters = _PROCESS_MEMORY_COUNTERS()
-        counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-        kernel32 = ctypes.windll.kernel32
-        fn = kernel32.K32GetProcessMemoryInfo
-        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), ctypes.c_uint32]
-        fn.restype = ctypes.c_int
-        if not fn(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
-            return {}
-        mb = 1024.0 * 1024.0
-        return {
-            "rss_mb": round(counters.WorkingSetSize / mb, 1),
-            "peak_mb": round(counters.PeakWorkingSetSize / mb, 1),
-            "private_mb": round(counters.PagefileUsage / mb, 1),
-        }
-    except Exception:
-        return {}
 
 # 页面 API 在 3.0 之后才有；老版本没有 pages 模块时退化成 no-op，不影响插件加载。
 try:
@@ -511,6 +481,29 @@ _MENU = (
 )
 
 
+# Slots 1 and 2 retain their legacy keys. Empty slots never renumber later fields.
+def _model_keys(prefix):
+    return (f"{prefix}_model", f"{prefix}_fallback_model",
+            *(f"{prefix}_model_{i}" for i in range(3, 6)))
+
+
+def _model_fields(prefix):
+    fields = dict.fromkeys(_model_keys(prefix), "")
+    if prefix != "jev":
+        fields[f"{prefix}_reasoning_effort"] = ""
+        fields[f"{prefix}_fallback_reasoning_effort"] = ""
+        for slot in range(3, 6):
+            fields[f"{prefix}_reasoning_effort_{slot}"] = ""
+    fields[f"{prefix}_rotation_enabled"] = False
+    fields[f"{prefix}_rotation_count"] = 3
+    fields[f"{prefix}_fail_switch"] = True
+    fields[f"{prefix}_fallback_cooldown"] = 1800
+    return fields
+
+
+_MODEL_FIELDS = {p: _model_fields(p) for p in ("reply", "decision", "jev")}
+_MODEL_DEFAULTS = {k: v for fields in _MODEL_FIELDS.values() for k, v in fields.items()}
+
 # 允许「每个群单独设置」的键：只存与全局不同的项，其余跟随全局。
 # 总开关、接管、日志保留、自适应统计窗口这类全局项刻意不在里面。
 PER_SESSION_KEYS = (
@@ -530,15 +523,7 @@ PER_SESSION_KEYS = (
     "decision_chat_rules",
     "decision_prompt",
     "decision_tools",
-    "decision_model",
-    "decision_fallback_model",
-    # 用户 m01994：思考等级（reasoning_effort）也按群走，留空 = 跟随模型自己的设置。
-    "decision_reasoning_effort",
-    # 用户 m7217：主模型和备用模型各有一套思考等级，不共用。
-    "decision_fallback_reasoning_effort",
-    # 用户 m08678：决策页保留自己的一套次数 / 时间设置，默认值与回复一致，可各自调整。
-    "decision_fail_switch",
-    "decision_fallback_cooldown",
+    *_MODEL_FIELDS["decision"],
     "decision_tool_loop",
     "decision_tool_calls_per_turn",
     "decision_tool_timeout",
@@ -551,12 +536,7 @@ PER_SESSION_KEYS = (
     "reply_tool_output_tokens",
     # 用户 m06995 第 2 项：回复那条链也有一套模型与看图开关，跟决策卡一一对应
     # （少「决策失败时」——回复没有「跳过决策」这回事）。
-    "reply_model",
-    "reply_fallback_model",
-    "reply_reasoning_effort",
-    "reply_fallback_reasoning_effort",
-    "reply_fail_switch",
-    "reply_fallback_cooldown",
+    *_MODEL_FIELDS["reply"],
     "reply_see_images",
     # 用户 m07859：重试 / 重试间隔 / 单次超时只留基础设置那一份，决策链和回复链都读它；
     # 放进白名单后也按群走。
@@ -569,10 +549,7 @@ PER_SESSION_KEYS = (
     "timeout_no_retry",
     # 用户 m06706：JEV 决策跟普通决策一样按群一套——哪个群用专用模型、区间多宽都可以不同。
     "jev_enabled",
-    "jev_model",
-    "jev_fallback_model",
-    "jev_fail_switch",
-    "jev_fallback_cooldown",
+    *_MODEL_FIELDS["jev"],
     "jev_lower",
     "jev_upper",
     "jev_action",
@@ -669,6 +646,8 @@ PER_SESSION_KEYS = (
     "window_enabled",
     "window_keep",
     "history_images",
+    "image_dedup",
+    "burst_images",
     # v4.45（用户 m22611）：历史里的动图怎么发（九帧 / 原图 / 只读首帧），三个都关＝跳过。
     "history_gif_grid",
     "history_gif_original",
@@ -683,50 +662,49 @@ PER_SESSION_KEYS = (
     "protect_tool_groups",
     # v4.92（用户 m13535）：工具往返默认不进实时窗，窗口那边照这个开关整段摘。
     "window_drop_tools",
-    "summary_enabled",
-    "summary_max_chars",
-    "summary_line_chars",
+    "smart_trim_enabled",
+    "smart_trim_buffer",
     # v3.60（用户 m18059 第 4 条）：缓存保留线也按会话独立——大群刷得快、小群
     # 一周没人说话，用一套全局上限总有一头不对。这里只放「每会话」的口径，
     # 全局值仍是默认值；清理时按各自有效的这份裁。
     "trace_keep",              # 每会话请求快照/轨迹份数
     "requests_keep_days",      # 请求快照保留天数（0 = 不限）
-    # 2026-11-18（用户 m13966）：decisions_keep_days 从这份清单里撤掉——
-    # 消息日志和会话统计合成一行，保留天数只按全局算。
+    # 2026-11-18（用户 m13966）：decisions_keep_days 撤回过一次（并成一行、当时只按全局算）；
+    # 2026-12-03（用户 m20145 第 4 条）：单独配置里也要能调，放回清单——运行时本来就按
+    # sid 取 eff("decisions_keep_days") 裁剪，缺的只是这层保存白名单。
+    "decisions_keep_days",     # 消息账本保留天数
     "windows_keep_days",       # 窗口快照保留天数
     "windows_keep",            # 窗口快照份数（0 = 不限）
     "window_show",             # 窗口快照在页面上显示多少条（v4.90，用户 m01875 第 1 条）
     "media_cache_limit",       # 图片缓存张数（每个群组各自的上限，非全目录总上限）
-    "media_other_limit",       # 其他图片（推文卡片图）张数（每个群组各自的上限）
     "media_cache_keep_days",   # 图片缓存保留天数
+    "derived_cache_limit",      # 派生图缓存张数（群聊默认）
+    "derived_cache_limit_dm",   # 派生图缓存张数（私聊默认）
+    "derived_cache_keep_days",  # 派生图缓存保留天数
     "media_other_keep_days",   # 其他图片（推文卡片图）保留天数
     # v3.66（用户 m19536 第 4 条）：上限拆成「群聊默认 / 私聊默认」两套——私聊的人少、
     # 刷得慢，用群聊那一套等于白占盘。这四个是私聊默认值，群聊仍用上面那些原键。
     "media_cache_limit_dm",    # 图片缓存张数（私聊默认）
-    "media_other_limit_dm",    # 其他图片（推文卡片图）张数（私聊默认）
     "trace_keep_dm",           # 每会话请求快照份数（私聊默认）
     # v4.00（用户 m10782）：决策快照单独一类缓存，份数线自己一套
     "decision_keep",           # 每会话决策快照份数
     "decision_keep_dm",        # 每会话决策快照份数（私聊默认）
     "windows_keep_dm",         # 窗口快照份数（私聊默认）
     "window_show_dm",          # 窗口快照显示条数（私聊默认）
-    "summaries_keep_dm",       # 中期摘要上限（私聊默认）
-    # v4.54（用户 m18227）：转发缓存 / 重试记录也按会话设上限。
-    # 私聊窗口存档不设个数上限，也不放进单会话覆盖。
+    # v4.54（用户 m18227）：转发缓存也按会话设上限。
+    # 用户 m17864：自动重试记录不再设条数上限，只按保留天数清理，退出单会话覆盖。
     # 用户 m10466：转发图片和原图记录合成一份，上限 / 天数只留一套。
     "forward_media_keep",      # 每个会话留多少条转发缓存
-    "retry_keep",              # 每个会话留多少条重试链
     "forward_media_keep_days", # 转发缓存保留天数
-    "retry_keep_days",         # 重试链保留天数
-    # 用户 m19210：这两类也按老规矩分「群聊默认 / 私聊默认」两套值。
+    # 用户 m19210：转发缓存也分「群聊默认 / 私聊默认」两套值。
     "forward_media_keep_dm",   # 转发缓存（私聊默认）
-    "retry_keep_dm",           # 重试链（私聊默认）
 )
 
 # 整数项的取值范围，覆盖值也要守规矩（前端提交什么都有可能）。
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _BOUNDS = {
+    **{f"{p}_rotation_count": (1, 999) for p in _MODEL_FIELDS},
     "trigger_threshold": (1, None),
     "trigger_probability": (0, 100),
     "adaptive_step": (1, None),
@@ -796,6 +774,7 @@ _BOUNDS = {
     "window_trim_threshold": (1, None),
     # v3.52（用户 m08226 第 7 条）：裁切缓冲，0 = 关掉强制裁切
     "window_buffer": (0, None),
+    "smart_trim_buffer": (0, None),
     "media_cache_limit": (1, 100000),
     # v3.66（用户 m19536 第 4 条）：私聊那一套默认值，范围跟群聊一致；0 = 不限的项保留 0
     "media_cache_limit_dm": (0, 100000),
@@ -803,10 +782,12 @@ _BOUNDS = {
     "decision_keep_dm": (1, 1000),
     "windows_keep_dm": (0, 1000),
     "window_show_dm": (1, 1000),
-    "summaries_keep_dm": (0, 1000),
     # 用户 m11091 第 11 条：图片缓存的两条保留线，0 = 不限
     "media_cache_keep_days": (0, None),
     "media_other_keep_days": (0, 3650),
+    "derived_cache_limit": (1, 100000),
+    "derived_cache_limit_dm": (0, 100000),
+    "derived_cache_keep_days": (0, 3650),
     # 用户 m18059 第 3/4 条：缓存保留线可以单群覆盖，覆盖值一样要守住范围
     "trace_keep": (1, 1000),
     "decision_keep": (1, 1000),
@@ -819,25 +800,16 @@ _BOUNDS = {
     # 只能往高调——调低了自适应就成天在「样本不够」里打转。
     "decisions_keep_days": (56, 3650),
     "windows_keep_days": (1, 3650),
-    "summaries_keep": (0, 1000),
-    "summaries_keep_days": (0, 3650),
     # v4.54（用户 m18227）：这两类缓存按会话设上限，0 = 不限。
     # 私聊窗口存档不设上限：用户 m18819 要求有多少私聊就留多少。
     "forward_media_keep": (0, 10000),
     "forward_media_keep_dm": (0, 10000),
-    "media_other_limit": (0, 10000),
-    "media_other_limit_dm": (0, 10000),
-    "retry_keep": (0, 5000),
-    "retry_keep_dm": (0, 5000),
     # 用户 m19940：两类新缓存也加保留天数，0 = 不限。
     "forward_media_keep_days": (0, 3650),
-    "retry_keep_days": (0, 3650),
     "stats_keep_days": (56, 3650),
     # v4.90（发版前审计）：设置页写「最少 7 天」，但后端一直没夹这个键，
     # 填 1 也能存进去，跟界面对不上。补上范围。
     "stats_window_days": (7, 365),
-    "summary_max_chars": (60, 4000),
-    "summary_line_chars": (8, 200),
 }
 
 _ENUMS = {
@@ -850,6 +822,9 @@ _ENUMS = {
     "reply_reasoning_effort": ("", "off", "low", "medium", "high", "xhigh", "max"),
     "reply_fallback_reasoning_effort": ("", "off", "low", "medium", "high", "xhigh", "max"),
 }
+for _prefix in ("decision", "reply"):
+    for _slot in range(3, 6):
+        _ENUMS[f"{_prefix}_reasoning_effort_{_slot}"] = _ENUMS[f"{_prefix}_reasoning_effort"]
 
 
 # Q02（用户 m04478 定「以设置页显示为准」）：下面两个默认值必须跟 ui_schema.json
@@ -1035,6 +1010,28 @@ def _normalize_phrases(raw) -> str:
 
 def _coerce(key: str, value, default):
     """把覆盖值转成与全局属性同一个类型，并守住取值范围。"""
+    if key in _MODEL_DEFAULTS:
+        if isinstance(default, str):
+            if not isinstance(value, str):
+                return default
+            value = value.strip()
+            if key in _ENUMS:
+                value = value.lower()
+        elif isinstance(default, bool):
+            if isinstance(value, str):
+                flag = value.strip().lower()
+                if flag in ("0", "false", "no", "off", "否"):
+                    return False
+                if flag not in ("1", "true", "yes", "on", "是"):
+                    return True if flag == "2" and key.endswith("_fail_switch") else default
+            elif not isinstance(value, (bool, int)):
+                return default
+        elif isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            return default
+    if key == "jev_apis":
+        if isinstance(value, (list, dict)):
+            return json.dumps(jev_parse_apis(value), ensure_ascii=False)
+        return value.strip() if isinstance(value, str) else ""
     # 时段曲线存的是 JSON 文本，单群覆盖也要走同一套规整，否则脏数据会原样存进去
     if key == "time_bands":
         return _normalize_bands(value)
@@ -1043,14 +1040,16 @@ def _coerce(key: str, value, default):
         return _normalize_phrases(value)
     if isinstance(default, bool):
         return _as_bool(value, default)
-    if isinstance(default, int):
-        num = _as_int(value, default)
+    if isinstance(default, float):
+        num = _as_float(value, default)
         low, high = _BOUNDS.get(key, (None, None))
         if low is not None and num < low:
             num = low
         if high is not None and num > high:
             num = high
         return num
+    if isinstance(default, int):
+        return _bounded_int(key, value, default)
     if isinstance(default, list):
         return _as_list(value)
     if isinstance(default, str):
@@ -1065,8 +1064,16 @@ def _coerce(key: str, value, default):
 def _as_int(value, default: int) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _as_float(value, default: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return num if math.isfinite(num) else default
 
 
 def _snapshot_id(ts) -> str:
@@ -1107,6 +1114,40 @@ def _record_has_mid(data, mid: str) -> bool:
             if needle in str(txt):
                 return True
     return False
+def _quote_owner_rows(rec):
+    """记录里所有可能承载原文的行：messages 与本轮 incoming_messages 都算。"""
+    rows = []
+    for key in ("messages", "incoming_messages"):
+        val = rec.get(key) or []
+        if isinstance(val, list):
+            rows.extend(val)
+    return rows
+
+
+def _quote_display_rows(rec):
+    """记录里所有展示投影行：历史与本轮 incoming 的投影都算。"""
+    rows = []
+    for key in ("display_messages", "incoming_display_messages"):
+        val = rec.get(key) or []
+        if isinstance(val, list):
+            rows.extend(val)
+    return rows
+
+
+def _quote_display_row(rec, mid, body_of):
+    """从两份展示投影里挑出同一 mid、正文最全的一行（转发空壳让位给 incoming 正文）。"""
+    best = None
+    best_len = -1
+    for row in _quote_display_rows(rec):
+        if not isinstance(row, dict):
+            continue
+        if display_message_id(row, text_of_content=content_text) != mid:
+            continue
+        body = body_of(row)
+        if len(body) > best_len:
+            best = row
+            best_len = len(body)
+    return best
 
 def _stamp_snap_ids(rows) -> None:
     """给一批快照记录补上 snap_id（原地写；老记录同样算得出来）。"""
@@ -1129,32 +1170,6 @@ def _bounded_int(key: str, value, default: int) -> int:
     return num
 
 
-def _path_usage(folder, suffix: str = "", recursive: bool = False) -> tuple:
-    """数一个目录下（可选后缀的）文件个数与总字节，返回 (count, bytes)。
-
-    recursive=True 时连子目录一起数——请求快照和调用轨迹是「每会话一个子目录」。
-    """
-    count = 0
-    size = 0
-    try:
-        root = Path(folder)
-        if suffix:
-            items = list(root.rglob("*" + suffix) if recursive else root.glob("*" + suffix))
-        elif recursive:
-            items = list(root.rglob("*"))
-        else:
-            items = list(root.iterdir())
-    except Exception:
-        return (0, 0)
-    for path in items:
-        try:
-            if not path.is_file():
-                continue
-            size += int(path.stat().st_size or 0)
-            count += 1
-        except OSError:
-            continue
-    return (count, size)
 
 
 def _jsonl_usage(folder, suffix: str = ".jsonl", sid: str = "", subdirs: bool = False) -> tuple:
@@ -1446,9 +1461,157 @@ def _skip_stamp_of(item, ref_ts: float = 0.0) -> float:
     return ref_ts + d * 60.0
 
 
+def _attach_snapshot_decision_timing(rec: dict, trace, window_timing=None) -> None:
+    """把本轮记录的防抖/请求/回复耗时补进快照里的决策注记。
+
+    实时窗口的决策注记由 window/manager.py 在出口拼 timing；快照里的注记是
+    按记录文本重画的，之前只带理由、丢了这三项。优先用随记录落盘的实时窗口
+    计时，其次用调用方从当前窗口同一条注记查到的计时；都没有才回退旧字段，
+    且不把等待总耗时或流水线总耗时冒充当防抖/回复。本轮没有的项不补，
+    注记已有的值不覆盖。
+    """
+    if not isinstance(rec, dict):
+        return
+    snap = rec.get("window_snapshot")
+    if not isinstance(snap, dict) or not isinstance(snap.get("messages"), list):
+        return
+    timing = {}
+    if isinstance(rec.get("decision_timing"), dict):
+        timing.update(clean_decision_timing(rec.get("decision_timing")))
+    if isinstance(window_timing, dict):
+        for key, val in clean_decision_timing(window_timing).items():
+            timing.setdefault(key, val)
+    if not timing:
+        t = trace if isinstance(trace, dict) else {}
+        raw = {}
+        if rec.get("decision_only"):
+            if rec.get("decision_debounce") is not None:
+                raw["debounce"] = rec.get("decision_debounce")
+            elif t.get("debounce") is not None:
+                raw["debounce"] = t.get("debounce")
+        elif rec.get("decision_debounce") is not None:
+            raw["debounce"] = rec.get("decision_debounce")
+        request = rec.get("decision_elapsed")
+        if request is None:
+            request = t.get("decision_elapsed")
+        if request is not None:
+            raw["request"] = request
+        if not rec.get("decision_only"):
+            reply = rec.get("reply_elapsed")
+            if reply is None:
+                reply = t.get("llm_elapsed_seconds")
+            if reply is not None:
+                raw["reply"] = reply
+        timing = clean_decision_timing(raw)
+    if not timing:
+        return
+    for m in reversed(snap["messages"]):
+        if isinstance(m, dict) and m.get("decnote") is True:
+            if not m.get("decision_timing"):
+                m["decision_timing"] = dict(timing)
+            break
+
+
+def _same_display_text(a, b) -> bool:
+    x = str(a or "").strip()
+    y = str(b or "").strip()
+    if not x or not y:
+        return False
+    if x == y:
+        return True
+    return len(x) > 12 and len(y) > 12 and (x in y or y in x)
+
+
+def _attach_snapshot_context_timing(rec: dict, window, sid: str, bot_name: str = "",
+                                    raw_sid: str = "") -> None:
+    """给快照里上下文中的旧决策注记和回复补上各自那一轮的用时。
+
+    上下文行来自请求当时落盘的展示投影，本身不带计时；这里按顺序对回实时窗口里
+    的同一条消息，把那一轮决策注记自带的防抖/请求/回复抄给旧注记，把其中的回复
+    耗时抄给紧随其后的回复行。本轮已发送的回复用记录里的回复耗时。已有计时的行
+    不覆盖；对不上窗口的行保持原样。
+    """
+    if not isinstance(rec, dict) or window is None:
+        return
+    snap = rec.get("window_snapshot")
+    if not isinstance(snap, dict) or not isinstance(snap.get("messages"), list):
+        return
+    rows = snap["messages"]
+    if not rows:
+        return
+    state = getattr(window, "_states", {}).get(sid)
+    wmsgs = list(getattr(state, "messages", ()) or ())
+    if not wmsgs:
+        return
+    # 对位要用实时窗口出口的那一份行：出口会给回复行补上 [HH:MM] 与「【名字】」前缀，
+    # 直接 view_of(state.messages) 和快照里的行文本对不上，旧回复就挂不上那一轮的回复耗时。
+    wrows = []
+    try:
+        if hasattr(window, "messages_of"):
+            wrows = list(window.messages_of(sid) or [])
+    except Exception:
+        logger.debug("[multi-decision] 快照上下文用时读实时窗口失败", exc_info=True)
+        wrows = []
+    if not wrows:
+        try:
+            wrows = view_of(wmsgs, bot_name=bot_name, raw_sid=raw_sid)
+        except Exception:
+            logger.debug("[multi-decision] 快照上下文用时对窗口失败", exc_info=True)
+            return
+    sent_n = len(rec.get("sent_display_messages") or [])
+    sent_from = len(rows) - sent_n if 0 < sent_n <= len(rows) else len(rows)
+    current_reply = None
+    if not rec.get("decision_only"):
+        if isinstance(rec.get("decision_timing"), dict):
+            current_reply = clean_decision_timing(rec.get("decision_timing")).get("reply")
+        if current_reply is None:
+            t = rec.get("trace") if isinstance(rec.get("trace"), dict) else {}
+            value = t.get("llm_elapsed_seconds")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                current_reply = float(value)
+    wi = 0
+    round_timing = None
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        if idx >= sent_from:
+            if (row.get("role") == "assistant" and not row.get("decnote")
+                    and not row.get("toolnote") and not row.get("decision_timing")
+                    and current_reply is not None):
+                row["decision_timing"] = {"reply": current_reply}
+            continue
+        text = str(row.get("text") or "").strip()
+        role = row.get("role")
+        matched = None
+        j = wi
+        while j < len(wrows):
+            cand = wrows[j]
+            if cand.get("role") == role and _same_display_text(cand.get("text"), text):
+                matched = cand
+                wi = j + 1
+                break
+            j += 1
+        if matched is None:
+            continue
+        if matched.get("decnote") is True:
+            mt = matched.get("decision_timing")
+            if isinstance(mt, dict) and mt:
+                round_timing = clean_decision_timing(mt)
+            if row.get("decnote") is True and not row.get("decision_timing") and round_timing:
+                row["decision_timing"] = dict(round_timing)
+        elif role == "assistant" and not row.get("toolnote") and not row.get("decnote"):
+            if (not row.get("decision_timing") and round_timing
+                    and round_timing.get("reply") is not None):
+                row["decision_timing"] = {"reply": round_timing.get("reply")}
+
+
 @on.tool_call(priority=Priority.LOW)
 async def _guard_missing_tool_args(ctx):
     """回复链也走宿主 ToolExecutor：缺必填参数时回喂一句能看懂的说明，别让模型只看到 Python TypeError。"""
+    try:
+        use_search_preset_title(ctx)
+    except Exception:
+        logger.debug("[multi-decision] 沿用宿主子代理原生名称参数", exc_info=True)
     try:
         guard_tool_call(ctx)
     except Exception:
@@ -1458,6 +1621,7 @@ async def _guard_missing_tool_args(ctx):
 class MultiDecisionPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
+        self._reminders = ReminderSources(self)
         # 进阶决策（v3.91，用户 m05749）：初始化时的配置快照，给 _decision_get 兜底用
         # （运行中的 ctx.config 拿不到时退回这里）。
         self._cfg_snapshot = dict(cfg) if isinstance(cfg, dict) else {}
@@ -1584,19 +1748,9 @@ class MultiDecisionPlugin(BasePlugin):
         # 只剩「[图片]」四个字，模型看不到。开关默认开。v4.40（用户 m21305）：张数
         # 不再单独设，跟回复同一个口径吃 history_images（默认 128）。
         self.decision_see_images = _as_bool(cfg.get("decision_see_images"), True)
-        # 用户 m06995 第 2 项：回复那条链也有一套模型与看图开关（跟决策卡一一对应，
-        # 少「决策失败时」）。模型留空 = 跟随框架默认；看图默认开。
-        self.reply_model = str(cfg.get("reply_model") or "")
-        self.reply_fallback_model = str(cfg.get("reply_fallback_model") or "")
-        # 用户 m01994：思考等级留空 = 跟随模型自己的设置（不传 reasoning_effort）。
-        self.reply_reasoning_effort = str(cfg.get("reply_reasoning_effort") or "").strip().lower()
-        self.reply_fallback_reasoning_effort = str(cfg.get("reply_fallback_reasoning_effort") or "").strip().lower()
-        self.decision_reasoning_effort = str(cfg.get("decision_reasoning_effort") or "").strip().lower()
-        self.decision_fallback_reasoning_effort = str(cfg.get("decision_fallback_reasoning_effort") or "").strip().lower()
-        # 用户 m08153：连续失败切换改成开关（阈值固定 2），默认开。
-        self.reply_fail_switch = _as_bool(cfg.get("reply_fail_switch"), True)
-        # 用户 m10202：冷却默认 30 分钟（存盘按秒，1800）。
-        self.reply_fallback_cooldown = max(60, _as_int(cfg.get("reply_fallback_cooldown"), 1800))
+        # Keep API defaults, per-session overrides and runtime options on the same types.
+        for key, default in _MODEL_DEFAULTS.items():
+            setattr(self, key, _coerce(key, cfg.get(key), default))
         self.reply_see_images = _as_bool(cfg.get("reply_see_images"), True)
         # 用户 m09851：JEV 那个单独的「回退带图」开关撤了——「不确定 → 交给决策模型」
         # 那一次转交要不要带图，统一看 decision_see_images（设置页「窗口设置 · 图片」）。
@@ -1673,8 +1827,6 @@ class MultiDecisionPlugin(BasePlugin):
         # 跟 advanced_enabled 互斥，但两套配置各存各的——切换开关不清空对方的值，
         # 用户想来回试随时能切回去。区间按百分比整数存（20 / 70），运行时再归一到 0~1。
         self.jev_enabled = _as_bool(cfg.get("jev_enabled"), False)
-        self.jev_model = str(cfg.get("jev_model") or "").strip()
-        self.jev_fallback_model = str(cfg.get("jev_fallback_model") or "").strip()
         self.jev_lower = _bounded_int("jev_lower", cfg.get("jev_lower"), int(round(DEFAULT_JEV_LOWER * 100)))
         self.jev_upper = _bounded_int("jev_upper", cfg.get("jev_upper"), int(round(DEFAULT_JEV_UPPER * 100)))
         self.jev_action = normalize_jev_action(cfg.get("jev_action"))
@@ -1690,7 +1842,7 @@ class MultiDecisionPlugin(BasePlugin):
         # 用户 m08755：地址后面接的是哪套协议（SystemOne / OpenAI 兼容）。
         self.jev_api_protocol = str(cfg.get("jev_api_protocol") or "").strip().lower()
         # 用户 m09981：自定义接口的页签列表（JSON 字符串，逐页协议 / 地址 / 模型名）。
-        self.jev_apis = str(cfg.get("jev_apis") or "").strip()
+        self.jev_apis = _coerce("jev_apis", cfg.get("jev_apis"), "")
 
         # Q02：缺键跟设置页一致（默认开）；显式存 False 仍然关。
         self.rest_mode_enabled = _as_bool(cfg.get("rest_mode_enabled"), True)
@@ -1731,10 +1883,10 @@ class MultiDecisionPlugin(BasePlugin):
         # 窗口页也不显示「拉黑」按钮（前端读 /user-blacklist 返回的 enabled）。
         self.user_blacklist_enabled = _as_bool(cfg.get("user_blacklist_enabled"), True)
 
-        self.window_keep = max(1, _as_int(cfg.get("window_keep"), 30))
+        self.window_keep = max(1, _as_int(cfg.get("window_keep"), 20))
         # v3.52（用户 m08226 第 7 条）：一直没触发请求时，窗口攒到「保留 + 缓冲」
         # 就强制裁一次；0 = 关掉这个强制裁切，只按阈值走。
-        self.window_buffer = max(0, _as_int(cfg.get("window_buffer"), 10))
+        self.window_buffer = max(0, _as_int(cfg.get("window_buffer"), 20))
         # 图片缓存上限（用户 m10749 第 5 条）：插件替群友图片留的副本，**每个群组各自**
         # 留几张（用户本轮：「全局设置的是每个群组的上限 不是总的上限，总的上限=全局设置*
         # 群组数量」）。所以这个值不是整个缓存目录的天花板，实际总配额 = 本值 × 群组数，
@@ -1742,9 +1894,6 @@ class MultiDecisionPlugin(BasePlugin):
         # 用户 m06046 图2：600 张（那时是全目录共享一份）两天就攒满，每次收新图都会顺手
         # 删掉一张旧的，记录里刚出现过的图跟着没。默认放到 1500，配合 2 小时的保护期。
         self.media_cache_limit = max(1, _as_int(cfg.get("media_cache_limit"), 1500))
-        # 用户 m24364：其他图片（推文卡片图 tw_）也按每个群 / 私聊各自的上限留，
-        # 默认 40 张；0 = 不限。tw_ 的归属写在 media_owners.json 里。
-        self.media_other_limit = max(0, _as_int(cfg.get("media_other_limit"), 40))
         # 用户 m11091 第 11 条：图片缓存只留最近 N 天 / 最多 N MB，0 = 不限
         self.media_cache_keep_days = max(0, _as_int(cfg.get("media_cache_keep_days"), 30))
         # 用户 m24990：其他图片也补保留天数，默认 30 天；0 = 不限。
@@ -1756,6 +1905,8 @@ class MultiDecisionPlugin(BasePlugin):
         # 所以正常群聊几乎不会摸到上限；设 128 张和 MaiBot 的 max_image_num 一致，
         # 好处是历史内容几乎不变，前缀缓存不会因为「图被换掉」而断。
         self.history_images = max(0, _as_int(cfg.get("history_images"), 128))
+        self.image_dedup = _as_bool(cfg.get("image_dedup"), True)
+        self.burst_images = _as_bool(cfg.get("burst_images"), True)
         # v4.45（用户 m22611）：历史里的动图怎么发给模型，三档互斥——
         # 九帧拼图（默认）/ 原图发送 / 只读首帧；三个都不开＝跳过，图不发。
         # 判定顺序在 window/manager.py 的 _gif_mode 里（grid > original > first > skip）。
@@ -1781,7 +1932,7 @@ class MultiDecisionPlugin(BasePlugin):
         # v4.70（用户 m01237）：转发里的动图八成是表情包，默认整档不发——
         # 只丢动图，静态图照发，正文留 [图片] 占位；实时窗照旧显示。
         self.forward_drop_gif = _as_bool(cfg.get("forward_drop_gif"), True)
-        self.window_trim_threshold = max(1, _as_int(cfg.get("window_trim_threshold"), 60))
+        self.window_trim_threshold = max(1, _as_int(cfg.get("window_trim_threshold"), 80))
         # v3.85（用户 m04418 第 2 条）：撤掉「重启后回填条数」这条设置——群聊窗口
         # 热重载由寄存处接回、私聊另有 window_dm.json 存档，都不需要从框架记忆里回填。
         # 冷启动一律不灌历史，见 window/manager.py 的 collect()。
@@ -1791,9 +1942,8 @@ class MultiDecisionPlugin(BasePlugin):
         # 关掉才整段进窗，请求那边补全配对。老配置里显式关着的照旧保留。
         self.window_drop_tools = _as_bool(cfg.get("window_drop_tools"), True)
         self.trim_strategy = str(cfg.get("trim_strategy") or "mechanical")
-        self.summary_enabled = _as_bool(cfg.get("summary_enabled"), False)
-        self.summary_max_chars = max(60, _as_int(cfg.get("summary_max_chars"), 300))
-        self.summary_line_chars = max(8, _as_int(cfg.get("summary_line_chars"), 40))
+        self.smart_trim_enabled = _as_bool(cfg.get("smart_trim_enabled"), False)
+        self.smart_trim_buffer = max(0, _as_int(cfg.get("smart_trim_buffer"), 70))
 
         # 用户 m13250 第 5 条：设置里撤掉了「记录请求上下文」开关——
         # 请求快照本来就要一直记（跟请求记录一一对应，条数由 trace_keep 管）。
@@ -1846,6 +1996,8 @@ class MultiDecisionPlugin(BasePlugin):
         self.observe_max_chars = max(200, _as_int(cfg.get("observe_max_chars"), 1500))
 
         self.patch_gate = PatchGate(self.ctx, logger=logger)
+        self._final_presets = None
+        self._remove_final_guard = None
         self.engine = DecisionEngine(self)
         self.window = None
         self.request_log = None
@@ -1854,7 +2006,6 @@ class MultiDecisionPlugin(BasePlugin):
         self.hidden = None
         self.store = None
         self.overrides = None
-        self.summaries = None
         # 会话登记簿：老会话照旧，之后第一次出现的会话默认关掉（v3.23）
         self.session_registry = None
         self._recent24_cache = None
@@ -1881,9 +2032,14 @@ class MultiDecisionPlugin(BasePlugin):
         self.media_cache_limit_dm = _bounded_int(
             "media_cache_limit_dm", cfg.get("media_cache_limit_dm"), 200
         )
-        # 用户 m24364：其他图片的私聊默认上限，同样是 40 张。
-        self.media_other_limit_dm = _bounded_int(
-            "media_other_limit_dm", cfg.get("media_other_limit_dm"), 40
+        # 用户 m18875 / m20932：派生缓存单独一行；每个群聊 700、每个私聊 100，
+        # 未归属派生图按群聊上限 700 清理，总量 1500 由 window.manager 兜底。
+        self.derived_cache_limit = max(1, _as_int(cfg.get("derived_cache_limit"), 700))
+        self.derived_cache_limit_dm = _bounded_int(
+            "derived_cache_limit_dm", cfg.get("derived_cache_limit_dm"), 100
+        )
+        self.derived_cache_keep_days = max(
+            0, _as_int(cfg.get("derived_cache_keep_days"), 30)
         )
         # v4.90（用户 m01875 第 1 条）：私聊的显示条数跟群聊一样默认 100。
         self.trace_keep_dm = _bounded_int(
@@ -1935,42 +2091,20 @@ class MultiDecisionPlugin(BasePlugin):
         self.decision_keep_dm = _bounded_int(
             "decision_keep_dm", cfg.get("decision_keep_dm"), 100
         )
-        # 中期摘要（用户第 5 条：早期记录可以先清掉）：最多留多少个会话的摘要，
-        # 以及最多留多少天，0 = 不限。
-        # v4.84（用户 m09179 第 9 条）：这三项挪到「缓存记录」页，默认值改成
-        # 群聊 150 / 私聊 50 / 保留 30 天（原来是 0 / 0 / 56，等于不限）。
-        self.summaries_keep = _bounded_int(
-            "summaries_keep", cfg.get("summaries_keep"), 150
-        )
-        self.summaries_keep_days = _bounded_int(
-            "summaries_keep_days", cfg.get("summaries_keep_days"), 30
-        )
-        self.summaries_keep_dm = _bounded_int(
-            "summaries_keep_dm", cfg.get("summaries_keep_dm"), 50
-        )
-        # v4.54（用户 m18227）：这几类缓存也进「缓存记录」，上限按每个群 / 私聊各自算，
+        # v4.54（用户 m18227）：转发缓存也进「缓存记录」，上限按每个群 / 私聊各自算，
         # 默认值取最近实测用量的约 4 倍；0 = 不限。
         # 用户 m10466：转发图片和原图记录合成一份，上限 / 天数只留一套。
         self.forward_media_keep = _bounded_int(
             "forward_media_keep", cfg.get("forward_media_keep"), 120
-        )
-        self.retry_keep = _bounded_int(
-            "retry_keep", cfg.get("retry_keep"), 120
         )
         # 用户 m19210：私聊默认按群聊的四分之一给，和群聊默认一起组成两套值；
         # 私聊刷得慢、转发也少，这个量够用，又不会让每个私聊都占一大份。
         self.forward_media_keep_dm = _bounded_int(
             "forward_media_keep_dm", cfg.get("forward_media_keep_dm"), 30
         )
-        self.retry_keep_dm = _bounded_int(
-            "retry_keep_dm", cfg.get("retry_keep_dm"), 30
-        )
-        # 用户 m19940：两类新缓存也加 30 天保留线；0 = 不限。
+        # 用户 m19940：转发缓存也加 30 天保留线；0 = 不限。
         self.forward_media_keep_days = _bounded_int(
             "forward_media_keep_days", cfg.get("forward_media_keep_days"), 30
-        )
-        self.retry_keep_days = _bounded_int(
-            "retry_keep_days", cfg.get("retry_keep_days"), 30
         )
         # 会话统计（自适应阈值）文件保留天数。v3.66（用户 m19536 第 1/3 条）：
         # 默认 56 天、下限锁 56，和消息日志一样只能往高调。
@@ -2016,6 +2150,8 @@ class MultiDecisionPlugin(BasePlugin):
 
                 data_dir = os.path.join(tempfile.gettempdir(), PLUGIN_ID, "data")
         self._data_dir = data_dir
+        # 会话登记在布局初始化前就会写盘；必须先识别是否为首次安装。
+        prompt_generation = PromptLayouts.install_generation(data_dir)
         # bot 自己的名字：设置里没填就自动用当前人格名兜底，真正跑起来以后
         # 会被适配器的真实昵称覆盖（见 engine._handle_message）。用来在历史里给
         # assistant 消息加「【名字】」前缀，免得模型把自己说过的话当成别人说的
@@ -2043,13 +2179,6 @@ class MultiDecisionPlugin(BasePlugin):
         # 存插件自己的数据目录，不写框架配置——设置页保存会覆盖框架内存里没有的键。
         self.user_blacklist = UserBlacklist(data_dir)
         # 用户 m07157：用户黑名单总开关（self.user_blacklist_enabled，在 __init__ 里读配置）。
-        # 用户 m13708 第 4/5 条：摘要也按「会话数上限 + 保留天数」剪
-        self.summaries = Summaries(
-            data_dir,
-            keep=self.summaries_keep,
-            keep_days=self.summaries_keep_days,
-            keep_dm=self.summaries_keep_dm,
-        )
         self.store = StateStore(data_dir)
         # 用户 m13708 第 3 条：消息日志与窗口快照各自独立的保留天数。
         # 用户 m18059 第 3/4 条：清理时按「这个会话」的有效设置裁（单群覆盖 > 全局），
@@ -2083,7 +2212,6 @@ class MultiDecisionPlugin(BasePlugin):
         self.window = WindowManager(
             self,
             window_log=self._window_log,
-            summaries=self.summaries,
         )
         self.request_log = RequestLog(
             data_dir,
@@ -2102,6 +2230,13 @@ class MultiDecisionPlugin(BasePlugin):
         # v4.87（用户 m11237 第 4 条）：裸链接卡片的真实标题，抓一次落盘缓存，
         # 之后都走缓存；只认 B 站域名，抓不到就保持卡片上的通用文案。
         self.link_titles = LinkTitles(data_dir)
+        def on_snapshot_saved(sid, record):
+            try:
+                window_observations.remember(self.window, sid, record)
+            finally:
+                self._reminders.note_snapshot(sid, record)
+
+        self.request_log.on_snapshot_saved = on_snapshot_saved
         # 用户 m18492：github.com 的裸链接画成仓库卡，描述 / star / 主语言由后端补；
         # 只认 github.com 与 gist.github.com，抓不到就只留 owner/repo 的骨架。
         self.github_repos = GitHubRepos(data_dir)
@@ -2116,10 +2251,9 @@ class MultiDecisionPlugin(BasePlugin):
                 lambda sid: self.eff("forward_media_keep", sid))
             set_forward_media_keep_days_fn(
                 lambda sid: self.eff("forward_media_keep_days", sid))
-            self.retry_history.set_limit_fn(
-                lambda sid: self.eff("retry_keep", sid))
+            # 用户 m17864：自动重试记录不设条数上限，跟「其他缓存」共用保留天数。
             self.retry_history.set_keep_days_fn(
-                lambda sid: self.eff("retry_keep_days", sid))
+                lambda sid: self.eff("media_other_keep_days", sid))
         except Exception:
             logger.exception("[multi-decision] 注入缓存上限失败（已忽略）")
         # 用户 m14353：启动时回收一次没人引用的转发图。裁索引只 pop 条目、不删文件，
@@ -2216,6 +2350,9 @@ class MultiDecisionPlugin(BasePlugin):
         # 往动态段里塞自己算好的文字，装配侧不用再改。必须先于 PromptLayouts 建好——
         # 布局层渲染时按 getattr(self.plugin, "prompt_modules", None) 取它。
         self.prompt_modules = PromptModuleRegistry()
+        # 智能裁切沿用旧布局的模块键，以保留已有排序和开关。
+        self.prompt_modules.register(SummaryTaskModule(self))
+        self.prompt_modules.register(SubagentPresetsModule())
         # 用户 m20722：别的插件往 system_prompt 里注入的段，第一次见到就登记，布局侧据此
         # 自动补一张只读卡。必须先于 PromptLayouts 建好——布局层按 getattr 取它。
         self.plugin_segs = PluginSegs(data_dir)
@@ -2223,7 +2360,7 @@ class MultiDecisionPlugin(BasePlugin):
         # 插件只能按 QQ 号显示；这里把问适配器要到的真名存下来，重启后也还在。
         self.nick_names = NickNames(data_dir)
         self.engine.nick_names = self.nick_names
-        self.prompt_layouts = PromptLayouts(self, data_dir)
+        self.prompt_layouts = PromptLayouts(self, data_dir, generation=prompt_generation)
         self.engine.store = self.store
         self.engine.overrides = self.overrides
         # 热重载会清空内存状态，这里把上次的计数接上
@@ -2239,6 +2376,15 @@ class MultiDecisionPlugin(BasePlugin):
             logger.exception("[multi-decision] 接回触发器模板失败（已忽略）")
 
         self._takeover_builtin_chat()
+        if getattr(self.ctx, "subagent_mgr", None) is not None:
+            def install_final():
+                self._final_presets = FinalPresets(data_dir)
+                self._remove_final_guard = install_final_guard(
+                    self.ctx, lambda key: self.enabled and key in self._final_presets.ids
+                )
+
+            self.patch_gate.install("subagent_final", "子代理末轮禁用工具", install_final, min_host="3.5.0")
+
         try:
             self.engine.start_silent_loop()
         except Exception:
@@ -2272,7 +2418,7 @@ class MultiDecisionPlugin(BasePlugin):
         logger.info(
             f"[multi-decision] initialized (enabled={self.enabled}, "
             f"decision={self.decision_enabled}, window={self.window_enabled}, "
-            f"mode={self.trigger_mode}, N={self.trigger_threshold}, "
+            f"mode={self._runtime_trigger_mode()}, N={self.trigger_threshold}, "
             f"jitter={('%ss' % self.jitter_seconds) if self.jitter_enabled else 'off'}, "
             f"burst={('%ss' % self.burst_merge_seconds) if self.burst_merge_enabled else 'off'}, "
             f"keep={self.window_keep}, trim_at={self.window_trim_threshold}, "
@@ -2362,6 +2508,12 @@ class MultiDecisionPlugin(BasePlugin):
         return self.prompt_modules.unregister(name)
 
     async def terminate(self):
+        if self._remove_final_guard is not None:
+            try:
+                self._remove_final_guard()
+                self._remove_final_guard = None
+            except Exception:
+                logger.exception("[multi-decision] 卸载子代理末轮保护失败")
         try:
             if self.store is not None and self.engine is not None:
                 self.store.flush(self.engine._persist_data())
@@ -2552,6 +2704,16 @@ class MultiDecisionPlugin(BasePlugin):
     async def _on_im_message(self, event):
         await self.engine.handle_message(event)
 
+    @on.custom_event(priority=Priority.HIGH, event_name="subagent_completed")
+    async def _on_subagent_completed(self, event):
+        # The built-in subagents plugin publishes the original IM notice next.
+        await self.engine.note_subagent_completion(event)
+
+    @on.im_batch_message(priority=Priority.HIGH)
+    async def _on_im_batch_message(self, event):
+        # 别的插件 force 触发的一轮（生图结果通知这类）不会走本插件的待发，这里补回复模型。
+        await self.engine.adopt_foreign_batch(event)
+
     # 用户 m00536：必须排在别的插件的 MEDIUM 钩子之后。nai 这类工具插件是在
     # llm_request 里把 "<工具>_completion" 挂进 user_prompt 的，同优先级时顺序
     # 取决于插件加载顺序——进程重启后 multi-decision 可能先加载，就看不到
@@ -2567,34 +2729,24 @@ class MultiDecisionPlugin(BasePlugin):
         # 用户 m13442 第 4 条：这一轮回复的代理参数由插件接管——框架在 ExecuteAgentStage
         # 与工具循环里现读这四项，都在本钩子之后、同一个任务里，所以在这里塞进 contextvar。
         try:
-            self._apply_agent_limits(sid)
-            # 用户 m8xxx：最后一轮提醒由客户端包装替换，先把 sid 记在这次请求上（同一对象进执行阶段）。
-            try:
-                setattr(request, "_mdp_reply_sid", sid)
-                # 用户 m8xxx：最后一次调用前追加提醒，得知道这一轮的总轮数（与下发框架的值同源）。
-                _limits = self.reply_tool_limits(sid) or {}
-                setattr(request, "_mdp_reply_rounds", int(_limits.get("rounds") or 0))
-            except Exception:
-                pass
+            self._apply_agent_limits(sid, event, request)
         except Exception:
             logger.exception("[multi-decision] 接管代理设置失败（沿用框架值）")
         # 仅抄原模板，不渲染尚未绑定的 format；素材严格按当前 sid 隔离。
         layouts = getattr(self, "prompt_layouts", None)
         if layouts is not None:
-            layouts.capture_native(request, sid)
-            # 用户 m00998 第 3 条：框架在 assemble 阶段才填 format 段的标签清单，那时插件已装配完；
-            # 这里趁 tag_set 已含内置标签先抄一份，设置页预览就能显示真内容。
             try:
-                layouts.remember_tag_set(tag_set)
+                request._mdp_format_scope = getattr(getattr(event, "session", None), "sid", "") or self._sid_of(event)
+                layouts.capture_native(request, sid, tag_set=tag_set)
+                request._mdp_check_late_format = tag_set is not None
             except Exception:
-                logger.debug("[multi-decision] 记标签清单失败（已吞掉）", exc_info=True)
+                logger.debug("[multi-decision] 记原始模板与本轮标签失败（已吞掉）", exc_info=True)
         await self.engine.handle_llm_request(event, request, tag_set)
         # 放在 engine 之后：这时 messages 已经换成窗口快照、system 已修好、
         # 群标识也剥过了，记下来的才是模型真正收到的样子。
         # v3.91（用户 m05856）：进阶决策的工具表与身份环境都取自真实请求——框架没有
         # 「列出所有工具」的接口，就把每一轮真正发出去的那份抄下来。
         try:
-            self.decision_phase.note_tool_set(getattr(request, "tool_set", None))
             self.decision_phase.note_system_prompt(getattr(request, "system_prompt", None))
         except Exception:
             logger.debug("[multi-decision] 记决策素材失败（已吞掉）", exc_info=True)
@@ -2610,43 +2762,87 @@ class MultiDecisionPlugin(BasePlugin):
         try:
             self._apply_reply_tools(request, sid)
         except Exception:
-            logger.exception("[multi-decision] 回复工具按勾选注入失败（保留框架全量）")
+            logger.exception("[multi-decision] 未能记录回复工具候选")
         await self._trace_begin(event, request)
 
     def _apply_reply_tools(self, request, sid: str = "") -> None:
-        """把这一轮回复请求的 tool_set 裁成提示词页勾的那份。
+        """Remember early candidates without removing tools from the child-agent pool."""
+        from .state.request_tool_catalog import tool_map
 
-        还没在提示词页勾过（None）就原样不动：保持框架全量，等用户第一次打开那一页
-        时把当时的全部工具勾上（默认全选），之后才真正按名单来。
-        全不勾＝一个都不给（用户 m11103 定的口径，不回退全量）。
-        用户 m11533：框架里新冒出来的工具（新装的插件带的）自动勾上，不用手动点。
-        """
+        if getattr(self, "prompt_layouts", None) is not None:
+            request._mdp_reply_tool_candidates = tool_map(getattr(request, "tool_set", None))
+
+    @on.llm_request(priority=int(Priority.SYS_LOW) - 1)
+    async def _finalize_reply_tool_policy(self, event, request, tag_set=None, *_):
+        """Match managed format and tool text to the last host TagSet / ToolSet."""
+        from .state.request_tool_catalog import (disabled_names, excludes, layout_inventory,
+                                                 main_reply_tools, managed_control,
+                                                 merge_reply_pool, tool_map)
+
         layouts = getattr(self, "prompt_layouts", None)
-        if layouts is None:
+        if layouts is None or not hasattr(request, "_mdp_reply_tool_candidates"):
             return
-        # 这一轮框架本来要挂的工具名——新出现的会被 reply_tools_for 自动补进勾选。
-        avail = []
-        for tool in (getattr(getattr(request, "tool_set", None), "tools", None) or []):
-            name = str(getattr(tool, "name", "") or "").strip()
-            if name:
-                avail.append(name)
+        raw = getattr(getattr(event, "session", None), "sid", "") or getattr(event, "sid", "")
+        if getattr(request, "_mdp_format_plan", None):
+            try:
+                layouts.finalize_reply_format(request, normalize_sid(raw), tag_set)
+            except Exception:
+                logger.exception("[multi-decision] 发送前复核格式失败，保留已按开关拆分的内容")
+        actual = tool_map(getattr(request, "tool_set", None))
+        candidates = dict(request._mdp_reply_tool_candidates, **actual)
+        native = {n for n, tool in actual.items() if managed_control(self.ctx, tool)}
+        ordinary = [n for n in candidates if n not in native]
+        host_held = excludes(self.ctx, raw, ordinary)
         try:
-            names = layouts.reply_tools_for(avail)
+            excluded_ids = layouts.subagent_excluded_ids("reply", raw)
         except Exception:
-            logger.exception("[multi-decision] 回复工具清单自动补勾失败（按已存的来）")
-            names = layouts.reply_selected_tools()
-        # 裁剪逻辑放在 reply_prompt.apply_reply_tools，离线用例能直接验（用户 m11103）。
-        got = apply_reply_tools(request, names)
-        if not got:
-            return
-        kept, dropped = got
-        logger.info("[multi-decision] %s 回复工具按勾选注入：挂 %d 个（%s），拿掉 %d 个（%s）",
-                    sid or "?", len(kept), ",".join(kept) or "-",
-                    len(dropped), ",".join(dropped) or "-")
+            excluded_ids = ()
+        locked = excludes(self.ctx, raw, ordinary, excluded_ids=excluded_ids)
+        checked = bool(layouts.subagent_checked("reply", raw))
+        native_avail = sorted(native) if checked else []
+        picked = layouts.reply_tools_after_unlock(
+            ordinary + native_avail, locked, host_held, remember=True, persist_new=True)
+        held = locked | disabled_names(self.ctx, raw, ordinary)
+        chosen = set(ordinary if picked is None else picked)
+        native_off = set(layouts.native_off("reply"))
+        if checked:
+            chosen |= {n for n in native if n not in native_off}
+        else:
+            chosen -= set(native)
+        chosen -= native_off
+        allow = chosen - held
+        # 宿主按“所有启用预设”把工具剔出了请求；取消勾选后按勾选重算，
+        # 只把因此解锁、且仍在勾选里的工具用同轮早先记下的对象补回来。
+        pool = merge_reply_pool(candidates, actual, allow, host_held, locked)
+        final = main_reply_tools(request, pool, allow)
+        try:
+            await self._guard_reply_subagent_dispatch(request, raw, raw, final)
+        except Exception:
+            logger.exception("[multi-decision] 回复链子代理派发校验接入失败（按原样继续）")
+        withheld = set(candidates) - set(final)
+        withheld.update(set(layouts.reply_known_tools() or ()) - allow)
+        layouts.finalize_reply_tool_text(request, normalize_sid(raw), final, withheld)
+        layout_inventory(layouts).note(raw, candidates)
+
+    async def _guard_reply_subagent_dispatch(self, request, raw: str, sid: str, final: dict) -> bool:
+        """Let only the presets checked on the prompt page dispatch from the reply chain."""
+        from .state.request_tool_catalog import guard_spawn_tool, raw_scope
+
+        layouts = getattr(self, "prompt_layouts", None)
+        if layouts is None or "spawn_agent" not in (final or {}):
+            return False
+        scope = raw_scope(raw) or raw
+        policy = await layouts.subagent_policy_for(scope)
+        if policy is None:
+            return False  # 拿不到本会话可用名单时不擅自收权
+        doc = layouts.layout("reply", sid)[0]
+        allow = layouts.subagent_spawn_allow("reply", doc, policy)
+        return bool(guard_spawn_tool(request, "spawn_agent", allow))
 
     @on.llm_response(priority=Priority.SYS_HIGH)
     async def _on_llm_response(self, event, llm_resp):
         await self.engine.guard_reply_response(event, llm_resp)
+        self._note_reply_step(event, llm_resp)
         # 用户 m24756：快照在钩子那一刻就渲染好了，框架之后才往 format 段补
         # message_types / root_tags。模型回话时再渲染一遍写回去，记录页才是
         # 模型真正看到的那份。
@@ -2667,6 +2863,10 @@ class MultiDecisionPlugin(BasePlugin):
             self.engine.note_tool_round(event, llm_resp)
         except Exception:
             logger.debug("[multi-decision] 记录工具往返异常（已吞掉）", exc_info=True)
+        try:
+            self.engine.capture_reply_trim(event, llm_resp)
+        except Exception:
+            logger.exception("[multi-decision] 回复裁切信号处理失败（已吞掉）")
         if getattr(llm_resp, "status", None) == "error":
             return
         # v3.54（用户 m14082「早上的几条消息 bot 会重复发送」）：模型偶尔把同一条
@@ -2675,6 +2875,25 @@ class MultiDecisionPlugin(BasePlugin):
         # parse_xml 发送，所以只能在这儿收口（见 decision/output_guard.py）。
         try:
             text = getattr(llm_resp, "text_response", "") or ""
+            # 用户 m09710 图1：中间层把回复按 40 字硬折行，标签被拆坏后宿主 parse_xml
+            # 直接失败，重试虽成功却一条也没发出去。发送前先把标签内部折行修好。
+            text, xml_fixed = repair_reply_xml(text)
+            if xml_fixed:
+                llm_resp.text_response = text
+                logger.warning(
+                    f"[multi-decision] {self._sid_of(event)} 回复 XML 被硬折行拆坏，"
+                    f"已修好再发（{len(text)} 字符）"
+                )
+            # 用户 m36068：模型把正文按 35–50 字硬插换行，断在字中间（「女｜孩子」
+            # 「小卖｜部」）。对照实验证明换行是模型/渠道返回的原文里就有的，插件
+            # 和宿主都没插，所以只能在发送前把断点接回去；记录里的原文不动。
+            text, merged_breaks = merge_soft_breaks(text)
+            if merged_breaks:
+                llm_resp.text_response = text
+                logger.warning(
+                    f"[multi-decision] {self._sid_of(event)} 回复正文被硬插了 "
+                    f"{merged_breaks} 处换行，已接回再发（{len(text)} 字符）"
+                )
             fixed, dropped, moved = dedupe_reply(text)
             if dropped or moved:
                 llm_resp.text_response = fixed
@@ -2701,6 +2920,14 @@ class MultiDecisionPlugin(BasePlugin):
                 )
         except Exception:
             logger.exception("[multi-decision] 回复收口异常（已吞掉）")
+
+        # Filter complete bubbles before the host stores the assistant turn and
+        # pairs each <msg> with a delivery result. Never rewrap what was removed.
+        sid = normalize_sid(self._sid_of(event))
+        kept, blocked = filter_reference_replies(self, sid, getattr(llm_resp, "text_response", None))
+        if blocked:
+            llm_resp.text_response = kept
+            logger.info(f"[multi-decision] {sid} 拦截指向仅供参考用户的回复 {blocked} 条")
 
     @staticmethod
     def _sid_of(event) -> str:
@@ -2729,15 +2956,30 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             logger.exception("[multi-decision] 轨迹记录（工具）异常（已吞掉）")
 
+    @on.step_result(priority=Priority.SYS_HIGH)
+    async def _on_reference_step(self, event, step_result):
+        blocked = remove_blocked_receipts(step_result)
+        capture_sends(self.ctx, event, step_result)
+        try:
+            self._reminders.begin(step_result)
+        except Exception:
+            logger.debug("[multi-decision] 记录提醒边界失败", exc_info=True)
+        if blocked:
+            logger.info(f"[multi-decision] {self._sid_of(event)} 投递前拦截仅供参考回复 {blocked} 条")
+
     @on.message_sent(priority=Priority.LOW)
     async def _on_message_sent(self, event, action, result):
         await self.engine._check_reply_round(getattr(event, "_mdp_reply_round", None))
+        if getattr(result, "_mdp_reference_blocked", False):
+            return  # This was never a send attempt, not a transport error.
         # 实时窗底部的「我刚说了什么」：bot 的回复要等下一轮采集才进历史，
         # 在那之前先挂进待发列表，带名字和时间戳，跟 user 卡片长得一样（v2.26）
         try:
             self.engine.note_sent(event, action, result)
         except Exception:
             logger.exception("[multi-decision] 记 bot 待发消息异常（已吞掉）")
+        if not getattr(result, "ok", False) and not getattr(result, "is_notice", False):
+            event._mdp_reply_trim_failed = getattr(event, "_mdp_reply_round", None)
         if self.tracer is None:
             return
         try:
@@ -2753,6 +2995,10 @@ class MultiDecisionPlugin(BasePlugin):
     @on.final_result(priority=Priority.MEDIUM)
     async def _on_final_result(self, event, final_result):
         await self.engine.guard_reply_final(event, final_result)
+        try:
+            self._reminders.finish(self._sid_of(event), final_result)
+        except Exception:
+            logger.debug("[multi-decision] 无法确认提醒来源", exc_info=True)
         # 用户 m13442 第 4 条：这一轮结束，把接管的代理参数清掉，别漏给同一任务里后面的请求。
         try:
             _REPLY_LIMITS.set(None)
@@ -2908,6 +3154,68 @@ class MultiDecisionPlugin(BasePlugin):
                          "mime_type": r["mime"]} for r in live],
         )
 
+    @register.tool(
+        "view_images",
+        "查看一条消息里没发给模型的连发图片。消息里出现「这组连发图片还有 N 张没发」时，"
+        "如果需要看后面的图就调用它，把这些图取回来。",
+        {
+            "type": "object",
+            "properties": {
+                "message_id": {
+                    "type": "string",
+                    "description": "提示所在消息的 message_id，就是正文里 [message_id: …] 那个数字",
+                },
+            },
+            "required": ["message_id"],
+        },
+    )
+    async def tool_view_images(self, event, message_id: str = ""):
+        mid = str(message_id or "").strip()
+        if not mid:
+            return "缺少 message_id"
+        try:
+            sid = normalize_sid(getattr(event, "sid", "") or "")
+        except Exception:
+            sid = str(getattr(event, "sid", "") or "")
+        try:
+            raw_sid = self.window.raw_sid(getattr(event, "sid", "") or "") if self.window is not None else ""
+        except Exception:
+            raw_sid = ""
+        try:
+            gif_mode = self.window.gif_mode(sid) if self.window is not None else "grid"
+        except Exception:
+            gif_mode = "grid"
+        try:
+            gif_opts = self.window.gif_opts(sid) if self.window is not None else None
+        except Exception:
+            gif_opts = None
+        refs = []
+        if self.window is not None:
+            try:
+                refs = list(self.window.burst_images_of(sid, mid) or [])
+            except Exception:
+                logger.debug("[multi-decision] 取连发隐藏图片失败", exc_info=True)
+                refs = []
+        if not refs:
+            return "这条消息没有没发出去的连发图片（message_id: %s）" % mid
+        got = forward_model_refs(raw_sid, mid, refs, gif_mode, False, gif_opts)
+        live = [r for r in got if r.get("path")]
+        notes = []
+        for r in got:
+            note = str(r.get("note") or "")
+            if note and note not in notes:
+                notes.append(note)
+        if not live:
+            if notes:
+                return "这组连发的图片没有发给模型：" + "".join(notes)
+            return "这组连发的图片都取不到"
+        text = "这组连发还有 %d 张图，已全部附上。%s" % (len(live), "".join(notes))
+        return ToolResult(
+            text=text,
+            media_refs=[{"type": "kira_image_ref", "path": r["path"],
+                         "mime_type": r["mime"]} for r in live],
+        )
+
     def _default_llm_client(self, session=None):
         """框架默认 LLM 客户端；3.2.1 起可以按会话取（会话自己选了模型就用它）。
 
@@ -2971,14 +3279,6 @@ class MultiDecisionPlugin(BasePlugin):
             return client
         return None
 
-    def _trace_model_hint(self, event) -> str:
-        """这一轮真正拿去发请求的模型名（用户 m02939 第 2 条）。"""
-        client = self._trace_client(event)
-        try:
-            name = str(getattr(getattr(client, "model", None), "model_name", "") or "").strip()
-        except Exception:
-            name = ""
-        return name[:80]
 
     def _trace_identity(self, event) -> dict:
         """请求阶段能拿到的真实模型身份（用户 m17729：记录时绑定当时的渠道）。
@@ -3123,16 +3423,13 @@ class MultiDecisionPlugin(BasePlugin):
     _DM_DEFAULT_KEYS = frozenset(
         {
             "media_cache_limit",
-            "media_other_limit",
             "trace_keep",
             "decision_keep",
             # v4.90（发版前审计）：窗口快照显示条数也分群聊 / 私聊两套默认值，
             # 不加进来 eff("window_show", 私聊) 永远读不到 window_show_dm。
             "window_show",
             "windows_keep",
-            "summaries_keep",
             "forward_media_keep",
-            "retry_keep",
             "trigger_probability",
             # 用户 m20823 第 2 条：私聊的「决策模式」不跟全局走，默认关——私聊本来就
             # 该直接回，被决策接管等于每轮多一次调用还常常判成不回。群聊仍看全局。
@@ -3155,6 +3452,8 @@ class MultiDecisionPlugin(BasePlugin):
         ``self.plugin.trigger_threshold`` 会让单群设置失效。
         """
         # v3.13：锁定项不受任何覆盖影响，单群 overrides 里残留的 false 也无效。
+        if key in _MODEL_DEFAULTS:
+            return self._decision_get(key, _MODEL_DEFAULTS[key], sid)
         if key in _LOCKED_ON:
             return True
         default = getattr(self, key, None)
@@ -3221,9 +3520,7 @@ class MultiDecisionPlugin(BasePlugin):
     def _provider_timeout_refs(self, sid: str = "") -> list:
         """收集回复 / 决策 / JEV 实际会用到的宿主模型引用。"""
         refs = []
-        for key in ("reply_model", "reply_fallback_model",
-                    "decision_model", "decision_fallback_model",
-                    "jev_model", "jev_fallback_model"):
+        for key in (k for prefix in _MODEL_FIELDS for k in _model_keys(prefix)):
             try:
                 ref = str(self._decision_get(key, getattr(self, key, ""), sid) or "").strip()
             except Exception:
@@ -3302,7 +3599,7 @@ class MultiDecisionPlugin(BasePlugin):
         """删掉某个会话在本插件里产生的全部记录（不动框架数据库）。
 
         删的是「我们自己写下的东西」：消息日志、窗口日志、请求记录（含轨迹）、
-        备注名、隐藏标记、单群配置、中期摘要、持久化计数，以及内存状态。
+        备注名、隐藏标记、单群配置、持久化计数，以及内存状态。
         框架自己的聊天记录（data.db）不碰。
         """
         sid = str(sid or "").strip()
@@ -3322,7 +3619,6 @@ class MultiDecisionPlugin(BasePlugin):
             "aliases": 0,
             "hidden": 0,
             "overrides": 0,
-            "summary": 0,
             "state": 0,
         }
         errors = [0]
@@ -3351,6 +3647,7 @@ class MultiDecisionPlugin(BasePlugin):
         _step("requests", lambda: self.request_log.purge(sid) if self.request_log is not None else 0)
         # v3.64：轨迹并进请求快照，删请求记录时已经一起没了，这里只清内存
         _quiet("tracer", lambda: self.tracer.purge(sid) if self.tracer is not None else None)
+        _quiet("reminders", lambda: self._reminders.clear(sid))
         _step(
             "media",
             lambda: int((self.window.purge_media_cache(sid) or {}).get("removed") or 0)
@@ -3379,10 +3676,6 @@ class MultiDecisionPlugin(BasePlugin):
             else 0,
         )
         _step(
-            "summary",
-            lambda: 1 if (self.summaries is not None and self.summaries.clear(sid)) else 0,
-        )
-        _step(
             "state",
             lambda: 1
             if (self.store is not None and self.store.drop(sid, self.engine.persist_table()))
@@ -3400,7 +3693,7 @@ class MultiDecisionPlugin(BasePlugin):
         """清掉这个会话攒下的旧记录，但保留配置。
 
         和 purge_session 的区别：别名、隐藏标记、单群覆盖、计数都不动，
-        只清「看的内容」——请求记录（含调用轨迹）、窗口、裁切日志、消息日志、摘要。
+        只清「看的内容」——请求记录（含调用轨迹）、窗口、裁切日志、消息日志。
         用户的原话是「有些信息是昨天或者更早之前的，不如清空重新收集」。
         """
         sid = str(sid or "").strip()
@@ -3410,8 +3703,7 @@ class MultiDecisionPlugin(BasePlugin):
         if not _sid_ok(sid):
             logger.warning(f"[multi-decision] 拒绝清空记录：会话 id 不合法 {sid!r}")
             return {}
-        out = {"requests": 0, "windows": 0, "decisions": 0,
-               "summary": 0, "window": 0}
+        out = {"requests": 0, "windows": 0, "decisions": 0, "window": 0}
         try:
             # Synchronous boundary: withdraw pending retries before deleting their ledger.
             self.engine.clear_record_retries(sid)
@@ -3425,8 +3717,6 @@ class MultiDecisionPlugin(BasePlugin):
                 out["windows"] = self._window_log.purge_session(sid)
             if self._log is not None:
                 out["decisions"] = self._log.purge_session(sid)
-            if self.summaries is not None and self.summaries.clear(sid):
-                out["summary"] = 1
             if self.window is not None and self.window.forget(sid):
                 out["window"] = 1
         except Exception:
@@ -3438,7 +3728,7 @@ class MultiDecisionPlugin(BasePlugin):
         """给设置页用的：全局值 + 该会话的覆盖值 + 哪些键允许覆盖。"""
         globals_map = {}
         for key in PER_SESSION_KEYS:
-            globals_map[key] = getattr(self, key, None)
+            globals_map[key] = self.eff(key) if key in _MODEL_DEFAULTS else getattr(self, key, None)
         data = self.overrides.get(sid) if (sid and self.overrides) else {}
         effective = {}
         for key in PER_SESSION_KEYS:
@@ -3515,6 +3805,10 @@ class MultiDecisionPlugin(BasePlugin):
         self._recent24_cache = (now, data)
         return data
 
+    def _runtime_trigger_mode(self, sid: str = "") -> str:
+        """运行与展示使用同一口径；设置页仍通过 eff 读取原值。"""
+        return DecisionEngine.runtime_trigger_mode(self.eff("trigger_mode", sid))
+
     def _eff_summary(self, sid: str) -> dict:
         """给日志页群组头用的单群配置摘要（全局项不重复给）。"""
         band_rest = self._band_rest_view(sid)
@@ -3524,7 +3818,7 @@ class MultiDecisionPlugin(BasePlugin):
             "window_keep": self.eff("window_keep", sid),
             "window_trim_threshold": self.eff("window_trim_threshold", sid),
             "session_enabled": self.eff("session_enabled", sid),
-            "trigger_mode": self.eff("trigger_mode", sid),
+            "trigger_mode": self._runtime_trigger_mode(sid),
             "trigger_threshold": self.eff("trigger_threshold", sid),
             # v3.23（用户 m45332）：概率模式的会话卡胶囊要显示「实际概率/配置概率」
             "trigger_probability": self.eff("trigger_probability", sid),
@@ -3723,7 +4017,7 @@ class MultiDecisionPlugin(BasePlugin):
                 )
 
         if g("decision_enabled"):
-            mode = g("trigger_mode")
+            mode = self._runtime_trigger_mode(sid)
             if mode == "count":
                 n = g("trigger_threshold")
                 if n <= 2:
@@ -3813,33 +4107,36 @@ class MultiDecisionPlugin(BasePlugin):
                         _where + "还没填密钥，每一轮都会失败（失败时按「决策失败时」处理，"
                         "不会当成 0% 或 50%）。")
             _model = str(g("jev_model") or "").strip()
-            _fb = str(g("jev_fallback_model") or "").strip()
-            if not _model and not compat.has_default_decision():
+            if not _model and g("jev_backend") != "custom" and not compat.has_default_decision():
                 add("error", "jev_model",
                     "JEV 决策开着但没选模型：框架没有默认 decision 模型，必须自己挑一个。")
-            for _nm, _val in (("jev_model", _model), ("jev_fallback_model", _fb)):
+            _keys = None
+            _host_missing = False
+            for _slot, _nm in enumerate(_model_keys("jev"), 1):
+                _val = str(g(_nm) or "").strip()
                 if not _val:
                     continue
                 if _val.startswith("custom:"):
-                    _cid = normalize_jev_api_id(_val.split(":", 1)[1])
+                    _cid = _val.partition(":")[2].strip()
                     if not any(normalize_jev_api_id(p.get("id") or "1") == _cid
                                for p in _pages):
                         add("error", _nm,
                             f"选中的自定义接口 {_cid} 已经不存在了，改选别的或重新加一页。")
                     continue
+                if _host_missing:
+                    continue
                 if not self.jev_phase.available():
                     add("error", "jev_enabled",
                         "当前 KiraAI 版本没有 decision 类模型（需要 3.1.1 及以上），JEV 决策开了也不会工作。")
-                    break
-                try:
-                    _keys = {str(m.get("value") or "") for m in self._jev_models()}
-                except Exception:
-                    _keys = set()
+                    _host_missing = True
+                    continue
+                if _keys is None:
+                    try:
+                        _keys = {str(m.get("value") or "") for m in self._jev_models()}
+                    except Exception:
+                        _keys = set()
                 if _keys and _val not in _keys:
-                    add("warn", _nm,
-                        ("主模型" if _nm == "jev_model" else "备用模型")
-                        + "不是启用中的 decision 类模型，这一轮会失败"
-                        + ("，主模型连续失败时也不会切过去。" if _nm != "jev_model" else "。"))
+                    add("warn", _nm, f"第 {_slot} 个模型不是启用中的 decision 类模型，调用时可能失败。")
 
             low, high = g("jev_lower"), g("jev_upper")
             if not (0 <= low <= high <= 100):
@@ -3976,7 +4273,7 @@ class MultiDecisionPlugin(BasePlugin):
     def _decision_get(self, key, default=None, sid=""):
         """读进阶决策的配置项。
 
-        先读运行中的 ctx.config（框架里存完就生效，不用热重载插件），拿不到再退回
+        先读运行中的 ctx.config；模型项其次取当前实例属性，缺失才回退到
         初始化时的 cfg 快照。默认读的是全局值；给了 sid 就再看这个会话有没有单群
         覆盖（设置页「聊天决策」里逐群存的那份），有就以覆盖值为准。
 
@@ -3992,6 +4289,9 @@ class MultiDecisionPlugin(BasePlugin):
                 hit = True
         except Exception:
             pass
+        if not hit and key in _MODEL_DEFAULTS and hasattr(self, key):
+            base = getattr(self, key)
+            hit = True
         if not hit:
             try:
                 snap = getattr(self, "_cfg_snapshot", None) or {}
@@ -3999,6 +4299,8 @@ class MultiDecisionPlugin(BasePlugin):
                     base = snap[key]
             except Exception:
                 pass
+        if key in _MODEL_DEFAULTS:
+            base = _coerce(key, base, _MODEL_DEFAULTS[key])
         if not sid:
             return base
         ov = getattr(self, "overrides", None)
@@ -4044,7 +4346,7 @@ class MultiDecisionPlugin(BasePlugin):
         左栏下面有自己的设置卡，跟决策那张各存各的、互不影响。
 
         用户 m07137：设置里写几轮就是几轮工具。框架的 max_tool_loop 数的是「总循环
-        次数」（含最后写回复那一轮），所以这里 +1 再交给框架。
+        次数」（含最后写回复那一轮），仅在 _apply_agent_limits 下发时 +1。
         """
         def _read(key, default):
             try:
@@ -4052,18 +4354,39 @@ class MultiDecisionPlugin(BasePlugin):
             except Exception:
                 return default
         return {
-            # 用户 m8xxx：轮数直接按设置值下发（框架第 N 步自己会追加收尾提醒），不再 +1。
             "rounds": _read("reply_tool_rounds", 5),
             "calls_per_turn": _read("reply_tool_calls_per_turn", 5),
             "timeout": _read("reply_tool_timeout", 180),
             "output_tokens": _read("reply_tool_output_tokens", 10000),
         }
 
-    def _apply_agent_limits(self, sid: str = "") -> None:
+    def _apply_agent_limits(self, sid: str = "", event=None, request=None) -> None:
         """把回复侧的四项代理参数塞进 contextvar，框架读配置时就会拿到插件的值。"""
         if not getattr(self, "_limits_patched", False):
             self._limits_patched = _install_agent_limit_patch()
-        _REPLY_LIMITS.set(self.reply_tool_limits(sid))
+        limits = self.reply_tool_limits(sid)
+        if event is not None and request is not None and self._limits_patched:
+            # 执行器浅复制请求；只在同一事件和副本间共享进度，不按会话累计。
+            # 每步成功返回才计一次，主备模型切换不多占工具轮。
+            limits["rounds"] += 1
+            request._mdp_reply_sid = sid
+            request._mdp_reply_rounds = limits["rounds"]
+            event._mdp_reply_budget = request._mdp_reply_budget = {
+                "steps": limits["rounds"], "done": 0,
+            }
+        _REPLY_LIMITS.set(limits)
+
+    @staticmethod
+    def _note_reply_step(event, response) -> None:
+        budget = getattr(event, "_mdp_reply_budget", None)
+        if not budget or getattr(response, "status", None) == "error":
+            return
+        step = getattr(response, "agent_step_index", None) or budget["done"] + 1
+        budget["done"] = step
+        if step >= budget["steps"] and getattr(response, "tool_calls", None):
+            # 未接入客户端包装的旧渠道也不得派发收尾轮的工具。
+            response.tool_calls = []
+            logger.warning("[multi-decision] 已拦截纯回复轮的额外工具请求")
 
     def _decision_models(self) -> list:
         """框架里配好的模型清单。
@@ -4120,12 +4443,7 @@ class MultiDecisionPlugin(BasePlugin):
         return out
 
     def jev_options(self, sid: str = ""):
-        """用户 m06706：JEV 那一套配置（每轮现读，改完立即生效）。
-
-        重试 / 间隔 / 连续失败切换 / 切回等待 / 超时 / 失败动作跟普通决策共用
-        decision_* 那几项（设置页只有一份，用户不用学两套）；开关、模型、备用、
-        区间、动作、人设是 jev_* 独立存的。
-        """
+        """JEV shares retry/timeout settings, but owns its pool, failover and rotation."""
         try:
             opt = jev_options_from_config(lambda k, d=None: self._decision_get(k, d, sid))
         except Exception:
@@ -4155,8 +4473,7 @@ class MultiDecisionPlugin(BasePlugin):
 
         用户 m06706：普通决策仍然只列 llm/vlm，JEV 这里必须看 decision 分组——
         它在 system_config.json 的 provider.model_config["decision"] 底下，不是 llm。
-        框架没有默认 decision 模型，所以列表空就是真空：页面要给诊断，不能给
-        「留空跟随默认」这种不存在的承诺。
+        留空时能否跟随默认由宿主的默认决策槽决定。
         """
         try:
             return self.jev_phase.models()
@@ -4318,10 +4635,16 @@ class MultiDecisionPlugin(BasePlugin):
             "identity": bool(ident),
         }
 
+    async def _layout_with_reminders(self, kind, sid, **kwargs):
+        data = await self.prompt_layouts.payload(kind, sid, **kwargs)
+        return dict(data, **self._final_preset_settings(),
+                    reminder_sources=self._reminders.sources(data.get("context_sid")),
+                    reminder_candidates=self._reminders.candidates() if kind != "jev" else [])
+
     @_api("GET", "/prompt-layout")
     async def api_prompt_layout(self, kind: str = "decision", sid: str = ""):
         try:
-            return await self.prompt_layouts.payload(kind, str(sid or "").strip())
+            return await self._layout_with_reminders(kind, str(sid or "").strip())
         except (ValueError, TypeError) as exc:
             return {"ok": False, "code": "INVALID_LAYOUT", "error": str(exc)}
 
@@ -4340,9 +4663,7 @@ class MultiDecisionPlugin(BasePlugin):
             sid = str((body or {}).get("sid") or "")
             if not sid:
                 sid = self._decision_pick_sid()
-            # 现取一次框架当前模板，再抄进本地副本——不写死出厂文案，跟框架升级同步。
-            rows = await self.prompt_layouts.refresh_live(sid)
-            info = self.prompt_layouts.capture_defaults(rows, source="框架当前模板 · 手动同步")
+            info = await self.prompt_layouts.sync_defaults(sid)
             if not info.get("ok"):
                 return {"ok": False, "code": "SYNC_FAILED",
                         "error": str(info.get("error") or "同步失败：框架这次没给到可保存的段")}
@@ -4358,7 +4679,7 @@ class MultiDecisionPlugin(BasePlugin):
         try:
             if "layout" not in body or body["layout"] is None:
                 raise ValueError("草稿预览必须包含 layout；空 system 请提交空文档")
-            return await self.prompt_layouts.payload(body.get("kind", "decision"), str(body.get("sid") or "").strip(), draft=body["layout"])
+            return await self._layout_with_reminders(body.get("kind", "decision"), str(body.get("sid") or "").strip(), draft=body["layout"])
         except (ValueError, TypeError) as exc:
             return {"ok": False, "code": "INVALID_LAYOUT", "error": str(exc)}
 
@@ -4368,10 +4689,14 @@ class MultiDecisionPlugin(BasePlugin):
             if "layout" not in body:
                 raise ValueError("保存必须包含 layout；null 表示恢复继承")
             kind, sid = body.get("kind", "decision"), str(body.get("sid") or "").strip()
-            result = self.prompt_layouts.save(kind, sid, body["layout"], body.get("expected_revision"))
+            if "addition_action" in body:
+                result = self.prompt_layouts.save_addition(kind, sid, body["layout"], body.get("expected_revision"),
+                                                          body["addition_action"])
+            else:
+                result = self.prompt_layouts.save(kind, sid, body["layout"], body.get("expected_revision"))
             if not result.get("ok"):
                 return result
-            return await self.prompt_layouts.payload(kind, sid)
+            return await self._layout_with_reminders(kind, sid)
         except (ValueError, TypeError) as exc:
             return {"ok": False, "code": "INVALID_LAYOUT", "error": str(exc)}
         except OSError as exc:
@@ -4389,7 +4714,7 @@ class MultiDecisionPlugin(BasePlugin):
             result = self.prompt_layouts.dismiss_notice(kind, sid, str(body.get("module") or ""))
             if not result.get("ok"):
                 return result
-            return await self.prompt_layouts.payload(kind, sid)
+            return await self._layout_with_reminders(kind, sid)
         except (ValueError, TypeError) as exc:
             return {"ok": False, "code": "INVALID_LAYOUT", "error": str(exc)}
         except OSError as exc:
@@ -4405,10 +4730,24 @@ class MultiDecisionPlugin(BasePlugin):
         """
         kind = str(body.get("kind") or "decision").strip().lower()
         try:
+            # 用户 m11792：子代理专用的工具不允许写进主模型勾选，服务端再挡一道。
+            from .state.request_tool_catalog import excludes
+            wanted = [n for n in (body.get("names") or []) if isinstance(n, str)]
+            guard = set(wanted) | set(n for n in (body.get("available") or []) if isinstance(n, str))
+            if kind not in ("decision", "reply"):
+                raise ValueError("请选择决策或回复页")
+            from .state.request_tool_catalog import resolve_scope
+            ctx = getattr(self, "ctx", None)
+            sid = str(body.get("sid") or "").strip()
+            raw = await resolve_scope(ctx, sid)
+            held = excludes(ctx, raw, guard, excluded_ids=self.prompt_layouts.subagent_excluded_ids(kind, sid))
+            kept = [n for n in wanted if n not in held]
             if kind == "reply":
-                names = self.prompt_layouts.set_reply_tools(body.get("names") or [])
+                names = self.prompt_layouts.set_reply_tools(
+                    kept, available=body.get("available") or [],
+                    native_off=body.get("native_off"))
             else:
-                names = self.prompt_layouts.set_tools(body.get("names") or [])
+                names = self.prompt_layouts.set_tools(kept, native_off=body.get("native_off"))
             return {"ok": True, "kind": kind, "names": names,
                     "layout_revision": self.prompt_layouts.revision()}
         except (ValueError, TypeError) as exc:
@@ -4416,6 +4755,44 @@ class MultiDecisionPlugin(BasePlugin):
         except OSError as exc:
             logger.exception("[multi-decision] 保存工具勾选失败")
             return {"ok": False, "code": "SAVE_FAILED", "error": str(exc)}
+
+    def _final_preset_settings(self):
+        return {
+            "subagent_final_ids": sorted(self._final_presets.ids) if self._final_presets else [],
+            "subagent_final_available": self._remove_final_guard is not None,
+        }
+
+    @_api("POST", "/prompt-subagent-final")
+    async def api_prompt_subagent_final(self, body: dict):
+        """只保存一个预设的末轮策略，不修改本页的清单勾选和提示词布局。"""
+        if self._remove_final_guard is None:
+            return {"ok": False, "error": "当前宿主未接入子代理末轮保护"}
+        key = body.get("id") if isinstance(body, dict) else None
+        if not key or not any(key == row["id"] for row in preset_display_rows(self.ctx)):
+            return {"ok": False, "error": "预设已不可用，请刷新子代理清单"}
+        try:
+            self._final_presets.set_enabled(key, body.get("enabled"))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except OSError:
+            logger.exception("[multi-decision] 保存末轮禁用工具设置失败")
+            return {"ok": False, "error": "未能保存末轮设置，已保留原值"}
+        return {"ok": True, **self._final_preset_settings()}
+
+    @_api("POST", "/prompt-subagents")
+    async def api_prompt_subagents(self, body: dict):
+        """用户 m11792：子代理清单的勾选——传被排除的预设 ID，空表就是全部注入。"""
+        try:
+            kind = body.get("kind")
+            excluded = self.prompt_layouts.set_subagent_excluded(kind, body.get("excluded"))
+            return {"ok": True, "kind": kind, "excluded": excluded,
+                    "layout_revision": self.prompt_layouts.revision()}
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "code": "INVALID_SUBAGENTS", "error": str(exc)}
+        except OSError as exc:
+            logger.exception("[multi-decision] 保存子代理勾选失败")
+            return {"ok": False, "code": "SAVE_FAILED", "error": str(exc)}
+
 
     @_api("GET", "/prompt-templates")
     async def api_prompt_templates(self):
@@ -4478,6 +4855,16 @@ class MultiDecisionPlugin(BasePlugin):
                 "tools": list(opt.tools or []),
                 "model": opt.model,
                 "fallback": opt.fallback,
+                "model_3": opt.model_3,
+                "model_4": opt.model_4,
+                "model_5": opt.model_5,
+                "rotation_enabled": opt.rotation_enabled,
+                "rotation_count": opt.rotation_count,
+                "reasoning_effort": opt.reasoning_effort,
+                "fallback_reasoning_effort": opt.fallback_reasoning_effort,
+                "reasoning_effort_3": opt.reasoning_effort_3,
+                "reasoning_effort_4": opt.reasoning_effort_4,
+                "reasoning_effort_5": opt.reasoning_effort_5,
                 "retry": opt.retry,
                 "retry_delay": opt.retry_delay,
                 "fail_switch": opt.fail_switch,
@@ -4495,8 +4882,8 @@ class MultiDecisionPlugin(BasePlugin):
         """用户 m01874：设置页红点——哪些模型还没配。
 
         只报「真的会用到、而且现在没有」的：回复模型（留空时看框架默认模型）、
-        决策模型（留空时看框架快速模型）、JEV 模型（框架没有默认 decision 模型）。
-        备用模型留空不算——那是可选的，用户明确说过不用亮。
+        决策模型（留空时看框架快速模型）、JEV 模型（框架 decision 或自定义页）。
+        空备用槽不报缺失。
         """
         sid = str(sid or "").strip()
         try:
@@ -4519,7 +4906,7 @@ class MultiDecisionPlugin(BasePlugin):
 
         no_model = "框架里还没有任何模型，先去框架设置里加一个。"
         missing = []
-        if not _val("reply_model") and not main_ok:
+        if not _val("reply_model") and not _val("reply_fallback_model") and not main_ok:
             missing.append({
                 "key": "reply_model", "page": "prompt", "pane": "reply",
                 "label": "回复模型",
@@ -4532,29 +4919,51 @@ class MultiDecisionPlugin(BasePlugin):
                 "hint": no_model if not models else "框架没配快速模型，这里也没选，决策跑不起来。",
             })
         if mode == "jev":
-            jm = _val("jev_model")
-            if not jm and not compat.has_default_decision():
+            try:
+                jev_ids = {m["value"] for m in self._jev_models() if m.get("value")}
+            except Exception:
+                jev_ids = set()
+            try:
+                pages = {str(item.get("id") or ""): item for item in self.jev_options(sid).apis or []}
+            except Exception:
+                pages = {}
+            if not _val("jev_model") and _val("jev_backend").lower() != "custom" and not compat.has_default_decision():
                 missing.append({
                     "key": "jev_model", "page": "prompt", "pane": "jev",
                     "label": "JEV 模型",
                     "hint": "JEV 决策开着但没选模型，框架没有默认的 decision 模型可以顶。",
                 })
-            elif jm.startswith("custom:"):
-                pid = jm.partition(":")[2]
-                page = None
-                try:
-                    for one in (self.jev_options(sid).apis or []):
-                        if str(one.get("id") or "") == pid:
-                            page = one
-                            break
-                except Exception:
-                    page = None
-                if page is not None and not str(page.get("model") or "").strip():
-                    missing.append({
-                        "key": "jev_model", "page": "prompt", "pane": "jev",
-                        "label": "JEV 模型",
-                        "hint": "选的是自定义接口，但那一页没填模型名。",
-                    })
+
+        # Empty backups are optional. A selected but removed model is not an empty slot.
+        host_ids = {m["value"] for m in models if m.get("value")}
+        active = {"reply": "回复"}
+        if mode == "llm":
+            active["decision"] = "决策"
+        elif mode == "jev":
+            active["jev"] = "JEV"
+        for prefix, label in active.items():
+            ids = jev_ids if prefix == "jev" else host_ids
+            for slot, suffix in enumerate(("model", "fallback_model", "model_3", "model_4", "model_5"), 1):
+                key = f"{prefix}_{suffix}"
+                ref = _val(key)
+                if not ref:
+                    continue
+                if prefix == "jev" and ref.startswith("custom:"):
+                    page = pages.get(ref.partition(":")[2].strip())
+                    if page is None:
+                        hint = "选中的自定义接口不存在，请重新选择。"
+                    elif not str(page.get("model") or "").strip():
+                        hint = "选的是自定义接口，但那一页没填模型名。"
+                    else:
+                        continue
+                elif ids and ref not in ids:
+                    hint = "选中的模型已不存在或未启用，请重新选择。"
+                else:
+                    continue
+                missing.append({
+                    "key": key, "page": "prompt", "pane": prefix,
+                    "label": f"{label} 模型 {slot}", "hint": hint,
+                })
         return {"ok": True, "sid": sid, "mode": mode, "missing": missing}
 
     @_api("GET", "/jev-options")
@@ -4595,6 +5004,11 @@ class MultiDecisionPlugin(BasePlugin):
             "config": {
                 "model": opt.model,
                 "fallback": opt.fallback,
+                "model_3": opt.model_3,
+                "model_4": opt.model_4,
+                "model_5": opt.model_5,
+                "rotation_enabled": opt.rotation_enabled,
+                "rotation_count": opt.rotation_count,
                 "backend": normalize_jev_backend(opt.backend),
                 "api_base": opt.api_base,
                 # 用户 m08755 衍生：两套协议目标路径不同，报给页面的也得跟着换。
@@ -4828,7 +5242,9 @@ class MultiDecisionPlugin(BasePlugin):
         payload = [{"role": "system", "content": system_text}] + list(msgs)
         clients = []
         try:
-            clients = self.engine._reply_model_clients(sid) or []
+            clients = self.engine._reply_model_clients(sid, preview=True) or []
+        except NoReplyModel as exc:
+            return {"ok": False, "error": str(exc), "result": {}}
         except Exception:
             logger.exception("[multi-decision] 回复测试取回复模型失败（改用框架默认模型）")
             clients = []
@@ -4914,6 +5330,9 @@ class MultiDecisionPlugin(BasePlugin):
                 ranges = self.engine._rest_ranges(sid)
         except Exception:
             ranges = []
+        active = self.engine is not None and self.engine._bands_on(sid)
+        adaptive = active and self._runtime_trigger_mode(sid) == "adaptive"
+        rest_p = self.engine._rest_probability(sid) if active and ranges else None
         out_bands = []
         for it in bands:
             start, end, value = int(it[0]), int(it[1]), int(it[2])
@@ -4927,9 +5346,12 @@ class MultiDecisionPlugin(BasePlugin):
                         break
                 except (TypeError, ValueError):
                     continue
+            # v 保留可编辑的段值；p 和判定一致，是节奏修正前的时段基础概率。
+            is_rest = (start, end) in ranges
+            base = rest_p if is_rest and rest_p is not None else value
             tuned = None
             manual = False
-            if sid and self.band_tune is not None:
+            if sid and adaptive and not is_rest and self.band_tune is not None:
                 try:
                     # v3.84（用户 m04084 第 1/2 条）：调参结果按星期分桶存，读也要按今天取；
                     # 段概率被手工改过时 BandTuner 会打 manual 标，页面据此显示「手动」。
@@ -4943,12 +5365,12 @@ class MultiDecisionPlugin(BasePlugin):
                 "s": start,
                 "e": end,
                 "v": value,
-                "p": float(tuned) if tuned is not None else float(value),
+                "p": float(tuned) if tuned is not None else float(base),
                 "tuned": tuned is not None,
                 "manual": manual,
                 "tr": want_rounds or 0,
                 "tp": want_rate or 0,
-                "rest": bool((start, end) in ranges),
+                "rest": is_rest,
                 "m_day": row.get("m_day"),
                 "t_day": row.get("t_day"),
                 "r_day": row.get("r_day"),
@@ -5165,23 +5587,26 @@ class MultiDecisionPlugin(BasePlugin):
         # 最近 24 小时花费：上面那批 token 乘用户手填的单价（用户 m02080 第 4 条）
         try:
             if self.pricing is not None:
-                # 用户 m04493：同一个模型可能落成 pid:mid 与模型名两个 key，先归并再计价
-                # 用户 m30814 第 6 条：第三方插件的探针花费也并进这份 totals，只并一次；
-                # 不写回 today["tokens"]，token 卡仍只算回复/决策的账本。
-                _tk = self._merge_probe_totals(today.get("tokens") or {}, 24)
-                _alias = self._model_alias(_tk, extra=self.pricing.all().keys())
-                today["cost"] = self.pricing.summarize(
-                    self._merge_model_totals(_tk, _alias),
-                    prices=self._canon_prices(self.pricing.all(), _alias))
+                prices = self.pricing.all()
+                core = today.get("tokens") or {}
+                usage, alias, periods, history = await self._priced_usage(core, prices, 24)
+                rates = self._canon_prices(self.pricing.all(), alias)
+                self._seed_channel_prices(rates, usage.get("models") or {}, alias)
+                today["cost"] = self.pricing.summarize(usage, prices=rates)
+                today["history_cost"] = self.pricing.summarize(history, prices=periods.prices, hidden=())
+                # Keep standalone token and latency stats limited to core rounds.
+                current, closed = periods.split(self._merge_model_totals(core, alias))
+                today["tokens"] = current
+                today["history_tokens"] = closed
         except Exception:
             logger.debug("[multi-decision] 计算最近 24 小时花费失败", exc_info=True)
         # light=1：概览卡片只用 tokens 的汇总与 kinds，不用逐模型 usage；
         # 设置页更是只要 sessions / aliases / hidden。把 models 剥掉，
         # 一份 overview 从 ~94KB 降到 ~12KB。
         if light:
-            _tk = today.get("tokens")
-            if isinstance(_tk, dict):
-                _tk.pop("models", None)
+            for field in ("tokens", "history_tokens"):
+                if isinstance(today.get(field), dict):
+                    today[field].pop("models", None)
         # 用户第 4 条：概览卡和缓存记录页必须说同一件事，所以这里直接用缓存表
         # （_cache_kinds）的数字，不再走 _disk_usage 的目录统计——那个会把转发图
         # fw_ / 推文图 tw_ / 未归属的图全算进 media_cache（线上 1086 MB），而缓存页
@@ -5207,7 +5632,7 @@ class MultiDecisionPlugin(BasePlugin):
                 "enabled": self.enabled,
                 "decision_enabled": self.decision_enabled,
                 "window_enabled": self.window_enabled,
-                "trigger_mode": self.trigger_mode,
+                "trigger_mode": self._runtime_trigger_mode(),
                 "trigger_threshold": self.trigger_threshold,
                 "window_keep": self.window_keep,
                 "window_trim_threshold": self.window_trim_threshold,
@@ -5469,6 +5894,7 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m00942 图1：引用里的转发卡也要画全所有图，和主卡同一个口径。
             forward_media_for_mid=forward_media_for_mid,
             original_media_for_mid=original_media_for_mid,
+            burst_media_for_mid=burst_media_for_mid,
             media_by_digest=media_cache_by_digest,
         )
         native_display = {mid: item["display"] for mid, item in zip(want, projected)}
@@ -5510,14 +5936,8 @@ class MultiDecisionPlugin(BasePlugin):
             re.I,
         )
         def snapshot_row(rec, mid):
-            """记录里同一 mid 的 display_messages 那行：请求当时算好的展示投影。"""
-            rows = rec.get("display_messages") or []
-            if not isinstance(rows, list):
-                return None
-            for row in rows:
-                if isinstance(row, dict) and display_message_id(row, text_of_content=content_text) == mid:
-                    return row
-            return None
+            """记录里同一 mid 的展示投影：messages 与 incoming 两份都看，取正文最全的一行。"""
+            return _quote_display_row(rec, mid, owner_body_of)
 
         def owner_body_of(row):
             """展示行里的正文：去掉「[时间] [message_id: …] [user_nickname: …] | 」这层头。"""
@@ -5547,7 +5967,7 @@ class MultiDecisionPlugin(BasePlugin):
             """把一份快照里命中的 mid 补进 out；只认外层 owner，嵌套引用的 id 不算。"""
             if not isinstance(rec, dict):
                 return
-            for original in rec.get("messages") or []:
+            for original in _quote_owner_rows(rec):
                 item = original if isinstance(original, dict) else {"content": getattr(original, "content", "")}
                 # Only the explicit/outer owner may match; a nested quoted id never does.
                 mid = display_message_id(item, text_of_content=content_text)
@@ -5790,33 +6210,7 @@ class MultiDecisionPlugin(BasePlugin):
         user_counted = self.window.counted_user(sid)
         live_counted = counted
         live_size = self.window.size(sid)
-        if not messages and self.request_log is not None and self.eff("session_enabled", sid) is not False:
-            # 窗口状态只在内存里，热重载/重启后就空了。请求记录还在盘上，
-            # 拿最近一轮的快照顶上，页面才不会一打开就说「窗口是空的」。
-            last = self.request_log.last_snapshot(sid)
-            if last:
-                raw = last.get("messages") or []
-                original_messages = raw
-                messages = view_of(
-                    raw,
-                    raw_sid=self.window.raw_sid(sid)
-                    or (self.engine._raw_sids.get(sid) if self.engine is not None else "")
-                    or "",
-                )
-                counted = count_messages(raw)
-                user_counted = count_messages(
-                    [
-                        m
-                        for m in raw
-                        if str(
-                            (m.get("role") if isinstance(m, dict) else getattr(m, "role", ""))
-                            or ""
-                        )
-                        == "user"
-                    ]
-                )
-                last_ts = last.get("ts") or 0.0
-                source = "last_request"
+        # 已裁空的窗口、仅待发或仅被排除的窗口均不从上次请求恢复。
         # A single read-only batch supplies display-only ownership for both lists.
         raw_sid = self.window.raw_sid(sid)
         pending = self.window.pending_of(sid)
@@ -5841,12 +6235,18 @@ class MultiDecisionPlugin(BasePlugin):
                                  # 否则卡片只画框架挂的前 3 张，后面全是 🖼 / 🙂 占位。
                                  forward_media_for_mid=forward_media_for_mid,
                                  original_media_for_mid=original_media_for_mid,
+                                 burst_media_for_mid=burst_media_for_mid,
                                  media_by_digest=media_cache_by_digest)
+        # 只用同会话组装和同事件续步核对当前窗口，不改变窗口本体。
+        messages = await asyncio.to_thread(
+            project_display_rows, messages, sid=sid, window=self.window,
+            request_log=self.request_log)
         pending = project_items(pending, raw_sid, native_rows, public_media=public_media,
                                 text_of_content=content_text, forward_display_proof_for_mid=forward_display_proof_for_mid,
                                 forward_proof_items=pending,
                                 forward_media_for_mid=forward_media_for_mid,
                                 original_media_for_mid=original_media_for_mid,
+                                burst_media_for_mid=burst_media_for_mid,
                                 media_by_digest=media_cache_by_digest)
         # 用户 m17018 图2：跳过记录不随窗口裁切清理，窗口早就翻过去的老消息会一直挂在
         # 页面底部（用户看到「未进入上下文」里躺着两条早就不在窗口里的视频）。
@@ -5857,7 +6257,10 @@ class MultiDecisionPlugin(BasePlugin):
         # 时间序列里找第一个比它晚的位置。以前按 after_mid（挡下那一刻窗口的最后一条），
         # 文件到达时对应消息还在待发，锚点就落到更早的历史消息后面（用户 m13127 图1/图3）。
         # 被拉黑的消息本体也在这里标成虚线，跟快照走同一套（用户 m32048 第 4 条）。
-        skipped = self._apply_skips(skipped, [*messages, *pending], time.time())
+        skipped = self._apply_skips(skipped, [*messages, *pending], time.time(), full=True)
+        if source == "live" and hasattr(self.window, "mark_reference_rows"):
+            messages = self.window.mark_reference_rows(sid, messages)
+            pending = self.window.mark_reference_rows(sid, pending)
         return {
             "ok": True,
             "sid": sid,
@@ -5870,11 +6273,11 @@ class MultiDecisionPlugin(BasePlugin):
             "keep": self.eff("window_keep", sid),
             "threshold": self.eff("window_trim_threshold", sid),
             "enabled": self.eff("window_enabled", sid),
-            "messages": messages,
+            "messages": self._reminders.rows(sid, messages),
             "source": source,
+            "observations": window_observations.live(self.window, sid, messages + pending, self.request_log),
             "last_ts": last_ts,
-            "pending": pending,
-            "summary": self.window.summary_info(sid),
+            "pending": self._reminders.rows(sid, pending),
             # 用户 m5411：被「文件/视频不进上下文」挡下来的消息，页面单独一组画虚线框，
             # 只给界面看，不进窗口、不进待发、不参与条数统计。
             "skipped": skipped,
@@ -5914,6 +6317,8 @@ class MultiDecisionPlugin(BasePlugin):
                 "ts": float(it.get("ts") or 0),
                 "sid": sid,
                 "reply": bool(it.get("decision_reply")),
+                # 行投影已处理旧记录，最近决策不再用模型理由猜触发方式。
+                "smart_trim_forced": it.get("smart_trim_forced") is True,
                 "reason": str(it.get("decision_reason") or ""),
                 "say": str(it.get("decision_say") or ""),
                 "failed": bool(it.get("failed")),
@@ -5922,15 +6327,6 @@ class MultiDecisionPlugin(BasePlugin):
                 "elapsed": float(it.get("decision_elapsed") or 0),
             }
         return {}
-
-    @_api("POST", "/summary-clear")
-    async def api_summary_clear(self, sid: str = ""):
-        """清空某个会话的中期摘要（窗口历史不受影响）。"""
-        if not sid or self.window is None:
-            return {"ok": False, "detail": "没有指定会话"}
-        cleared = self.window.clear_summary(sid)
-        return {"ok": True, "sid": sid, "cleared": cleared,
-                "summary": self.window.summary_info(sid)}
 
     def _stall_seconds(self, sid: str = "") -> int:
         """左栏竖杠判「卡住」的秒数：跟着看门狗走，但一定比它早。
@@ -6146,8 +6542,11 @@ class MultiDecisionPlugin(BasePlugin):
                 by_r24 = (self._recent24() or {}).get("by_session") or {}
             except Exception:
                 by_r24 = {}
+        clock_source = getattr(self.engine, "subagent_clocks", None)
+        clocks = clock_source() if callable(clock_source) else {}
         for it in items:
             sid = it.get("sid") or ""
+            it["subagent_running_since"], it["subagent_running_count"] = clocks.get(sid, (0, 0))
             session_enabled = self.eff("session_enabled", sid)
             # 完整列表要回显上轮窗口条数；轻量状态拍仅在请求索引没有时间时回查。
             if (not it.get("window") and self.request_log is not None
@@ -6223,7 +6622,7 @@ class MultiDecisionPlugin(BasePlugin):
             )
             it["counter"] = int(getattr(st, "counter", 0) or 0) if st is not None else 0
             it["threshold"] = int(self.eff("trigger_threshold", sid) or 0)
-            it["trigger_mode"] = str(self.eff("trigger_mode", sid) or "")
+            it["trigger_mode"] = str(self._runtime_trigger_mode(sid) or "")
             if not light:
                 agg = by_r24.get(sid) or {}
                 it["r24_messages"] = int(agg.get("messages") or 0)
@@ -6240,6 +6639,7 @@ class MultiDecisionPlugin(BasePlugin):
         if light:
             keep = {
                 "sid", "busy", "queued", "busy_since", "busy_seconds",
+                "subagent_running_since", "subagent_running_count",
                 "stalled", "last_error", "retry_count", "retry_in",
                 "muted", "muted_skipped", "last_mark", "last_mark_ago",
                 "counter", "threshold", "trigger_mode",
@@ -6504,6 +6904,9 @@ class MultiDecisionPlugin(BasePlugin):
             prices = self.pricing.all() if self.pricing is not None else {}
         except Exception:
             prices = {}
+        # Include deleted representatives even when only their alias occurs in this span.
+        gone = set(self.pricing.hidden()) if self.pricing is not None else set()
+        extra.extend(sorted(gone - set(extra)))
         groups = {}
         for name, stat in models.items():
             if not isinstance(stat, dict):
@@ -6519,22 +6922,32 @@ class MultiDecisionPlugin(BasePlugin):
             stat = {"model_name": name}
             prov = self._auto_provider(name, stat)
             groups.setdefault((prov, self._model_canon(name)), []).append(name)
-        # 用户 m04883：被用户从价目表删掉的 key（pricing.json 的 hidden）不能当代表——
-        # 它会被 gone 过滤掉，整组的花费就跟着丢了（决策柱因此又变成「未定价」）。
-        try:
-            gone = set(self.pricing.hidden()) if self.pricing is not None else set()
-        except Exception:
-            gone = set()
+        # A missing or duplicated display label must not let another provider's call
+        # reopen a removed model. Keep ambiguous name-only records in their own bucket.
+        partitions = []
+        for (_prov, label), names in groups.items():
+            by_pid = {}
+            for name in names:
+                pid = str((models.get(name) or {}).get("provider_id") or "").strip()
+                if not pid and name != label and ":" in name:
+                    pid = name.partition(":")[0]
+                by_pid.setdefault(pid, []).append(name)
+            if len(by_pid.keys() - {""}) > 1:
+                partitions.extend((label, keys) for keys in by_pid.values())
+            else:
+                partitions.append((label, names))
         alias = {}
         used = set()
-        for (_prov, label), names in groups.items():
+        for label, names in partitions:
             if len(names) == 1:
                 alias[names[0]] = names[0]
                 used.add(names[0])
                 continue
-            # 代表优先用「key 就是模型名」的那个，其次有价的，最后 token 最多的；
-            # 但只在没被删掉的 key 里挑，全被删了才退回全部（整组一起藏）。
-            pool = [n for n in names if n not in gone] or names
+            # Keep a separately priced live alias visible. Otherwise a deleted row must
+            # also hide the old usage of its unpriced aliases, until a new event arrives.
+            live = [n for n in names if n not in gone]
+            deleted = [n for n in names if n in gone]
+            pool = live if any(n in prices for n in live) else deleted or live
             # 用户 m17729：两个渠道同名时会各成一组，代表不能撞在同一个 key 上，
             # 否则新渠道那行会被 alias 并进旧渠道，看起来还是继承了历史。
             free = [n for n in pool if n not in used] or pool
@@ -6567,7 +6980,8 @@ class MultiDecisionPlugin(BasePlugin):
             if old is None:
                 out[dst_key] = copy.deepcopy(val)
                 continue
-            for field in ("in", "out", "cache"):
+            # 用户 m13945：按次价也要跟着归并，不然重排后那一行的按次价会丢。
+            for field in ("in", "out", "cache", "per_call"):
                 cur, new = old.get(field), val.get(field)
                 if new and (not cur or k == dst_key):
                     old[field] = new
@@ -6588,9 +7002,10 @@ class MultiDecisionPlugin(BasePlugin):
             prices = self.pricing.all() if self.pricing is not None else {}
         except Exception:
             prices = {}
+        cleared = self.pricing.cleared() if hasattr(self.pricing, "cleared") else set()
         for name in (seen or {}):
             key = str(name)
-            if key in out or alias.get(key, key) != key:
+            if key in out or key in cleared or alias.get(key, key) != key:
                 continue
             canon = self._model_canon(key)
             base = out.get(canon) or prices.get(canon)
@@ -6637,6 +7052,49 @@ class MultiDecisionPlugin(BasePlugin):
         merged["models"] = out
         return merged
 
+    async def _priced_usage(self, totals: dict, models: dict, span: int):
+        """Share the same model grouping, child attribution and probe deduplication on both pages."""
+        end = time.time()
+        children = await subagent_pricing.read_calls(self, end - span * 3600, end)
+        extra = list(models) + sorted({c["model"] for c in children} - set(models))
+        skip = subagent_pricing.probe_filter(children, usage_probe.TRANSPARENT_PLUGINS)
+        probe = self._probe_model_stats(span, skip=skip)
+        sources = dict(probe)
+        sources.update(totals.get("models") or {})
+        alias = self._model_alias({"models": sources}, extra=extra)
+        totals = self._merge_model_totals(totals, alias)
+        totals = self._merge_probe_totals(totals, span, probe=probe, aliases=alias)
+        totals = subagent_pricing.merge(totals, children, alias)
+        if self.pricing is not None:
+            self.pricing.reveal_used(totals.get("models") or {}, alias)
+        periods = BillingPeriods(self.pricing, alias)
+        current, history = periods.split(totals)
+        return current, alias, periods, history
+
+    def _history_rows(self, periods, history, cost):
+        """Build read-only rows from usage in the selected range, never from live rates."""
+        parts = {p["model"]: p for p in cost.get("parts", [])}
+        plugins = {(p["model"], p["plugin_id"]): p for p in cost.get("plugin_parts", [])}
+        rows = []
+        for key, stat in history["models"].items():
+            record = periods.periods[key]
+            part = parts.get(key, {})
+            name = record["model"]
+            price = record["price"] or {}
+            rows.append({
+                **record, "source_model": str(stat.get("source_model") or name),
+                **{k: stat.get(k, 0) for k in ("input", "output", "cached", "rounds",
+                                               "decision_rounds", "reply_rounds", "calls")},
+                "model_name": self._display_model_name(str(stat.get("model_name") or name)),
+                "provider_name": price.get("provider") or self._auto_provider(name, stat),
+                "plugins": (self._row_plugins(stat, key, plugins)
+                            + subagent_pricing.model_rows(stat, key, plugins)),
+                "unpriced": record["price"] is None, "cost": float(part.get("cost") or 0),
+                "approximate": bool(part.get("approximate")),
+            })
+        return sorted(rows, key=lambda row: row["archived_at"], reverse=True)
+
+
     @_api("GET", "/pricing")
     async def api_pricing(self, hours: int = 24):
         """API 价目：手填的单价 + 最近一段时间的用量与花费。
@@ -6656,30 +7114,24 @@ class MultiDecisionPlugin(BasePlugin):
         cost = None
         alias = {}
         price_view = None
+        history_rows, history_cost = [], None
         try:
-            totals = {}
-            if self.tracer is not None:
-                totals = self.tracer.recent_totals(span) or {}
-                # 用户 m21592：同一个模型、同一个渠道在账本里可能落在两个 key 上
-                # （框架有时只回报模型名，有时回报 provider_id:model_id），表格里就
-                # 成了两行——一行有价、一行「未定价」。计价和展示前先归并成一份。
-                alias = self._model_alias(totals, extra=models.keys())
-                totals = self._merge_model_totals(totals, alias)
-            # 用户本轮第 ① 条：探针账本里的模型（排序 / 嵌入 / 传输层 LLM）并进
-            # totals["models"]——必须在 seen 之前，价目表的行和花费卡片都从 totals
-            # 取，只并 seen 的话用户填完单价「花费」也不会变。
-            totals = self._merge_probe_totals(totals, span)
+            totals = (self.tracer.recent_totals(span) or {}) if self.tracer is not None else {}
+            totals, alias, periods, history = await self._priced_usage(totals, models, span)
             seen = totals.get("models") or {}
             if self.pricing is not None:
-                # 用户 m04493：价目表按归并后的 key 重排，否则有量的那行查不到价
+                # Prices may have changed while awaiting the independent usage sources.
+                models = self.pricing.all()
                 price_view = self._canon_prices(models, alias)
                 price_view = self._seed_channel_prices(price_view, seen, alias)
                 cost = self.pricing.summarize(totals, prices=price_view)
+                history_cost = self.pricing.summarize(history, prices=periods.prices, hidden=())
+                history_rows = self._history_rows(periods, history, history_cost)
         except Exception:
+            logger.warning("[multi-decision] 计算分期价目失败", exc_info=True)
             seen = {}
             cost = None
-        # 价目页删掉的模型（pricing.json 的 hidden）：哪怕最近 24 小时还在用，
-        # 也不许再回到列表里，否则用户删了它又冒出来（用户本轮第 3 条）。
+        # The remaining hidden keys have no later usage evidence.
         gone = set()
         if self.pricing is not None:
             try:
@@ -6706,12 +7158,13 @@ class MultiDecisionPlugin(BasePlugin):
             plug_parts[(str(_pp.get("model") or ""), str(_pp.get("plugin_id") or ""))] = _pp
         active = set()
         for _name, _stat in seen.items():
-            if not isinstance(_stat, dict):
+            if not isinstance(_stat, dict) or _name in gone:
                 continue
             _tok = int(_stat.get("input") or 0) + int(_stat.get("output") or 0)
             if _tok > 0 or cost_of.get(str(_name), 0.0) > 0:
                 active.add(str(_name))
         rows = []
+        cleared = self.pricing.cleared() if hasattr(self.pricing, "cleared") else set()
         # 两边取并集：价目里有但最近没用到的也要列出来，不然想改价还得重新跑一遍
         for name in sorted(set(price_view) | set(seen)):
             if name in gone:
@@ -6741,6 +7194,8 @@ class MultiDecisionPlugin(BasePlugin):
                     "out": _as_price(price.get("out")),
                     # 缓存命中的单价单列一项（用户 m03616 第 1 条）：命中部分按它算钱
                     "cache": _as_price(price.get("cache")),
+                    # 用户 m13945：按次单价（元 / 次），0 = 关。
+                    "per_call": _as_price(price.get("per_call")),
                     "input": int(stat.get("input") or 0),
                     "output": int(stat.get("output") or 0),
                     "cached": int(stat.get("cached") or 0),
@@ -6749,7 +7204,8 @@ class MultiDecisionPlugin(BasePlugin):
                     "reply_rounds": int(stat.get("reply_rounds") or 0),
                     "calls": int(stat.get("calls") or 0),
                     # 用户 m14599：这一行是哪个插件调的、各调了几次（名字走覆盖名）。
-                    "plugins": self._row_plugins(stat, name, plug_parts),
+                    "plugins": (self._row_plugins(stat, name, plug_parts)
+                                + subagent_pricing.model_rows(stat, name, plug_parts)),
                     "model_name": self._display_model_name(
                         str(stat.get("model_name") or ("快速决策模型" if name == "fast" else name))),
                     "provider_id": str(stat.get("provider_id") or ""),
@@ -6759,6 +7215,7 @@ class MultiDecisionPlugin(BasePlugin):
                     "model_id": str(stat.get("model_id") or ""),
                     "identity_source": str(stat.get("identity_source") or "legacy_unknown"),
                     "active": name in active,
+                    "price_cleared": name in cleared and name not in price_view,
                     # 用户 m23442：没存过高峰设置的模型，周末按高峰算（勾选框默认不勾）。
                     "peak": price.get("peak") or {
                         "enabled": False, "in": None, "out": None, "cache": None,
@@ -6766,8 +7223,14 @@ class MultiDecisionPlugin(BasePlugin):
                     },
                 }
             )
+        # 用户 m34537：切换去掉后，同渠道同模型、单价没变过的旧账并回当前行；
+        # 单价变过的仍留一行只读旧账。这里只动展示副本，历史账本原样不动。
+        if cost is not None and history_cost is not None and history_rows:
+            rows, history_rows, cost, history_cost = pricing_merge.merge_archives(
+                rows, history_rows, cost, history_cost, price_view or {}, alias)
         zone = time.tzname[1 if time.daylight and time.localtime().tm_isdst > 0 else 0]
         return {"ok": True, "unit": PRICE_UNIT, "hours": span, "rows": rows, "cost": cost,
+                "history": history_rows, "history_cost": history_cost,
                 "active": sorted(active), "timezone": zone}
 
     def _row_plugins(self, stat, model: str = "", parts=None) -> list:
@@ -6944,7 +7407,7 @@ class MultiDecisionPlugin(BasePlugin):
                 continue
         return keys
 
-    def _probe_model_stats(self, span: int) -> dict:
+    def _probe_model_stats(self, span: int, skip=None) -> dict:
         """探针账本里这段时间的模型用量，摊成价目表能用的 {模型名: 统计}。
 
         用户本轮第 ① 条：排序 / 嵌入只记了用量没记模型，价目表里根本看不到
@@ -6963,6 +7426,8 @@ class MultiDecisionPlugin(BasePlugin):
             start = end - max(1, int(span)) * 3600
             ledger_keys = None
             for row in usage_probe.iter_records(start, end):
+                if skip is not None and skip(row):
+                    continue
                 plugin = str(row.get("plugin") or "unknown").strip() or "unknown"
                 if plugin == "unknown":
                     continue
@@ -6970,13 +7435,12 @@ class MultiDecisionPlugin(BasePlugin):
                 key = str(row.get("model_name") or "").strip() or ref
                 if not key:
                     continue
-                inp = max(0, _as_int(row.get("in"), 0))
-                outp = max(0, _as_int(row.get("out"), 0))
-                cached = min(inp, max(0, _as_int(row.get("cached"), 0)))
                 try:
                     ts = float(row.get("ts") or 0.0)
                 except (TypeError, ValueError):
                     ts = 0.0
+                event = probe_event(row, ts)
+                inp, outp, cached = event["input"], event["output"], event["cached"]
                 # 透明代理只是把请求转给真正的调用方，不能作为归属插件。
                 # 没有 token 的调用不产生费用，也不进价目表；账本已经记过的
                 # 同一次调用直接跳过，避免和本插件自己的用量重复相加。
@@ -7020,12 +7484,7 @@ class MultiDecisionPlugin(BasePlugin):
                     _pu["output"] += outp
                     _pu["cached"] += cached
                     _pu["calls"] += 1
-                stat["usage"].append({
-                    "input": inp, "output": outp, "cached": cached,
-                    "ts": ts, "kind": "probe", "timestamp_source": "request_start",
-                    # 用户 m19461 图7：这次调用是哪个插件花的，计价时按它分账。
-                    "plugin": _pid,
-                })
+                stat["usage"].append(dict(event, kind="probe", plugin=_pid))
             for stat in out.values():
                 # 探针没有「轮次」概念，用调用次数顶上。
                 stat["rounds"] = stat["calls"]
@@ -7034,17 +7493,20 @@ class MultiDecisionPlugin(BasePlugin):
             return {}
         return out
 
-    def _merge_probe_totals(self, totals, span: int) -> dict:
+    def _merge_probe_totals(self, totals, span: int, skip=None, *, probe=None, aliases=None) -> dict:
         """把探针账本的模型用量并进 totals["models"]（用户本轮第 ① 条）。
 
         必须并进 totals 而不是只并进 seen：价目表的行和花费卡片都从 totals 取，
         只并 seen 的话用户填完单价「花费」也不会变。同名相加，不覆盖。
         """
-        probe = self._probe_model_stats(span)
+        if probe is None:
+            probe = (self._probe_model_stats(span, skip=skip) if skip is not None
+                     else self._probe_model_stats(span))
         if not probe:
             return totals
         base = dict((totals or {}).get("models") or {}) if isinstance(totals, dict) else {}
         for name, stat in probe.items():
+            name = (aliases or {}).get(name, name)
             old = base.get(name)
             if not isinstance(old, dict):
                 base[name] = stat
@@ -7111,7 +7573,7 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             logger.debug("[multi-decision] 价目页补其他插件计价失败（已忽略）", exc_info=True)
 
-    def _probe_kinds(self, points, price_view):
+    def _probe_kinds(self, points, price_view, skip=None, *, days=None):
         """用户 m00001：把用量探针记下的其他插件调用补成价目页的额外柱子。
 
         返回 (by_point, all_kinds, extra_kinds)：
@@ -7130,7 +7592,8 @@ class MultiDecisionPlugin(BasePlugin):
             hi = points[-1].get("end")
             if lo is None or hi is None:
                 return by_point, all_kinds, extra_kinds
-            days = usage_probe.totals(lo, hi)
+            if days is None:
+                days = BillingPeriods(None, {}).probe_days(usage_probe.iter_records(lo, hi), skip)
             if not days:
                 return by_point, all_kinds, extra_kinds
             keys = set()
@@ -7186,14 +7649,7 @@ class MultiDecisionPlugin(BasePlugin):
                                 ms["input"] += int(mb.get("in") or 0)
                                 ms["output"] += int(mb.get("out") or 0)
                                 ms["cached"] += int(mb.get("cached") or 0)
-                                ms["usage"].append({
-                                    "input": int(mb.get("in") or 0),
-                                    "output": int(mb.get("out") or 0),
-                                    "cached": int(mb.get("cached") or 0),
-                                    "ts": day_ts + 43200,
-                                    "kind": "reply",
-                                    "timestamp_source": "request_start",
-                                })
+                                ms["usage"].extend(mb["usage"])
                 for key, slot in buckets.items():
                     slot["tokens"] = slot["input"] + slot["output"]
                     slot["rounds"] = slot["calls"]
@@ -7265,27 +7721,34 @@ class MultiDecisionPlugin(BasePlugin):
                 _prices = self.pricing.all()
             except Exception:
                 _prices = {}
-        alias = self._model_alias(data.get("all") or {}, extra=_prices.keys())
+        buckets = data.get("buckets") or []
+        children = []
+        if buckets:
+            children = await subagent_pricing.read_calls(self, buckets[0]["start"], buckets[-1]["end"])
+        per_bucket = subagent_pricing.split_calls(children, buckets)
+        child_models = {c["model"] for c in children}
+        extra = list(_prices) + sorted(child_models - set(_prices))
+        alias = self._model_alias(data.get("all") or {}, extra=extra)
+        if self.pricing is not None:
+            self.pricing.reveal_used((data.get("all") or {}).get("models") or {}, alias, children)
+            _prices = self.pricing.all()
         # 用户 m04493：价目表按归并后的 key 重排，图上按天计价才查得到价
         price_view = self._canon_prices(_prices, alias)
-        # 用户 m20332：价目表里手填的渠道优先（框架不回报 provider 的模型只能靠人补）。
-        prov_of = {}
-        if self.pricing is not None:
-            try:
-                prov_of = {str(k): str((v or {}).get("provider") or "")
-                           for k, v in _prices.items()}
-            except Exception:
-                prov_of = {}
-        # 价目表里删掉的模型（hidden）在图上也不画：表格已经藏了，图上再冒出来
-        # 就成了「两个 deepseek-flash」那种重复图例（用户 m20332 截图里的问题）。
-        gone = set()
-        if self.pricing is not None:
-            try:
-                gone = set(self.pricing.hidden())
-            except Exception:
-                gone = set()
-        # 用户 m04493：删除名单也按归并后的 key 算；用户 m04883：只算自己就是代表的
-        gone = {k for k in gone if alias.get(k, k) == k}
+        seen = set((data.get("all") or {}).get("models") or {}) | child_models
+        self._seed_channel_prices(price_view, {alias.get(k, k) for k in seen}, alias)
+        periods = BillingPeriods(self.pricing, alias)
+        price_view.update(periods.prices)
+        prepared = []
+        for bucket, calls in zip(buckets, per_bucket):
+            totals = self._merge_model_totals(bucket.get("totals") or {}, alias)
+            prepared.append(dict(bucket, totals=subagent_pricing.merge(totals, calls, alias)))
+        totals = self._merge_model_totals(data.get("all") or {}, alias)
+        data = dict(data, buckets=prepared, all=subagent_pricing.merge(totals, children, alias))
+        buckets = prepared
+        prov_of = {k: str(v.get("provider") or "") for k, v in price_view.items()}
+        gone = set(self.pricing.hidden()) if self.pricing is not None else set()
+        gone = {k for k in gone if alias.get(k, k) == k and not periods.has_history(k)}
+
         # 用户 m21274：柱子按功能分——决策 / JEV 决策 / 回复各自的 token。
         # kinds.decision 里含 JEV，modes.jev 只记 JEV，所以普通决策 = decision - jev。
         def _fn_tokens(bucket, minus=None):
@@ -7334,6 +7797,13 @@ class MultiDecisionPlugin(BasePlugin):
             for fn, bucket in kinds.items():
                 bucket["priced"] = bool(priced.get(fn)) or int(bucket.get("tokens") or 0) <= 0
                 bucket["estimated"] = bool(estimated.get(fn))
+            for name, source in (totals.get("kinds") or {}).items():
+                if source.get("subagent"):
+                    price = by_kind.get(name) or {}
+                    kinds[name] = dict(_fn_tokens(source), calls=source["calls"],
+                                       cost=round(float(price.get("total") or 0.0), 4),
+                                       priced=bool(price.get("priced")),
+                                       estimated=bool(price.get("estimated")))
             return kinds
 
         # 用户 m05232：11-03～11-07 的回复行写账时还没记模型名（B3.1.0 之前），整片挂在
@@ -7389,8 +7859,8 @@ class MultiDecisionPlugin(BasePlugin):
                 slot["priced"] = bool(slot["priced"]) or bool(one.get("priced"))
                 slot["estimated"] = bool(slot["estimated"]) or bool(one.get("estimated"))
 
-        for idx, item in enumerate(data.get("buckets") or []):
-            totals = self._merge_model_totals(item.get("totals") or {}, alias)
+        for idx, item in enumerate(buckets):
+            totals = item["totals"]
             # 这一天有没有「没有模型身份」的回复用量；有才需要补价。
             fb = None
             unknown = (totals.get("models") or {}).get("未记录模型")
@@ -7407,7 +7877,7 @@ class MultiDecisionPlugin(BasePlugin):
             money = None
             if self.pricing is not None:
                 try:
-                    money = self.pricing.summarize(totals, prices=price_view, fallback=fb)
+                    money = periods.chart_cost(self.pricing, totals, price_view, fb)
                 except Exception:
                     money = None
             if money:
@@ -7426,6 +7896,7 @@ class MultiDecisionPlugin(BasePlugin):
                     slot["cached"] += int(part.get("cached") or 0)
                     slot["cost"] += float(part.get("cost") or 0.0)
                     slot["unset"] = bool(slot["unset"]) and bool(part.get("unset"))
+                    slot["has_unpriced"] = bool(slot.get("has_unpriced") or part.get("has_unpriced") or part.get("unset"))
                     slot["estimated"] = bool(slot["estimated"]) or bool(part.get("estimated"))
                 _agg_sum(agg["by_kind"], money.get("by_kind"))
                 _agg_sum(agg["by_mode"], money.get("by_mode"))
@@ -7478,7 +7949,11 @@ class MultiDecisionPlugin(BasePlugin):
             })
         # 用户 m00001：其他插件（尤其 Alife）的模型调用不经过宿主工作流，账本里没有；
         # 这里把用量探针记下的真实 token 按同一个桶补成额外的柱子。
-        probe_by_point, probe_all, extra_kinds = self._probe_kinds(points, price_view)
+        skip = subagent_pricing.probe_filter(children, usage_probe.TRANSPARENT_PLUGINS)
+        probe_days = {}
+        if buckets and usage_probe.is_installed():
+            probe_days = periods.probe_days(usage_probe.iter_records(buckets[0]["start"], buckets[-1]["end"]), skip)
+        probe_by_point, probe_all, extra_kinds = self._probe_kinds(points, price_view, days=probe_days)
         if probe_by_point:
             for point in points:
                 point["kinds"].update(probe_by_point.get(str(point.get("key") or ""), {}))
@@ -7511,7 +7986,7 @@ class MultiDecisionPlugin(BasePlugin):
                 money = None
                 if self.pricing is not None:
                     try:
-                        money = self.pricing.summarize(totals, prices=price_view, fallback=fb)
+                        money = periods.chart_cost(self.pricing, totals, price_view, fb)
                     except Exception:
                         money = None
                 return {"label": str(item.get("label") or ""),
@@ -7535,7 +8010,8 @@ class MultiDecisionPlugin(BasePlugin):
         parts = []
         total = {"tokens": 0, "rounds": 0, "cost": 0.0, "priced": False}
         currency = ""
-        all_totals = self._merge_model_totals(data.get("all") or {}, alias)
+        all_totals = data["all"]
+        extra_kinds.extend(subagent_pricing.extra_kinds(all_totals))
         # 2026-11-18 审查 M10：区间合计直接用逐日累加的结果，不再拿 all_totals 重算一遍，
         # 否则补价只落在柱子上、合计与饼图把「未记录模型」当未定价，同页两处数字对不上。
         money_all = None
@@ -7563,7 +8039,7 @@ class MultiDecisionPlugin(BasePlugin):
                     meta = (all_totals.get("models") or {}).get(pkey) or {}
                     parts.append({
                         "model": pkey,
-                        "model_name": self._display_model_name(str(meta.get("model_name") or "")),
+                        "model_name": self._display_model_name(str(meta.get("model_name") or pkey)),
                         "provider_name": (str(meta.get("provider_name") or "").strip()
                                           or prov_of.get(pkey, "")
                                           or self._auto_provider(pkey, meta)),
@@ -7576,7 +8052,7 @@ class MultiDecisionPlugin(BasePlugin):
                         "calls": int(meta.get("calls") or 0),
                         # 用户 m05865：调用分布还要按模型看，轮数跟「按功能」那张饼一个口径。
                         "rounds": int(meta.get("rounds") or 0),
-                        "unset": bool(part.get("unset")),
+                        "unset": bool(part.get("unset")), "has_unpriced": bool(part.get("has_unpriced")),
                     })
         total["tokens"] = int(all_totals.get("total") or 0)
         total["rounds"] = int(all_totals.get("rounds") or 0)
@@ -7616,8 +8092,7 @@ class MultiDecisionPlugin(BasePlugin):
     async def api_pricing_delete(self, values: str = ""):
         """删掉一个模型的价目（用户本轮第 3 条：价目页模型名左边那个删除按钮）。
 
-        values 是 JSON：{"model": "模型名"}。删除是持久的——模型名写进 pricing.json
-        的 hidden，单价一起清掉；不提供「恢复」接口，想恢复就重新填一次价目。
+        Freeze the effective rate at deletion and wait for new dated usage.
         """
         if self.pricing is None:
             return {"ok": False, "detail": "插件还没初始化完"}
@@ -7631,12 +8106,76 @@ class MultiDecisionPlugin(BasePlugin):
         if not model:
             return {"ok": False, "detail": "缺少 model"}
         try:
-            hidden = self.pricing.hide(model)
+            # A displayed row may take its price from another key of the same provider.
+            prices = self.pricing.all()
+            span = _as_int(data.get("hours"), 24)
+            span = span if span in (24, 168, 720) else 24
+            totals = {}
+            label = self._model_canon(model)
+            if self.tracer is not None and (":" in model or any(
+                    k != model and self._model_canon(k) == label for k in prices)):
+                totals = self.tracer.recent_totals(span)
+            alias = self._model_alias(totals, extra=set(prices) | {model})
+            key = alias.get(model, model)
+            related = [k for k, rep in alias.items() if rep == key and k != model]
+            effective = self._canon_prices(prices, alias)
+            self._seed_channel_prices(effective, [key], alias)
+            hidden = self.pricing.hide(model, related, price=effective.get(key))
         except Exception:
             logger.exception("[multi-decision] 删除价目失败")
             return {"ok": False, "detail": "删除失败，详情看日志"}
         logger.info(f"[multi-decision] 已删除价目 {model}（价目页共隐藏 {len(hidden)} 个模型）")
         return {"ok": True, "hidden": hidden}
+    def _fixed_asset_files(self) -> list:
+        """固定缓存里没有时间戳的两份素材：表情图与示例 gif。"""
+        out = []
+        roots = []
+        cache = _media_cache_root()
+        if cache is not None:
+            roots.append(Path(cache) / "emoji")
+        roots.append(Path(str(self._data_dir)) / "gif_preview")
+        for root in roots:
+            try:
+                if root.is_dir():
+                    out.extend([p for p in root.iterdir() if p.is_file()])
+            except OSError:
+                logger.debug("[multi-decision] 扫固定素材失败（已忽略）", exc_info=True)
+        return out
+
+
+    def _fixed_cache_stats(self) -> tuple:
+        """固定缓存（用户 m17864）：昵称、提示词来源、模型名三份一次性缓存。
+
+        统计昵称、提示词来源、模型名、表情图与示例 gif 五份一次性缓存的条数与文件占用；
+        用户 m18476 起也提供「清理 30 天前 / 清理全部」。任何一份读失败都按 0 算，不能拖垮缓存页。
+        """
+        count = 0
+        size = 0
+        try:
+            st = self.nick_names.stats()
+            count += int(st.get("count") or 0)
+            size += int(st.get("bytes") or 0)
+        except Exception:
+            logger.debug("[multi-decision] 统计昵称缓存失败（已忽略）", exc_info=True)
+        try:
+            st = self.prompt_layouts.stats()
+            count += int(st.get("count") or 0)
+            size += int(st.get("bytes") or 0)
+        except Exception:
+            logger.debug("[multi-decision] 统计提示词来源失败（已忽略）", exc_info=True)
+        try:
+            st = self.tracer.name_cache_stats()
+            count += int(st.get("count") or 0)
+            size += int(st.get("bytes") or 0)
+        except Exception:
+            logger.debug("[multi-decision] 统计模型名缓存失败（已忽略）", exc_info=True)
+        for path in self._fixed_asset_files():
+            try:
+                count += 1
+                size += int(path.stat().st_size or 0)
+            except OSError:
+                continue
+        return count, size
 
     def _cache_kinds(self, sid: str = "") -> list:
         """插件自己产生的缓存，一类一行（用户 m11091 第 11 条；m13250 第 6 条补全）。
@@ -7653,7 +8192,6 @@ class MultiDecisionPlugin(BasePlugin):
         - 请求快照 / 调用轨迹是每会话一个子目录、一秒一份，数文件数即份数；
         - 消息日志 / 窗口快照一天一个 .jsonl、多会话混写，必须数**非空行数**（记录条数），
           以前数文件数只能数出「有几天记录」，看着就像只有 5 份；
-        - 中期摘要一个会话一条，所以数是「摘要会话数」；
         - 会话统计是自适应阈值的账本（每会话 <sid>.json 的按天计数 + requests.jsonl /
           tokens.jsonl 两本用量账），条数如实统计。
         """
@@ -7680,8 +8218,9 @@ class MultiDecisionPlugin(BasePlugin):
                  limit_follow: str = "", days=0, days_key: str = "",
                  per_session: bool = False, clearable: bool = True,
                  limit_dm=0, limit_key_dm: str = "", limit_fixed: bool = False,
+                 days_fixed: bool = False,
                  global_only: bool = False, sub: str = "",
-                 clear_days: int = 7):
+                 clear_days: int = 30):
             size = int(size or 0)
             out.append({
                 "key": key,
@@ -7702,14 +8241,17 @@ class MultiDecisionPlugin(BasePlugin):
                 "days_key": days_key,
                 "per_session": bool(per_session),
                 "clearable": bool(clearable),
+                "session_clearable": bool(clearable and key == "requests"),
                 "limit_fixed": bool(limit_fixed),
+                # 用户 m20145 第 3 条：派生缓存的天数只有全局值，单会话视图画只读。
+                "days_fixed": bool(days_fixed),
                 # v4.84（用户 m09738）：这一类的上限 / 天数只按全局算（后端只吃全局值），
                 # 选中某个会话时这两格画成只读，别让人以为改了会生效。
                 "global_only": bool(global_only),
                 # 用户 m14353：数量那一格下面补一行小字（转发图片用它报「N 张图」）。
                 "sub": str(sub or ""),
-                # 用户 m14386：每类缓存「清理 N 天前」的 N 可以不一样（用量账本用 30 天）。
-                "clear_days": int(clear_days or 7),
+                # 用户 m19026：每类缓存「清理 N 天前」统一按 30 天。
+                "clear_days": int(clear_days if clear_days is not None else 30),
             })
 
         # 图片缓存：上限 / 天数由媒体缓存自己那三条管，按张数算
@@ -7719,9 +8261,13 @@ class MultiDecisionPlugin(BasePlugin):
                 media = self.window.media_cache_stats(sid) or media
         except Exception:
             pass
+        media_bytes = int(media.get("bytes") or 0)
+        if not sid:
+            # 用户 m18875：索引与归属文件也随图片缓存一起删，占用要算进来。
+            media_bytes += int(media.get("meta_bytes") or 0)
         _row("media", "图片缓存", "张",
              "聊天里出现过的图片，原图被清理后还能显示。",
-             media.get("count"), media.get("bytes"),
+             media.get("count"), media_bytes,
              limit=_eff("media_cache_limit"), limit_key="media_cache_limit", limit_unit="张",
              limit_dm=_dm("media_cache_limit"), limit_key_dm="media_cache_limit_dm",
              days=_eff("media_cache_keep_days"), days_key="media_cache_keep_days")
@@ -7734,17 +8280,30 @@ class MultiDecisionPlugin(BasePlugin):
                      "找不到所属会话的旧图片，随图片缓存一起清理。",
                      media.get("unknown_count"), media.get("unknown_bytes"),
                      clearable=False)
-        # 用户 m24364：推文图也按会话归属，所以单群 / 私聊视图同样要露出这一行，
-        # 否则只能改全局默认，改不了这个群自己的上限。数量为 0 也保留，方便先设上限。
-        _row("media_other", "其他图片缓存", "张",
-             "推文卡片等非聊天图片，超出上限或天数时先删最早的。",
-             media.get("other_count"), media.get("other_bytes"),
-             limit=_eff("media_other_limit"), limit_key="media_other_limit",
-             limit_unit="张/会话",
-             limit_dm=_dm("media_other_limit"),
-             limit_key_dm="media_other_limit_dm",
-             days=_eff("media_other_keep_days"),
-             days_key="media_other_keep_days")
+        # 用户 m20145 第 3 条：派生缓存（原「派生图缓存」）不再只在全局视图出现——
+        # 切到单个群 / 私聊时整行消失，用户会以为这项没了。统计本身按全局归属算，
+        # 单会话里把 700 / 100 / 30 天画成只读（后端也只吃全局值），并标「全局」。
+        dstat = {}
+        try:
+            if self.window is not None:
+                dstat = self.window.derived_cache_stats() or {}
+        except Exception:
+            logger.exception("[multi-decision] 统计派生图缓存失败")
+        d_count = int(dstat.get("count") or 0)
+        d_bytes = int(dstat.get("bytes") or 0)
+        d_unknown = int(dstat.get("unknown_count") or 0)
+        d_limit = _eff("derived_cache_limit")
+        _row("derived", "派生缓存", "张",
+             "动图拼图和静态图压缩生成的副本，删掉后下次用到会重新生成。",
+             d_count, d_bytes,
+             limit=d_limit, limit_key="derived_cache_limit", limit_unit="张",
+             limit_dm=_dm("derived_cache_limit"),
+             limit_key_dm="derived_cache_limit_dm",
+             days=self.derived_cache_keep_days,
+             days_key="derived_cache_keep_days",
+             clear_days=30, global_only=True,
+             limit_fixed=bool(sid), days_fixed=bool(sid),
+             sub="" if sid else "未归属 {:,} 张".format(d_unknown))
 
         # v4.90（用户 m01133 第 2 条）：回复 / 裁切 / 决策三种快照合成一个「窗口快照」概念。
         # 它们本来就是同一种东西——当时的窗口存档，同一个目录（requests/<sid>/*.json）、
@@ -7783,49 +8342,6 @@ class MultiDecisionPlugin(BasePlugin):
              days=_eff("requests_keep_days"),
              days_key="requests_keep_days", per_session=True)
 
-        # 中期摘要也进缓存账本（用户 m17828）：设置仍在「窗口」页，这里只统计、
-        # 不给单独的上限 / 天数框，避免同一个设置出现两处。
-        summary_count = 0
-        summary_bytes = 0
-        try:
-            if self.summaries is not None:
-                all_summaries = self.summaries.all() or {}
-                if sid:
-                    # 用户 m22090：单群设置里只算这个群自己的摘要。
-                    want = self._cache_sid_key(sid)
-                    for owner, item in all_summaries.items():
-                        if self._cache_sid_key(owner) != want:
-                            continue
-                        summary_count = 1
-                        if isinstance(item, str):
-                            text = item
-                        else:
-                            try:
-                                text = json.dumps(item, ensure_ascii=False)
-                            except Exception:
-                                text = str(item)
-                        summary_bytes = len(text.encode("utf-8"))
-                        break
-                else:
-                    summary_count = len(all_summaries)
-                    summary_path = getattr(self.summaries, "path", None)
-                    if summary_path is not None and Path(summary_path).exists():
-                        # 按文件实际大小记账，和其它缓存一样算磁盘占用，不按摘要正文字数估。
-                        summary_bytes = int(Path(summary_path).stat().st_size or 0)
-        except Exception:
-            logger.exception("[multi-decision] 统计中期摘要占用失败")
-        # v4.84（用户 m09738）：上限与保留天数直接长在「中期摘要」这一行上，
-        # 不再在表格下面单列三行（那三行是上一版临时补的，用户要求并进这一行）。
-        _row("summaries", "中期摘要", "条",
-             "对话太长时把早期内容压成摘要，尽量不丢上下文。",
-             summary_count, summary_bytes,
-             limit=_eff("summaries_keep"), limit_key="summaries_keep", limit_unit="份",
-             limit_dm=_dm("summaries_keep"), limit_key_dm="summaries_keep_dm",
-             days=_eff("summaries_keep_days"), days_key="summaries_keep_days",
-             # 摘要库只吃全局值（Summaries 构造时拿的是全局 keep / keep_days），
-             # 选中某个会话时这两格不能改，画成只读。
-             global_only=True)
-
         # v4.54（用户 m18227）：转发缓存 / 重试记录 / 私聊窗口存档也进缓存账本。
         # 前两类按每个群 / 私聊各自的上限裁（0 = 不限）；
         # 用户 m18819：私聊窗口存档不设个数上限，只统计占用。
@@ -7837,12 +8353,18 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             logger.exception("[multi-decision] 统计转发缓存失败")
         fwd_imgs = int(fwd.get("imgs") or 0)
+        fwd_bytes = int(fwd.get("img_bytes") or 0)
+        if not sid:
+            # 用户 m18875：转发索引 forward_cache.json 也算进这一行的占用。
+            fwd_bytes += int(fwd.get("bytes") or 0)
+        elif not fwd_bytes:
+            fwd_bytes = int(fwd.get("bytes") or 0)
         _row("forward_cache", "转发缓存", "条",
              "合并转发里的图片和原图记录，翻回去还能看到。",
              fwd.get("count"),
              # 用户 m14353：占用报图片本身的大小，以前报的是索引文件（82 KB），
              # 1,163 MB 的转发图在账本上完全看不见。
-             fwd.get("img_bytes") or fwd.get("bytes"),
+             fwd_bytes,
              limit=_eff("forward_media_keep"), limit_key="forward_media_keep",
              limit_dm=_dm("forward_media_keep"), limit_key_dm="forward_media_keep_dm",
              limit_unit="条/会话", per_session=True,
@@ -7850,34 +8372,38 @@ class MultiDecisionPlugin(BasePlugin):
              days_key="forward_media_keep_days",
              sub=("{:,} 张图".format(fwd_imgs) if fwd_imgs else ""))
 
+
+        lc_count, lc_bytes = 0, 0
+        for cache in (self.link_titles, self.github_repos):
+            try:
+                st = cache.stats()
+                lc_count += int(st.get("count") or 0)
+                lc_bytes += int(st.get("bytes") or 0)
+            except Exception:
+                logger.debug("[multi-decision] 统计链接卡片缓存失败（已忽略）", exc_info=True)
+        other_count = int(media.get("other_count") or 0)
+        other_bytes = int(media.get("other_bytes") or 0)
         retry_stats = {"count": 0, "events": 0, "bytes": 0}
         try:
             if self.retry_history is not None:
                 retry_stats = self.retry_history.stats(sid) or retry_stats
         except Exception:
             logger.exception("[multi-decision] 统计重试记录失败")
-        _row("retry_history", "自动重试记录", "条",
-             "自动重试的过程和结果，方便查哪次成功、哪次失败。",
-             retry_stats.get("count"), retry_stats.get("bytes"),
-             limit=_eff("retry_keep"), limit_key="retry_keep",
-             limit_dm=_dm("retry_keep"), limit_key_dm="retry_keep_dm",
-             limit_unit="条/会话", per_session=True,
-             days=_eff("retry_keep_days"),
-             days_key="retry_keep_days")
+        retry_count = int(retry_stats.get("count") or 0)
+        retry_bytes = int(retry_stats.get("bytes") or 0)
+        # 用户 m24364：推文图也按会话归属，所以单群 / 私聊视图同样要露出这一行。
+        # 用户 m17515：链接卡片缓存并进这一行。
+        # 用户 m17864：自动重试记录也并进来，统一叫「其他缓存」；三类都只按
+        # 保留天数清理，不再设数量上限。
+        _row("media_other", "其他缓存", "项",
+             "需要定时清理的杂项缓存，所有过期时间均按保留天数清理。",
+             other_count + lc_count + retry_count,
+             other_bytes + lc_bytes + retry_bytes,
+             days=_eff("media_other_keep_days"),
+             days_key="media_other_keep_days")
 
-        dm_win = {"count": 0, "messages": 0, "bytes": 0}
-        try:
-            if self.window is not None:
-                dm_win = self.window.dm_cache_stats(sid) or dm_win
-        except Exception:
-            logger.exception("[multi-decision] 统计私聊窗口存档失败")
-        _row("window_dm", "私聊上下文存档", "个",
-             "每个私聊的对话上下文，重启或更新后还能接着聊。",
-             dm_win.get("count"), dm_win.get("bytes"))
-
-        # v3.64（用户 m18870）：调用轨迹并进请求快照，不再单列一行
         # 2026-11-18（用户 m13966）：消息日志和会话统计合成一行——这两类都是
-        # 「按天滚、不设上限」的账，平时也是一起看；用量账本单独一行，永久保存。
+        # 「按天滚、不设上限」的账，平时也是一起看；用量账本单独一行。
         dec_root = getattr(self._log, "dir", None)
         dec_count, dec_bytes = _jsonl_usage(dec_root, sid=sid) if dec_root else (0, 0)
         stats_count = 0
@@ -7900,20 +8426,35 @@ class MultiDecisionPlugin(BasePlugin):
             except Exception:
                 pass
             led_count, led_bytes = _jsonl_usage(stats_dir, ".jsonl", sid=sid, subdirs=True)
-        _row("logs", "消息日志与统计", "条",
-             "每条消息的发言时间、所属会话和触发结果，加上每个会话的消息数、"
-             "回复数和 token 消耗，用来支持动态调整功能。不存聊天正文。",
+        # 用户 m20145 第 4 条：单独配置里天数也能调——DecisionLog 裁剪时读的就是
+        # eff("decisions_keep_days", sid)，所以不再标 global_only。
+        _row("logs", "消息账本", "条",
+             "每条消息的时间、会话和触发结果，以及每会话的回复与 token 统计。",
              dec_count + stats_count, dec_bytes + stats_bytes,
              days=_eff("decisions_keep_days"),
-             days_key="decisions_keep_days",
-             # 合并后保留天数只吃全局值（self.decisions_keep_days），会话里改不了。
-             global_only=True)
+             days_key="decisions_keep_days")
 
-        # 用量账本：requests.jsonl / tokens.jsonl / archive/*.jsonl，永久保存
+        # 用量账本：本插件 requests.jsonl / tokens.jsonl / archive/*.jsonl
+        # + 其他插件 usage_probe 流水（用户 m17864：合并成一行）。
+        pu_count, pu_bytes = 0, 0
+        try:
+            pu = usage_probe.stats()
+            pu_count = int(pu.get("count") or 0)
+            pu_bytes = int(pu.get("bytes") or 0)
+        except Exception:
+            logger.debug("[multi-decision] 统计其他插件用量账本失败（已忽略）", exc_info=True)
         _row("ledger", "用量账本", "条",
-             "每轮请求和 token 的流水，价目页的花费、token、命中率都读它。"
-             "永久保存，往月的行按月归档。",
-             led_count, led_bytes, clear_days=30)
+             "每轮请求和 token 的流水，价目页的花费、token、命中率都读它。",
+             led_count + pu_count, led_bytes + pu_bytes, clear_days=30)
+
+        # 固定缓存（用户 m17864）：昵称、提示词来源、模型名三份一次性缓存，
+        # 合计成一行；用户 m18476 要求提供 30 天前与全部清理，不会自动清理。
+        if not sid:
+            fx_count, fx_bytes = self._fixed_cache_stats()
+            _row("fixed_cache", "固定缓存", "项",
+                 "昵称、提示词来源、模型名、表情与示例素材等一次性缓存。",
+                 fx_count, fx_bytes, clear_days=30, global_only=True)
+
         return out
 
     def _cache_kinds_cached(self, sid: str = "") -> list:
@@ -8014,20 +8555,19 @@ class MultiDecisionPlugin(BasePlugin):
         """每个群聊/私聊各占多少缓存（用户 m13708 第 4 条 + task-8 第 2 条）。
 
         以前只数 requests/ 一个目录，于是「只有统计账本」的会话（比如
-        从未成功发过请求的群）、「只有摘要」的会话全都从缓存页消失了——用户
+        从未成功发过请求的群）的会话全都从缓存页消失了——用户
         task-8 第 2 条问的就是「怎么只列了 5 个」。现在把插件自己按会话分的
         六类全算进来：
 
         - requests：每会话一个子目录，目录名即归一 sid；请求快照与它的调用轨迹存在同一份文件里；
         - stats：stats/<sid>.json（自适应阈值账本，每会话一个文件），requests.jsonl /
           tokens.jsonl 是混写账本，归不到单个会话；
-        - summaries：summaries.json 里一个会话一条，按该条文本的 UTF-8 字节数算；
         - decisions / windows：按天一个 .jsonl、多会话混写，逐行认记录里的 sid 再合计
           （体积超过 _CACHE_SESSION_SCAN_MAX 就跳过，返回 partial 里点名）。
 
         另外把「登记过但暂时没有任何缓存文件」的会话也补成 0 字节行（sources=[]），
         这样页面上能看到全部会话、只是占用为 0，而不是凭空少几个。
-        行结构：sid / requests / decisions / windows / stats / summaries /
+        行结构：sid / requests / decisions / windows / stats /
         bytes / mb / sources。每类内部统一 {count, bytes, mb}。
         """
         def _blank_row(sid: str) -> dict:
@@ -8038,7 +8578,6 @@ class MultiDecisionPlugin(BasePlugin):
                 "decisions": {"count": 0, "bytes": 0, "mb": 0.0},
                 "windows": {"count": 0, "bytes": 0, "mb": 0.0},
                 "stats": {"count": 0, "bytes": 0, "mb": 0.0},
-                "summaries": {"count": 0, "bytes": 0, "mb": 0.0},
                 "bytes": 0,
                 "mb": 0.0,
                 "sources": [],
@@ -8118,22 +8657,6 @@ class MultiDecisionPlugin(BasePlugin):
                     count = 0
                 _set("stats", self._cache_sid_key(path.stem), count, size)
 
-        # ③ 中期摘要：一个会话一条，按该条文本字节数算（值可能是 str 也可能是 dict）
-        try:
-            if self.summaries is not None:
-                for sid, summary in (self.summaries.all() or {}).items():
-                    key = self._cache_sid_key(sid)
-                    if isinstance(summary, str):
-                        text = summary
-                    else:
-                        try:
-                            text = json.dumps(summary, ensure_ascii=False)
-                        except Exception:
-                            text = str(summary)
-                    _set("summaries", key, 1, len(text.encode("utf-8")))
-        except Exception:
-            pass
-
         # ④ 消息日志 / 窗口快照：按天混写的 .jsonl，逐行认 sid 再合计
         partial = []
         for kind, log in (("decisions", self._log), ("windows", self._window_log)):
@@ -8182,7 +8705,7 @@ class MultiDecisionPlugin(BasePlugin):
             _row(self._cache_sid_key(sid))
 
         items = list(rows.values())
-        kinds_all = ("requests", "decisions", "windows", "stats", "summaries")
+        kinds_all = ("requests", "decisions", "windows", "stats")
         for row in items:
             total = sum(int(row[k]["bytes"]) for k in kinds_all)
             row["bytes"] = total
@@ -8247,8 +8770,9 @@ class MultiDecisionPlugin(BasePlugin):
                 "media_other_keep_days": int(getattr(self, "media_other_keep_days", 0) or 0),
                 # v3.66（用户 m19536 第 4 条）：四个上限的「私聊默认」
                 "media_cache_limit_dm": int(getattr(self, "media_cache_limit_dm", 0) or 0),
-                "media_other_limit": int(getattr(self, "media_other_limit", 0) or 0),
-                "media_other_limit_dm": int(getattr(self, "media_other_limit_dm", 0) or 0),
+                "derived_cache_limit": int(getattr(self, "derived_cache_limit", 0) or 0),
+                "derived_cache_limit_dm": int(getattr(self, "derived_cache_limit_dm", 0) or 0),
+                "derived_cache_keep_days": int(getattr(self, "derived_cache_keep_days", 0) or 0),
                 "trace_keep_dm": int(getattr(self, "trace_keep_dm", 0) or 0),
                 "decision_keep_dm": int(getattr(self, "decision_keep_dm", 0) or 0),
                 "windows_keep_dm": int(getattr(self, "windows_keep_dm", 0) or 0),
@@ -8264,63 +8788,75 @@ class MultiDecisionPlugin(BasePlugin):
                 # v4.54（用户 m18227）：新增两类按会话的上限
                 "forward_media_keep": int(getattr(self, "forward_media_keep", 0) or 0),
                 "forward_media_keep_dm": int(getattr(self, "forward_media_keep_dm", 0) or 0),
-                "retry_keep": int(getattr(self, "retry_keep", 0) or 0),
-                "retry_keep_dm": int(getattr(self, "retry_keep_dm", 0) or 0),
                 "forward_media_keep_days": int(getattr(self, "forward_media_keep_days", 0) or 0),
-                "retry_keep_days": int(getattr(self, "retry_keep_days", 0) or 0),
-                # v3.67（用户 m20117）：中期摘要的三个键挪去窗口设置页；缓存页只统计占用
             },
         }
         self._cache_stats_cache = (sid, time.time(), payload)
         return payload
 
     @_api("POST", "/cache-clear")
-    async def api_cache_clear(self, kind: str = "media", days: int = 0):
+    async def api_cache_clear(self, kind: str = "media", days: int = 0,
+                              sid: str = "", scope: str = ""):
         """按类型清缓存（用户 m13708 第 4 条；m21482 加「只清 7 天前」和「全部」）。
 
-        kind：media / media_other / requests / decision_snapshots / trims / logs /
-        windows / summaries / forward_cache / retry_history /
-        window_dm / ledger；kind="all" 表示除消息日志与统计、用量账本外的
-        所有可清理类型一起清。
+        kind：media / media_other（推文图、链接卡片与自动重试记录）/ requests /
+        decision_snapshots / trims / logs / windows / forward_cache /
+        link_cards（旧名，只清链接）/ retry_history / window_dm / ledger（含其他插件用量）；
+        kind="all" 表示除消息账本、用量账本、私聊上下文存档外的所有可清理类型一起清。
         days=0 清全部；days>0 只清早于 days 天的记录。
 
         清 requests **不动** stats/requests.jsonl 与 stats/tokens.jsonl
-        两本用量账；清 ledger 才会动它们。
+        两本用量账；清 ledger 才会动它们（以及其他插件的 usage_probe 流水）。
         """
         if self.window is None:
             return {"ok": False, "detail": "插件还没初始化完"}
-        kind = str(kind or "media").strip() or "media"
+        kind = str(kind or "").strip()
+        # 旧页面只传 kind / days，不能判断是否在单群视图，拒绝而不是默认全局。
+        if scope == "session":
+            if (not isinstance(sid, str) or not re.fullmatch(r"(?:[^:/\\\s]+:)?(?:gm|dm):[^:/\\\s]+", sid)
+                    or sid.rsplit(":", 1)[-1] in (".", "..")):
+                return {"ok": False, "detail": "会话编号无效，未清理"}
+            sid = normalize_sid(sid)
+            if kind != "requests":
+                return {"ok": False, "detail": "此项不能按会话清理，请切回全局设置"}
+        elif scope != "global" or sid != "":
+            return {"ok": False, "detail": "清理范围不明确，请刷新页面后重新确认"}
         # 2026-11-18 审查 H02：days 只认「0=全清」与正整数。
         # 以前 max(0, int(days or 0)) 加 except→0，会把 -1、"abc" 都折成 0，
         # 接着 cutoff 为 None 走 clear_all()，一次误传参数就把整类缓存（含账本）清光。
-        if days is None or (isinstance(days, str) and not days.strip()):
-            days = 0
+        if (days is None or isinstance(days, bool) or (isinstance(days, str) and not days.strip())
+                or (isinstance(days, float) and not days.is_integer())):
+            return {"ok": False, "kind": kind, "detail": "必须指定清理天数"}
         # 小数也拒：int(-0.5) 会截成 0，等于又让坏参数走成「全清」。
         if isinstance(days, float) and not days.is_integer():
             return {"ok": False, "kind": kind,
                     "detail": "清理天数必须是整数（0 表示全部）"}
         try:
             days = int(days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return {"ok": False, "kind": kind,
                     "detail": "清理天数必须是整数（0 表示全部）"}
         if days < 0:
             return {"ok": False, "kind": kind, "detail": "清理天数不能是负数"}
-        cutoff = time.time() - days * 86400 if days > 0 else None
+        try:
+            cutoff = time.time() - days * 86400 if days > 0 else None
+        except OverflowError:
+            return {"ok": False, "kind": kind, "detail": "清理天数超出范围"}
         if kind == "traces":
             return {"ok": False, "kind": kind,
                     "detail": "调用轨迹已经并进窗口快照，清「窗口快照」即可"}
         # v4.90（用户 m01133 第 2 条）：三种快照合成一类，缓存表只剩「窗口快照」一行。
         # decision_snapshots / trims / windows 留着当旧名字的别名，老页面点进来照样能清。
-        clearable = ("media", "media_other", "requests", "decision_snapshots",
-                     "trims", "windows", "summaries", "forward_cache",
-                     "retry_history", "window_dm", "logs", "ledger",
+        clearable = ("media", "derived", "media_other", "requests", "decision_snapshots",
+                     "trims", "windows", "forward_cache",
+                     "link_cards", "retry_history", "window_dm", "logs", "ledger",
+                     "plugin_usage", "fixed_cache",
                      # 2026-11-18（用户 m13966）：decisions / stats 是合并前的旧名字，
                      # 留着当别名，老页面点进来照样能清。
                      "decisions", "stats")
-        # 「全部」不含消息日志与统计、用量账本：这两类是自适应阈值和价目页的账本，
-        # 清空会重置自适应与花费统计，只能从它们自己那一行单独清（按钮提示也写着）。
-        _keep_out = ("logs", "ledger", "decisions", "stats")
+        # 「全部」不含消息日志与统计、用量账本，也不含私聊上下文存档：
+        # 前两类清空会重置自适应与花费统计，私聊存档清掉会丢对话上下文。
+        _keep_out = ("logs", "ledger", "plugin_usage", "fixed_cache", "window_dm", "decisions", "stats")
         if kind == "all":
             kinds = [k for k in clearable if k not in _keep_out]
         elif kind in clearable:
@@ -8328,10 +8864,22 @@ class MultiDecisionPlugin(BasePlugin):
         else:
             return {"ok": False, "kind": kind, "detail": "未知的缓存类型"}
 
+        skipped = 0
         def _clear_one(name: str) -> int:
+            nonlocal skipped
+            if scope == "session":
+                n, skipped = self.request_log.clear_session_snapshots(sid, cutoff)
+                if self._window_log:
+                    n += self._window_log.purge_session(sid, cutoff=cutoff, strict=True)
+                return n
             if name == "media":
                 out = (self.window.clear_media_cache_before(cutoff)
                        if cutoff is not None else self.window.clear_media_cache())
+                return int((out or {}).get("removed") or 0)
+            if name == "derived":
+                if not self.window:
+                    return 0
+                out = self.window.clear_derived_cache(cutoff)
                 return int((out or {}).get("removed") or 0)
             if name == "requests":
                 # v4.90：三种快照合成一类，清「窗口快照」就是全清（回复 + 决策 + 裁切），
@@ -8363,13 +8911,13 @@ class MultiDecisionPlugin(BasePlugin):
                     return 0
                 return int(self._window_log.clear_before(cutoff)
                            if cutoff is not None else self._window_log.clear_all())
-            if name == "summaries":
-                if not self.summaries:
-                    return 0
-                return int(self.summaries.clear_before(cutoff)
-                           if cutoff is not None else self.summaries.clear_all())
             if name == "forward_cache":
                 return int(forward_media_clear(cutoff))
+            if name == "link_cards":
+                n = 0
+                for cache in (self.link_titles, self.github_repos):
+                    n += int(cache.clear(cutoff))
+                return n
             if name == "retry_history":
                 return int(self.retry_history.clear(cutoff)) if self.retry_history else 0
             if name == "window_dm":
@@ -8392,13 +8940,64 @@ class MultiDecisionPlugin(BasePlugin):
                              if cutoff is not None else self.stats.clear_stats_all())
                 return n
             if name == "ledger":
-                if not self.stats:
-                    return 0
-                return int(self.stats.clear_ledger_before(cutoff)
-                           if cutoff is not None else self.stats.clear_ledger_all())
+                n = 0
+                if self.stats:
+                    n += int(self.stats.clear_ledger_before(cutoff)
+                             if cutoff is not None else self.stats.clear_ledger_all())
+                # 用户 m17864：其他插件用量并入用量账本，清账本时一起清。
+                try:
+                    usage_probe.flush(1.0)
+                except Exception:
+                    pass
+                n += int(usage_probe.clear_before(cutoff)
+                         if cutoff is not None else usage_probe.clear_all())
+                return n
+            if name == "plugin_usage":
+                # 旧名字的别名：只清其他插件用量（已并入用量账本）
+                try:
+                    usage_probe.flush(1.0)
+                except Exception:
+                    pass
+                return int(usage_probe.clear_before(cutoff)
+                           if cutoff is not None else usage_probe.clear_all())
             if name == "media_other":
                 cache = _media_cache_root()
-                return int(clear_other_media(cache, cutoff)) if cache else 0
+                n = int(clear_other_media(cache, cutoff)) if cache else 0
+                # 用户 m17515：链接卡片缓存也并进这一行，清其他缓存时一起清。
+                for link_cache in (self.link_titles, self.github_repos):
+                    try:
+                        n += int(link_cache.clear(cutoff))
+                    except Exception:
+                        logger.debug("[multi-decision] 清链接卡片缓存失败（已忽略）", exc_info=True)
+                # 用户 m17864：自动重试记录也并进其他缓存。
+                if self.retry_history:
+                    n += int(self.retry_history.clear(cutoff))
+                return n
+            if name == "fixed_cache":
+                # 用户 m18476：固定缓存也能清。昵称与提示词来源有时间戳，可按天数清；
+                # 模型名没有时间戳，只在全部清理时删。
+                n = 0
+                for cache in (self.nick_names, self.prompt_layouts):
+                    if not cache:
+                        continue
+                    try:
+                        n += int(cache.clear(cutoff))
+                    except Exception:
+                        logger.debug("[multi-decision] 清固定缓存失败（已忽略）", exc_info=True)
+                if self.tracer:
+                    try:
+                        n += int(self.tracer.clear_name_cache(cutoff))
+                    except Exception:
+                        logger.debug("[multi-decision] 清模型名缓存失败（已忽略）", exc_info=True)
+                # 用户 m18875：表情图与示例 gif 没有时间戳，只在「清理全部」时删。
+                if cutoff is None:
+                    for path in self._fixed_asset_files():
+                        try:
+                            path.unlink()
+                            n += 1
+                        except Exception:
+                            logger.debug("[multi-decision] 清固定素材失败（已忽略）", exc_info=True)
+                return n
             if name == "stats":
                 # 旧名字的别名：统计和账本一起清（合并前那一行的行为）
                 if not self.stats:
@@ -8409,7 +9008,7 @@ class MultiDecisionPlugin(BasePlugin):
 
         # 清之前先扫一遍体积：删完就不知道腾出多少空间了
         try:
-            before = {str(k.get("key")): int(k.get("bytes") or 0) for k in self._cache_kinds()}
+            before = {str(k.get("key")): int(k.get("bytes") or 0) for k in self._cache_kinds(sid)}
         except Exception:
             before = {}
         removed = 0
@@ -8424,7 +9023,7 @@ class MultiDecisionPlugin(BasePlugin):
         # 没删掉的部分也算进去，数字会虚高。
         try:
             after = {str(k.get("key")): int(k.get("bytes") or 0)
-                     for k in self._cache_kinds()}
+                     for k in self._cache_kinds(sid)}
             mb = round(sum(max(0, int(before.get(name) or 0) - int(after.get(name) or 0))
                            for name in kinds) / 1048576.0, 2)
         except Exception:
@@ -8440,7 +9039,8 @@ class MultiDecisionPlugin(BasePlugin):
                     "days": days, "failed": failed,
                     "detail": "部分缓存清理失败，详情看日志"}
         logger.info(f"[multi-decision] 已清理缓存 {kind}（{days or '全部'}）：{removed} 条，约 {mb} MB")
-        return {"ok": True, "kind": kind, "removed": removed, "mb": mb, "days": days}
+        return {"ok": True, "kind": kind, "removed": removed, "mb": mb, "days": days,
+                "scope": scope, "sid": sid, "skipped": skipped}
 
     @_api("GET", "/overrides")
     async def api_overrides(self, sid: str = ""):
@@ -8463,30 +9063,42 @@ class MultiDecisionPlugin(BasePlugin):
             return {"ok": False, "detail": "values 必须是对象"}
         # merge=1：设置页只渲染 schema 里的键，session_enabled 这种「天生每群一份、
         # 不在 schema 里」的覆盖键不在表单里，不合并就会被设置页的保存顺手清掉。
+        is_dm = self._is_dm_sid(sid)
+        cleaned = {}
         if str(merge).strip().lower() in ("1", "true", "yes", "on"):
+            dm_decision = is_dm and "advanced_enabled" in data
             try:
-                data = {**self.overrides.get(sid), **data}
+                previous = self.overrides.get(sid)
             except Exception:
-                pass
+                if dm_decision:
+                    return {"ok": False, "code": "READ_FAILED", "detail": "读取原私聊设置失败，未保存"}
+                previous = {}
+            if dm_decision:
+                # 单改私聊决策时，未提交的旧覆盖可能恰好等于当前全局值，不能顺手清掉。
+                cleaned = {k: v for k, v in previous.items() if k not in data and k in PER_SESSION_KEYS}
+            else:
+                data = {**previous, **data}
         # 值为 None = 「这一项改回跟随全局」。merge 会把旧覆盖并回来，
         # 必须在这里把它们挑出来跳过，否则清空某一项永远清不掉（审查 bug）
         unset = {k for k, v in data.items() if v is None}
-        # 只收白名单里的键；值等于全局值时直接不存，保持「只记差异」
-        cleaned = {}
+        # 只收白名单里的键；普通项只记与全局的差异。
         for key, value in data.items():
             if key in unset:
                 continue
             if key not in PER_SESSION_KEYS:
                 continue
-            base = getattr(self, key, None)
+            base = self.eff(key) if key in _MODEL_DEFAULTS else getattr(self, key, None)
             try:
                 coerced = _coerce(key, value, base)
             except Exception:
                 continue
-            # 名字这类文本项留空就是「跟随全局」，别把空串存成覆盖项
-            if isinstance(coerced, str) and not coerced.strip():
+            # For slots, "" means framework default / no backup / model-native effort.
+            # Only null restores inheritance when a global value is nonempty.
+            if isinstance(coerced, str) and not coerced.strip() and key not in _MODEL_DEFAULTS:
                 continue
-            if coerced != base:
+            # 私聊决策继承的是 advanced_enabled_dm，不是普通全局开关。
+            # 显式开、关都保留，只有 null 才表示恢复继承。
+            if coerced != base or (is_dm and key == "advanced_enabled"):
                 cleaned[key] = coerced
         # 用户 m06706：「决策模式」和「JEV 决策」只能开一个。前端已经互斥，这里再兜一次
         # 直接打接口 / 手改配置的情况——同一份提交里两个都开就拒绝；只开了一个、
@@ -8809,8 +9421,7 @@ class MultiDecisionPlugin(BasePlugin):
 
     # ------------------------------------------------------------ 用户黑名单（用户 m06193）
     # 和上面「短语黑名单」不是一回事：短语按整条消息的文字比对，只影响触发判定；
-    # 这里按发言人（QQ 号）拦，命中的消息根本不进请求——决策上下文、回复上下文、
-    # 待发都剔掉，但窗口页照常显示（默认折叠，点开还能看）。
+    # 完全屏蔽不进请求，仅供参考不触发；待分配不参与过滤。
     def _user_unblock_items(self, sid: str) -> list:
         """本会话「已解除」的全局拉黑 uid（用户 m07715 第 4 条）。
 
@@ -8873,8 +9484,15 @@ class MultiDecisionPlugin(BasePlugin):
         return {
             "ok": True,
             "enabled": bool(full.get("enabled")),
-            "items": [{"uid": u} for u in (full.get("uids") or [])],
+            "items": [{"uid": it["uid"], "mode": it.get("mode", "block")}
+                      for it in full["items"]],
         }
+
+    def _reference_user_ids(self, sid: str) -> set[str]:
+        store = getattr(self, "user_blacklist", None)
+        if not store or not self.eff("user_blacklist_enabled", sid):
+            return set()
+        return {it["uid"] for it in store.items() if it.get("mode") == "reference"} - set(self._user_unblock_items(sid))
 
     def _blacklist_payload(self, sid: str = "") -> dict:
         """当前生效的用户黑名单。
@@ -8891,6 +9509,7 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m08153：总开关按会话取——单群 / 私聊可以自己关掉。
             "enabled": bool(self.eff("user_blacklist_enabled", sid)),
             "items": items,
+            "pending_items": self.user_blacklist.pending_items() if self.user_blacklist else [],
             "count": len(items),
             "uids": [str(it.get("uid") or "") for it in items if it.get("uid")],
             "unblock_items": unblock_items,
@@ -8914,7 +9533,7 @@ class MultiDecisionPlugin(BasePlugin):
 
     @_api("POST", "/user-blacklist")
     async def api_user_blacklist_set(self, uid: str = "", name: str = "", action: str = "add",
-                                     sid: str = ""):
+                                     sid: str = "", mode: str = ""):
         """拉黑 / 解黑一个用户。
 
         add 时把「此刻已经在窗口里的消息 id」记进 keep：用户 m06193 的口径是
@@ -8935,6 +9554,10 @@ class MultiDecisionPlugin(BasePlugin):
         act = str(action or "add").strip().lower()
         if act not in ("add", "remove", "restore"):
             return {"ok": False, "detail": "action 只能是 add / remove / restore"}
+        mode = str(mode or "").strip().lower()
+        if mode not in ("", "pending", "block", "reference"):
+            return {"ok": False, "detail": "未知的拉黑模式"}
+        current = self.user_blacklist.get(uid)
         unblock = self._user_unblock_items(sid)
         if act == "restore":
             if uid not in unblock:
@@ -8945,6 +9568,9 @@ class MultiDecisionPlugin(BasePlugin):
             logger.info(f"[multi-decision] {sid} 恢复本会话解除的拉黑：{uid}")
             return {**self._blacklist_payload(sid), "changed": True, "uid": uid}
         if act == "add":
+            if mode == "pending" and current:
+                return {**self._blacklist_payload(sid), "ok": False, "changed": False,
+                        "detail": "该用户已在名单中，请直接移动原有条目"}
             if uid in unblock:
                 # 全局名单本来就有他，只是本会话解除过：再拉黑一次＝本会话恢复
                 if not self._user_unblock_write(sid, [u for u in unblock if u != uid]):
@@ -8952,14 +9578,16 @@ class MultiDecisionPlugin(BasePlugin):
                             "detail": "写入单群配置失败，这次拉黑没有保存"}
                 logger.info(f"[multi-decision] {sid} 重新拉黑用户（本会话恢复）：{uid}")
                 return {**self._blacklist_payload(sid), "changed": True, "uid": uid}
-            keep = self._blacklist_keep_ids(uid)
-            added = self.user_blacklist.add(uid, name, keep)
+            if not mode:
+                mode = "reference" if current and current.get("mode") == "reference" else "block"
+            keep = [] if mode == "pending" else self._blacklist_keep_ids(uid)
+            added = self.user_blacklist.add(uid, name, keep, mode=mode)
             if not added or not getattr(self.user_blacklist, "last_save_ok", True):
                 return {"ok": False, "code": "SAVE_FAILED",
                         "detail": "写入黑名单失败，这次拉黑没有保存"}
-            logger.info(f"[multi-decision] 拉黑用户 {uid}（{name or '未知名'}），保留历史 {len(keep)} 条")
+            logger.info("[multi-decision] 名单用户 %s 模式 %s，保留历史 %d 条", uid, mode, len(added["keep"]))
         else:
-            if sid and self.user_blacklist.get(uid) is not None:
+            if sid and current and current.get("mode") != "pending":
                 # 单群 / 私聊解除全局拉黑：只记进本会话的解除名单，全局名单不动
                 if not self._user_unblock_write(sid, unblock + [uid]):
                     return {"ok": False, "code": "SAVE_FAILED",
@@ -8989,9 +9617,24 @@ class MultiDecisionPlugin(BasePlugin):
         # 现在两件事：① 整表计算丢进线程，不占事件循环；② 摘要行走 list_rounds_cached，
         # 目录指纹（文件数 + 最新修改时间）没变就直接复用，只有新落一轮才重算。
 
+        # 用户 m15674：记录页每次轮询都重新组装整份列表（群聊 390 KB），耗时随条数线性涨。
+        # 目录指纹没变、参数没变时直接复用上次结果，只在新记录落盘或换页时重算。
+        # 指纹先算、命中就返回，连回复耗时证据都不用取，热路径只剩一次 scandir。
+        sig = self.request_log.records_sig(sid) if self.request_log else (0, 0)
+        key = (sid, int(limit), int(light), int(trim), int(sig[0]), int(sig[1]))
+        cache = getattr(self, "_req_payload_cache", None)
+        if cache is None:
+            cache = self._req_payload_cache = {}
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
         evidence = await self._reply_evidence(sid)
-        return await asyncio.to_thread(self._requests_payload, sid, limit, "request",
-                                       bool(light), bool(trim), evidence)
+        payload = await asyncio.to_thread(self._requests_payload, sid, limit, "request",
+                                          bool(light), bool(trim), evidence)
+        if len(cache) >= 24:
+            cache.clear()
+        cache[key] = payload
+        return payload
 
     @_api("GET", "/records-head")
     async def api_records_head(self, sid: str):
@@ -9098,6 +9741,7 @@ class MultiDecisionPlugin(BasePlugin):
         没跑起来。走势图据此决定这根柱子画不画、写什么：
           replied → 后面那一轮真的发出去了（那根柱子自己会说话，这根不画）
           empty   → 跑到了、没产出能发的内容（空回复）
+  no_reply→ 模型主动选择不回复（不是空输出，也不是失败）；
           failed  → 跑出错
           missing → 过了宽限也没有对应的回复请求，分不清失败还是空输出，按失败算
           pending → 刚判完、回复还在路上，先别急着画成失败
@@ -9184,6 +9828,8 @@ class MultiDecisionPlugin(BasePlugin):
                 it["reply_state"] = "replied"
             elif hit.get("failed") or out in ("failed", "error") or hit.get("error"):
                 it["reply_state"] = "failed"
+            elif out == "no_reply":
+                it["reply_state"] = "empty" if str(hit.get("reply_state") or "") == "empty" else "no_reply"
             else:
                 it["reply_state"] = "empty"
 
@@ -9376,10 +10022,12 @@ class MultiDecisionPlugin(BasePlugin):
                 keep_keys = {
                     "name", "ts", "event_id", "outcome", "failed", "error",
                     "replied", "reply_state", "reply_unwrapped",
-                    "decision_reply", "decision_reason",
+                    "decision_reply", "decision_reason", "smart_trim_forced",
                     "retry_history", "trims_after", "trim_only",
+                    "sticker_status", "sticker_detail",
                     "window_size", "window_counted", "window_total",
                     "window_user", "window_pending_count", "window_pending_user",
+                    "window_user_chat",
                     "trim_before", "trim_after", "trim_pending_count",
                     "trim_counted_before", "trim_counted_after",
                     "trim_user_total_before", "trim_user_total_after",
@@ -9440,8 +10088,39 @@ class MultiDecisionPlugin(BasePlugin):
             if len(items) >= _bar_cap or len(_rows) < _take:
                 break
             _take *= 2
+        # 用户 m53816：子代理流程那条记录只进回复记录表，不进走势图——它没有请求、
+        # 没有 token，画成一根柱子会被读成「这一轮没回复」。轻量路（走势图）直接剔掉。
+        if light:
+            items = [it for it in items if not self._is_flow_row(it)]
         # 列表里就把 token、用时与命中带上，不用点开每一轮才知道花了多少
         for it in items:
+            # 用户 m53816：子代理流程那条记录同样不是一次请求，整块跳过——它没有轨迹、
+            # 没有 token，只把摘要留给页面，点开看的是它自己那份过程。
+            if self._is_flow_row(it):
+                # 用户 m35627 图4：子代理行也标出渠道——按这行的模型回渠道表反查。
+                _sf = it.get("subagent_flow_summary")
+                if isinstance(_sf, dict) and str(_sf.get("model") or "").strip():
+                    try:
+                        _sf["provider"] = self._auto_provider(str(_sf["model"]), {})
+                    except Exception:
+                        _sf["provider"] = ""
+                    it["subagent_flow_summary"] = _sf
+                it.pop("_trace", None)
+                it["failed"] = False
+                it["error"] = ""
+                it["replied"] = False
+                it["elapsed"] = None
+                it["elapsed_trigger"] = None
+                it["elapsed_debounce"] = None
+                it["elapsed_decision"] = None
+                it["elapsed_send"] = None
+                it["send_count"] = None
+                it["elapsed_llm"] = None
+                it["steps"] = 0
+                it["retry_history"] = None
+                it["retry_of"] = None
+                it["hit_estimate"] = None
+                continue
             # v4.79（2026-11-07 性能）：裁切快照不是一次请求，没有轨迹、没有重试、也没有
             # token。以前这一行照样走下面的 _trace_of 回落，而裁切记录恰恰是唯一不带
             # trace 的那类文件 → read_by_event 把整个会话目录（200 份 / 20MB）重扫一遍，
@@ -9620,7 +10299,10 @@ class MultiDecisionPlugin(BasePlugin):
             if light:
                 # v4.80：轻量路没有前缀列，命中预估需要它，整块跳过。
                 continue
-            prev_it = items[idx + 1] if idx + 1 < len(items) else None
+            # 子代理流程那条记录没有 token、没有前缀，别让它顶掉「上一轮实测」那一格。
+            if self._is_flow_row(it):
+                continue
+            prev_it = next((x for x in items[idx + 1:] if not self._is_flow_row(x)), None)
             prev = None
             if prev_it is not None:
                 prev = ((prev_it.get("tokens") or {}).get("cache_hit"))
@@ -9755,8 +10437,10 @@ class MultiDecisionPlugin(BasePlugin):
                 "replied", "reply_state", "reply_unwrapped",
                 "decision_reply", "decision_reason",
                 "retry_history", "trims_after", "trim_only",
+                "sticker_status", "sticker_detail",
                 "window_size", "window_counted", "window_total",
                 "window_user", "window_pending_count", "window_pending_user",
+                "window_user_chat",
                 "trim_before", "trim_after", "trim_pending_count",
                 "trim_counted_before", "trim_counted_after",
                 "trim_user_total_before", "trim_user_total_after",
@@ -9788,12 +10472,12 @@ class MultiDecisionPlugin(BasePlugin):
         if cached and (now - cached[0]) < 60.0:
             return cached[1]
         out = set()
-        path = None
-        tracer = getattr(self, "tracer", None)
-        if tracer is not None:
-            path = getattr(tracer, "ledger", None)
+        path = getattr(getattr(self, "tracer", None), "ledger", None)
         if path is None:
-            path = Path(self.store.dir).parent / "stats" / "tokens.jsonl"
+            state_path = getattr(getattr(self, "store", None), "path", None)
+            if state_path is None:
+                return out
+            path = Path(state_path).parent / "stats" / "tokens.jsonl"
         try:
             seen = {}
             with Path(path).open("r", encoding="utf-8") as fh:
@@ -9813,7 +10497,7 @@ class MultiDecisionPlugin(BasePlugin):
                     try:
                         _in = int(row.get("input") or 0)
                         _c = int(row.get("cached") or 0)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         continue
                     if _in <= 0:
                         continue
@@ -10208,6 +10892,15 @@ class MultiDecisionPlugin(BasePlugin):
                            or str(record.get("outcome") or "") == "notice"):
             return {"outcome": "notice", "failed": False, "error": "",
                     "replied": False, "notice_only": True}
+        # 用户 m53816：子代理流程那条记录也不是一次请求，原样透传成「子代理流程」，
+        # 别被算成空回复（否则结果列会多一条看着像失败的记录）。
+        if not failed and is_subagent_flow_record(record):
+            return {"outcome": "subagent", "failed": False, "error": "",
+                    "replied": False}
+        # The compact request index retains the outcome, not custom receipt fields.
+        if record.get("outcome") == "partial" and record.get("replied"):
+            return {"outcome": "error", "failed": True, "error": error,
+                    "replied": True, "delivery_partial": True}
         outcome = "error" if failed else ("replied" if record.get("replied") else "no_reply")
         if record.get("outcome") in ("pending", "running") and not failed:
             outcome = "pending"
@@ -10218,6 +10911,12 @@ class MultiDecisionPlugin(BasePlugin):
     def _is_trim_row(item: dict) -> bool:
         """这一条是不是裁切快照（它自己也占一行，但不是一次请求）。"""
         return str(item.get("outcome") or "") == "trim" or item.get("trim_only") is True
+
+    @staticmethod
+    def _is_flow_row(item: dict) -> bool:
+        """这一条是不是子代理流程那条独立记录（用户 m53816）。"""
+        return (str(item.get("kind") or "") == "subagent_flow"
+                or str(item.get("outcome") or "") == "subagent")
 
     @staticmethod
     def _round_kind(item: dict) -> str:
@@ -10239,6 +10938,11 @@ class MultiDecisionPlugin(BasePlugin):
         时间就近归属（trim_owner_of）。请求前裁切不认下一轮的 event_id，只按时间
         找裁切前最后开始的一轮；两次请求之间可能隔很久，不受 180 秒上限限制。
         """
+        if cut.get("smart_trim") is True or cut.get("trim_timing") == "model":
+            eid = str(cut.get("event_id") or "")
+            role = "request" if cut.get("deferred") else "decision"
+            return next((row for row in universe if eid and round_kind(row) == role
+                         and str(row.get("event_id") or "") == eid), None)
         if (str(cut.get("trigger") or "") == "before_request"
                 and not cut.get("deferred")):
             # v4.81（G18）：请求前裁切把下一轮的 event_id 记在日志里，但被裁掉的
@@ -10325,7 +11029,8 @@ class MultiDecisionPlugin(BasePlugin):
         认出来的那一轮不在当前页就不标——同一根裁切只会在它真正落刀的那根上标橙。
         """
         ordered = sorted(items, key=lambda x: float(x.get("ts") or 0))
-        rounds = [x for x in ordered if not self._is_trim_row(x)]
+        rounds = [x for x in ordered
+                  if not self._is_trim_row(x) and not self._is_flow_row(x)]
         for item in ordered:
             item["trims_after"] = []
         if not ordered or self._window_log is None:
@@ -10339,12 +11044,20 @@ class MultiDecisionPlugin(BasePlugin):
                 except Exception:
                     _dk = 0
                 for x in self._cached_rows(sid, max(400, (_dk or 0) * 2), light=True):
-                    if self._is_trim_row(x):
+                    # 子代理流程那条记录不是一轮，别让它当裁切的锚点（用户 m53816）。
+                    if self._is_trim_row(x) or self._is_flow_row(x):
                         continue
                     universe.append(x)
         except Exception:
             logger.debug("[multi-decision] 取两套轮次用于裁切归属失败", exc_info=True)
+        # The chart marks where a cut ran. The judgment belongs to the exact
+        # signal event, even if the cut ran later, at the end of a reply.
+        votes = {(item.get("trim_source"), item.get("event_id")): item for item in rounds
+                 if item.get("trim_status") in ("pending", "approved")}
         for cut in self._window_log.read_recent(1000, sid=sid):
+            vote = votes.get((cut.get("trim_signal_source"), cut.get("trim_signal_event_id")))
+            if vote is not None and RequestLog.trim_applied(sid, vote, cut):
+                vote["trim_status"] = "applied"
             owner = self._resolve_cut_owner(universe, cut)
             if owner is not None and not any(owner is x for x in rounds):
                 # 认出来的那一轮不在当前页：换成这一页里同一条（同一时刻、同一类）
@@ -10357,29 +11070,6 @@ class MultiDecisionPlugin(BasePlugin):
             if owner is not None:
                 owner["trims_after"].append(dict(cut))
 
-    def _totals_of(self, sid: str, item: dict):
-        """这一轮的 token 汇总，取不到就返回 None（老记录没有轨迹）。"""
-        if self.tracer is None:
-            return None
-        try:
-            eid = str(item.get("event_id") or "")
-            if eid:
-                rec = self.tracer.read_by_event(sid, eid)
-                return (rec or {}).get("totals")
-            ts = float(item.get("ts") or 0)
-            if ts <= 0:
-                return None
-            best, best_gap = None, 30.0
-            for cand in self.tracer.recent(sid, limit=40):
-                gap = abs(float(cand.get("started") or 0) - ts)
-                if gap < best_gap:
-                    best, best_gap = cand, gap
-            if best is None:
-                return None
-            rec = self.tracer.read(sid, best["name"])
-            return (rec or {}).get("totals")
-        except Exception:
-            return None
 
     @_api("GET", "/request")
     async def api_request_detail(self, sid: str, name: str):
@@ -10392,6 +11082,10 @@ class MultiDecisionPlugin(BasePlugin):
             stage = await asyncio.to_thread(self._request_detail_head, sid, name)
             if not stage.get("ok"):
                 return stage
+            # 用户 m53816：子代理流程是独立的一条记录，详情只给它自己的过程——
+            # 不读原生消息库，也不走回复轮那套投影。
+            if stage.get("flow_only"):
+                return {"ok": True, "record": stage["rec"], "trace": None}
             owner_rows = await asyncio.to_thread(read_native_rows, stage["raw_sid"], stage["owner_ids"])
             # 只等 0.6 秒：转发内容取不到不该让整页卡三秒，剩下的丢后台（v4.76）。
             if await self._refresh_forward_display_proofs(stage["raw_sid"], owner_rows, budget=0.6):
@@ -10409,7 +11103,28 @@ class MultiDecisionPlugin(BasePlugin):
             return {"ok": False, "detail": "记录不存在"}
         if data.get("sid") and normalize_sid(data["sid"]) != normalize_sid(sid):
             return {"ok": False, "detail": "记录会话不匹配"}
+        # 用户 m53816：子代理流程那条记录没有 system、没有 ②/③，别走回复轮的投影。
+        # 判断写在这里而不是调模块函数：这个方法会被测试单独抽出来跑，
+        # 不能多一个命名空间里没有的依赖（test_quote_display_projection）。
+        if (str(data.get("kind") or "") == "subagent_flow"
+                or str(data.get("outcome") or "") == "subagent"):
+            rec = copy.deepcopy(data)
+            rec["kind"] = "subagent_flow"
+            rec["snap_id"] = _snapshot_id(rec.get("ts"))
+            rec["subagent_flow"] = data.get("subagent_flow") or {}
+            return {"ok": True, "flow_only": True, "rec": rec}
         rec = copy.deepcopy(data)
+        repair_split = getattr(self.request_log, "restore_return_split", None)
+        if callable(repair_split) and rec.get("round_input"):
+            repair_split(sid, name, rec)
+        if rec.get("trim_status") in ("pending", "approved") and self._window_log is not None:
+            # The cut log can already be durable while the snapshot patch is still pending.
+            try:
+                if any(RequestLog.trim_applied(sid, rec, cut)
+                       for cut in self._window_log.read_recent(1000, sid=sid)):
+                    rec["trim_status"] = "applied"
+            except Exception:
+                logger.debug("[multi-decision] 未能核对裁切回执，保留快照状态", exc_info=True)
         # v4.26（用户 m22251）：② 的「命中 / 不命中 / 本轮输入」边界改成按上一次回复
         # 的位置切，老快照里存的是旧口径，详情返回前按同一份基准重算一遍。
         try:
@@ -10475,28 +11190,36 @@ class MultiDecisionPlugin(BasePlugin):
         # Proof must precede regroup/split and view_of's compatibility cache fill.
         history_proof = raw_forward_proof_items(history_source)
         try:
-            history_source = regroup_images(history_source)
+            history_source = regroup_images(history_source, preserve_numbered=True)
         except Exception as exc:
             logger.debug("[multi-decision] 记录里的图片归位失败: %s", exc)
         # v4.01（用户 m11166 图4）：决策快照的 user_prompt_parts 存的是整段聊天记录
         # （transcript），当「本轮新消息」拼进快照就会多出一条两千多字的大杂烩，
         # 等于把 ② 历史消息整段又抄了一遍。决策轮真正的新消息只有 incoming_messages。
-        incoming = []
         if rec.get("decision_only"):
-            for line in data.get("incoming_messages") or []:
-                # 存的是框架消息（{role, content}），老版本可能是裸字符串，两种都收
-                _txt = ((line.get("content") or line.get("text") or "")
-                        if isinstance(line, dict) else line)
-                if isinstance(_txt, list):
-                    _txt = content_text(_txt)
-                if isinstance(_txt, str) and _txt.strip():
-                    incoming.append({"text": _txt})
+            # Legacy strings have no recorded role. Keep that distinction for
+            # wire matching; only the display copy may default to user.
+            incoming = data.get("incoming_messages") or []
+            if any(not isinstance(row, dict) for row in incoming):
+                incoming = [row if isinstance(row, dict) else {"content": row} for row in incoming]
+                data = dict(data, incoming_messages=incoming)
+            new_msgs = []
+            for msg in copy.deepcopy(incoming):
+                if not msg.get("content") and msg.get("text"):
+                    msg["content"] = msg["text"]
+                body = msg.get("content")
+                if not ((isinstance(body, str) and body.strip()) or (isinstance(body, list) and body)
+                        or msg.get("tool_calls") or msg.get("tool_call_id")
+                        or msg.get("media_refs") or msg.get("files")):
+                    continue
+                msg["role"] = msg.get("role") or "user"
+                new_msgs.append(msg)
         else:
             incoming = [p for p in rec.get("user_prompt_parts") or []
                         if isinstance(p, dict) and p.get("name") == "message"]
             if not incoming and rec.get("user_prompt"):
                 incoming = [{"text": rec["user_prompt"]}]
-        new_msgs = [{"role": "user", "content": p.get("text") or ""} for p in incoming]
+            new_msgs = [{"role": "user", "content": p.get("text") or ""} for p in incoming]
         incoming_proof = (raw_forward_proof_items(data.get("incoming_messages") or [])
                           if rec.get("decision_only") else
                           [dict(p, content=p.get("text") or "") for p in incoming])
@@ -10600,12 +11323,16 @@ class MultiDecisionPlugin(BasePlugin):
                 oldest_ts = t
         if oldest_ts <= 0:
             return rows
-        return [s for s in rows if _skip_stamp_of(s, ref_ts) >= oldest_ts - 600]
+        # 带位置的新记录只随真实裁切清理。时间估算仅兼容旧记录。
+        return [s for s in rows if isinstance(s.get("window_at"), int)
+                or isinstance(s.get("full_at"), int)
+                or _skip_stamp_of(s, ref_ts) >= oldest_ts - 600]
 
     def _reply_skips_view(self, messages, skipped, ts: float = 0.0) -> list:
         """回复记录页顶部那条「未进入上下文」：只留这一轮范围内的，且不列被拉黑的（用户 m17434）。"""
         rows = self._window_skips_of(messages, skipped, ts)
-        return [s for s in rows if str(s.get("reason") or "") != "blacklist"]
+        return [s for s in rows if str(s.get("reason") or "") != "blacklist"
+                or "window_at" in s]
 
     @staticmethod
     def _drop_blacklist_rows(rows, skipped) -> list:
@@ -10620,7 +11347,7 @@ class MultiDecisionPlugin(BasePlugin):
 
 
     @staticmethod
-    def _skip_rows_at(rows, items, ts: float = 0.0) -> list:
+    def _skip_rows_at(rows, items, ts: float = 0.0, *, full=False) -> list:
         """把「没进上下文」的记录按时间算成快照里的插入位置（用户 m32048 第 1 条、m13127）。
 
         at = 插到 items 的第几条之前。优先按记录自己的 ts 找位置——挡下来那一刻对应
@@ -10656,6 +11383,18 @@ class MultiDecisionPlugin(BasePlugin):
         out = []
         for r in rows:
             if not isinstance(r, dict):
+                continue
+            boundary = r.get("full_at" if full else "window_at")
+            if isinstance(boundary, int):
+                left = pos.get(str(r.get("after_mid") or ""))
+                right = pos.get(str(r.get("before_mid") or ""))
+                # 允许两侧编号之间还有无号消息；插入工具卡后按邻居校准。
+                at = max(0, min(boundary, len(items)))
+                if left is not None:
+                    at = max(at, left + 1)
+                if right is not None:
+                    at = min(at, right)
+                out.append(dict(r, at=at))
                 continue
             rts = _skip_stamp_of(r, ref_ts)
             at = -1
@@ -10703,14 +11442,14 @@ class MultiDecisionPlugin(BasePlugin):
             out.append(row)
         return out
 
-    def _apply_skips(self, rows, items, ts: float = 0.0) -> list:
+    def _apply_skips(self, rows, items, ts: float = 0.0, *, full=False) -> list:
         """虚线行算成插入位置，并把被拉黑的消息本体标成虚线（用户 m32048 第 4 条）。
 
         实时窗里拉黑消息是本体画虚线、不再单独出一张卡；快照要跟它一致，否则同一条
         消息会画两遍（一张正常卡 + 一张虚线卡）。用行自己的 mid 对，不看当前窗口——
         翻几天前的快照时窗口早就翻过去了。
         """
-        out = self._skip_rows_at(rows, items, ts)
+        out = self._skip_rows_at(rows, items, ts, full=full)
         bl_mids = {str(r.get("mid") or "") for r in out
                    if str(r.get("reason") or "") == "blacklist"}
         bl_mids.discard("")
@@ -10747,6 +11486,7 @@ class MultiDecisionPlugin(BasePlugin):
                                  text_of_content=content_text, forward_proof_items=proof,
                                  forward_media_for_mid=forward_media_for_mid,
                                  original_media_for_mid=original_media_for_mid,
+                                 burst_media_for_mid=burst_media_for_mid,
                                  media_by_digest=media_cache_by_digest,
                                  forward_display_proof_for_mid=forward_display_proof_for_mid)
 
@@ -10794,7 +11534,7 @@ class MultiDecisionPlugin(BasePlugin):
                     continue
                 raw = item.get("raw")
                 has_raw = isinstance(raw, str) and bool(raw.strip())
-                text = raw if has_raw else item.get("full_text", item.get("text") or "")
+                text, raw_text = _sent_item_texts(item)
                 if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("[ProviderError]"):
                     continue
                 # Old clipped traces cannot supply a truthful complete reply.
@@ -10810,8 +11550,8 @@ class MultiDecisionPlugin(BasePlugin):
                         sent_ts = None
                 else:
                     sent_ts = None
-                display_raw = text
-                complete_raw = has_raw and bool(re.match(
+                display_raw = raw_text or text
+                complete_raw = has_raw and not item.get("sticker") and bool(re.match(
                     r"^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*<msg\b[^>]*>\s*\[[^\]]+\]", text))
                 if not complete_raw:
                     try:
@@ -10821,7 +11561,7 @@ class MultiDecisionPlugin(BasePlugin):
                         sent_name = str(sent_name or "").strip()
                     except Exception:
                         sent_name = ""
-                    display_raw = _assistant_prefix(text, sent_name, stamp)
+                    display_raw = _assistant_prefix(display_raw, sent_name, stamp)
                 sent_msgs.append({"role": "assistant", "content": text})
                 sent_meta.append((display_raw, sent_ts, raw if has_raw else None))
         rec["sent_display_messages"] = view_of(sent_msgs, bot_name=who, raw_sid=raw_sid)
@@ -10851,6 +11591,8 @@ class MultiDecisionPlugin(BasePlugin):
             size=len(_ws_raw) + len(sent_msgs), counted=count_messages(_ws_raw + sent_msgs),
             user_counted=count_user_messages(_ws_raw + sent_msgs),
             sent_counted=count_messages(sent_msgs), sent_identity_verified=verified)
+        trace = copy.deepcopy(trace) if trace else trace
+        project_record(rec, data, trace, verified, self.window, sid, raw_sid)
         # 用户 m32048 第 1 条：窗口快照也带一份虚线卡，位置按这一份的编号序列重算。
         rec["window_snapshot"]["skipped"] = self._apply_skips(
             rec.get("skipped"),
@@ -10863,32 +11605,37 @@ class MultiDecisionPlugin(BasePlugin):
         if rec.get("decision_only"):
             try:
                 snap = rec["window_snapshot"]
-                try:
-                    _stamp = time.strftime("%H:%M", time.localtime(float(rec.get("ts") or 0)))
-                except (ValueError, OverflowError, OSError):
-                    _stamp = ""
-                _why = str(rec.get("decision_reason") or "").strip()
-                _say = str(rec.get("decision_say") or "").strip()
-                _head = "建议回复" if rec.get("decision_reply") else "建议不回"
-                _body = "[决策记录] " + ((_stamp + " ") if _stamp else "") + _head
-                if _why:
-                    _body += "（" + _why + "）"
-                if _say:
-                    _body += "；打算说：" + _say
-                _note = {"role": "assistant", "name": "对当前聊天消息的决策建议",
-                         "content": _body}
+                _note, _source = decision_note(self.window, sid, rec)
                 _shown = project_request_view(view_of([_note], bot_name=who, raw_sid=raw_sid), [_note])
                 if _shown:
                     item0 = dict(_shown[0])
+                    item0["raw_original"] = _note["content"]
+                    if _source:
+                        item0["raw_note"] = _source
                     item0["decnote"] = True
                     item0["name"] = "对当前聊天消息的决策建议"
                     item0["who"] = "对当前聊天消息的决策建议"
                     snap["messages"].append(item0)
                     snap["size"] = int(snap.get("size") or 0) + 1
                     snap["counted"] = int(snap.get("counted") or 0) + 1
+                    if rec.get("sticker_status") == "sent" and rec.get("sticker_detail"):
+                        item = {"role": "assistant", "content": "[表情包] " + rec["sticker_detail"]}
+                        snap["messages"].extend(view_of([item], bot_name=who, raw_sid=raw_sid))
+                        snap["size"] += 1
+                        snap["counted"] += 1
             except Exception:
                 logger.debug("[multi-decision] 决策注记补进快照失败", exc_info=True)
-        return {"ok": True, "record": rec, "trace": trace}
+        window_timing = {}
+        for _msg in reversed(rec.get("window_snapshot", {}).get("messages", [])):
+            if isinstance(_msg, dict) and _msg.get("decnote") is True:
+                window_timing = decision_note_timing(
+                    getattr(self, "window", None), sid, _msg.get("text") or "",
+                    float(rec.get("ts") or 0.0))
+                break
+        _attach_snapshot_decision_timing(rec, trace, window_timing=window_timing)
+        _attach_snapshot_context_timing(rec, getattr(self, "window", None), sid,
+                                        bot_name=who, raw_sid=raw_sid)
+        return {"ok": True, "record": self._reminders.snapshot(sid, rec), "trace": trace}
 
     def _trace_of(self, sid: str, data: dict):
         """找这一轮对应的轨迹：优先 event_id，旧记录按时间就近。"""
@@ -11463,3 +12210,27 @@ class MultiDecisionPlugin(BasePlugin):
             media_type=mime,
             headers={"Cache-Control": "private, max-age=604800"},
         )
+
+    def _totals_of(self, sid: str, item: dict):
+        """这一轮的 token 汇总，取不到就返回 None（老记录没有轨迹）。"""
+        if self.tracer is None:
+            return None
+        try:
+            eid = str(item.get("event_id") or "")
+            if eid:
+                rec = self.tracer.read_by_event(sid, eid)
+                return (rec or {}).get("totals")
+            ts = float(item.get("ts") or 0)
+            if ts <= 0:
+                return None
+            best, best_gap = None, 30.0
+            for cand in self.tracer.recent(sid, limit=40):
+                gap = abs(float(cand.get("started") or 0) - ts)
+                if gap < best_gap:
+                    best, best_gap = cand, gap
+            if best is None:
+                return None
+            rec = self.tracer.read(sid, best["name"])
+            return (rec or {}).get("totals")
+        except Exception:
+            return None

@@ -92,19 +92,67 @@
     "name": "备用模型",
     "type": "string",
     "default": "",
-    "hint": "主模型连续失败后切它；留空 = 不切。"
+    "hint": "第 2 个模型，留空跳过。"
+  },
+  "reply_model_3": {
+    "name": "回复模型 3",
+    "type": "string",
+    "default": "",
+    "hint": "留空跳过此位置。"
+  },
+  "reply_reasoning_effort_3": {
+    "name": "模型 3 思考等级",
+    "type": "string",
+    "default": "",
+    "hint": "留空 = 跟随模型自己的设置；可选 off / low / medium / high / xhigh / max。"
+  },
+  "reply_model_4": {
+    "name": "回复模型 4",
+    "type": "string",
+    "default": "",
+    "hint": "留空跳过此位置。"
+  },
+  "reply_reasoning_effort_4": {
+    "name": "模型 4 思考等级",
+    "type": "string",
+    "default": "",
+    "hint": "留空 = 跟随模型自己的设置；可选 off / low / medium / high / xhigh / max。"
+  },
+  "reply_model_5": {
+    "name": "回复模型 5",
+    "type": "string",
+    "default": "",
+    "hint": "留空跳过此位置。"
+  },
+  "reply_reasoning_effort_5": {
+    "name": "模型 5 思考等级",
+    "type": "string",
+    "default": "",
+    "hint": "留空 = 跟随模型自己的设置；可选 off / low / medium / high / xhigh / max。"
+  },
+  "reply_rotation_enabled": {
+    "name": "轮询",
+    "type": "switch",
+    "default": false,
+    "hint": "按选择顺序轮换模型。关闭时仍可单独启用失败切换。"
+  },
+  "reply_rotation_count": {
+    "name": "轮询次数",
+    "type": "integer",
+    "default": 3,
+    "hint": "同一模型连续成功多少次后轮换到下一个，范围 1–999。"
   },
   "reply_fail_switch": {
     "name": "失败切换",
     "type": "switch",
     "default": true,
-    "hint": "开＝主模型连错 2 次就切备用；关＝一直用主模型。"
+    "hint": "当前模型重试后仍失败时切换到下一个可用模型。"
   },
   "reply_fallback_cooldown": {
     "name": "切换模型",
     "type": "integer",
     "default": 1800,
-    "hint": "切到备用后过多少分钟再试主模型。"
+    "hint": "失败切换后原模型的冷却时间。按秒保存，设置页以分钟显示。"
   },
   "reply_reasoning_effort": {
     "name": "思考等级",
@@ -134,19 +182,67 @@
     "name": "备用模型",
     "type": "string",
     "default": "",
-    "hint": "主模型连续失败后切它；留空 = 不切。"
+    "hint": "第 2 个模型，留空跳过。"
+  },
+  "decision_model_3": {
+    "name": "决策模型 3",
+    "type": "string",
+    "default": "",
+    "hint": "留空跳过此位置。"
+  },
+  "decision_reasoning_effort_3": {
+    "name": "模型 3 思考等级",
+    "type": "string",
+    "default": "",
+    "hint": "留空 = 跟随模型自己的设置；可选 off / low / medium / high / xhigh / max。"
+  },
+  "decision_model_4": {
+    "name": "决策模型 4",
+    "type": "string",
+    "default": "",
+    "hint": "留空跳过此位置。"
+  },
+  "decision_reasoning_effort_4": {
+    "name": "模型 4 思考等级",
+    "type": "string",
+    "default": "",
+    "hint": "留空 = 跟随模型自己的设置；可选 off / low / medium / high / xhigh / max。"
+  },
+  "decision_model_5": {
+    "name": "决策模型 5",
+    "type": "string",
+    "default": "",
+    "hint": "留空跳过此位置。"
+  },
+  "decision_reasoning_effort_5": {
+    "name": "模型 5 思考等级",
+    "type": "string",
+    "default": "",
+    "hint": "留空 = 跟随模型自己的设置；可选 off / low / medium / high / xhigh / max。"
+  },
+  "decision_rotation_enabled": {
+    "name": "轮询",
+    "type": "switch",
+    "default": false,
+    "hint": "按选择顺序轮换模型。关闭时仍可单独启用失败切换。"
+  },
+  "decision_rotation_count": {
+    "name": "轮询次数",
+    "type": "integer",
+    "default": 3,
+    "hint": "同一模型连续成功多少次后轮换到下一个，范围 1–999。"
   },
   "decision_fail_switch": {
     "name": "失败切换",
     "type": "switch",
     "default": true,
-    "hint": "开＝主模型连错 2 次就切备用；关＝一直用主模型。"
+    "hint": "当前模型重试后仍失败时切换到下一个可用模型。"
   },
   "decision_fallback_cooldown": {
     "name": "切换模型",
     "type": "integer",
     "default": 1800,
-    "hint": "切到备用后过多少分钟再试主模型。"
+    "hint": "失败切换后原模型的冷却时间。按秒保存，设置页以分钟显示。"
   },
   "decision_reasoning_effort": {
     "name": "思考等级",
@@ -206,25 +302,55 @@
     "name": "JEV 决策模型",
     "type": "string",
     "default": "",
-    "hint": "留空则使用 KiraAI 设置里的默认决策模型；只列启用提供商里的 decision 类模型。"
+    "hint": "可选 decision 类模型或自定义接口。留空跟随框架默认决策模型。"
   },
   "jev_fallback_model": {
     "name": "JEV 备用模型",
     "type": "string",
     "default": "",
-    "hint": "主模型连续失败后切它；留空 = 不切。它同样必须是 decision 类模型。"
+    "hint": "第 2 个模型，可选 decision 类模型或自定义接口，留空跳过。"
+  },
+  "jev_model_3": {
+    "name": "JEV模型 3",
+    "type": "string",
+    "default": "",
+    "hint": "可选启用的 decision 类模型或自定义接口，留空跳过。"
+  },
+  "jev_model_4": {
+    "name": "JEV模型 4",
+    "type": "string",
+    "default": "",
+    "hint": "可选启用的 decision 类模型或自定义接口，留空跳过。"
+  },
+  "jev_model_5": {
+    "name": "JEV模型 5",
+    "type": "string",
+    "default": "",
+    "hint": "可选启用的 decision 类模型或自定义接口，留空跳过。"
+  },
+  "jev_rotation_enabled": {
+    "name": "轮询",
+    "type": "switch",
+    "default": false,
+    "hint": "按选择顺序轮换模型。关闭时仍可单独启用失败切换。"
+  },
+  "jev_rotation_count": {
+    "name": "轮询次数",
+    "type": "integer",
+    "default": 3,
+    "hint": "同一模型连续成功多少次后轮换到下一个，范围 1–999。"
   },
   "jev_fail_switch": {
     "name": "失败切换",
     "type": "switch",
     "default": true,
-    "hint": "开＝主模型连错 2 次就切备用；关＝一直用主模型。"
+    "hint": "当前模型重试后仍失败时切换到下一个可用模型。"
   },
   "jev_fallback_cooldown": {
     "name": "切换模型",
     "type": "integer",
     "default": 1800,
-    "hint": "切到备用后过多少分钟再试主模型。"
+    "hint": "失败切换后原模型的冷却时间。按秒保存，设置页以分钟显示。"
   },
   "jev_lower": {
     "name": "不确定区间下限",
@@ -629,20 +755,32 @@
   "window_keep": {
     "name": "裁切保留",
     "type": "integer",
-    "default": 30,
-    "hint": "裁切后窗口里最多留几条。"
+    "default": 20,
+    "hint": "裁切后希望保留的聊天条数，机器人回复也算，工具往返不计。"
   },
   "window_buffer": {
-    "name": "裁切缓存",
+    "name": "裁切缓冲",
     "type": "integer",
-    "default": 10,
-    "hint": "再多攒这么多条就强制裁一次。"
+    "default": 20,
+    "hint": "普通模式：达到裁切阈值再加这几条时，不等下一轮也会强制裁切。"
   },
   "history_images": {
     "name": "保留图片",
     "type": "integer",
     "default": 128,
-    "hint": "窗口里最多留几张原图，后来的图直接变 [图片]。"
+    "hint": "决策和回复各自最多带几张实图，先到先留。开启图片去重时，同图只占一个名额。"
+  },
+  "image_dedup": {
+    "name": "图片去重",
+    "type": "switch",
+    "default": true,
+    "hint": "相同图片只发一次，重复处标明图号。"
+  },
+  "burst_images": {
+    "name": "连发图片",
+    "type": "switch",
+    "default": true,
+    "hint": "同一人连发的待发图片超过 3 张时，只发前 3 张，其余用工具看。"
   },
   "history_gif_first": {
     "name": "首帧模式",
@@ -708,8 +846,8 @@
   "window_trim_threshold": {
     "name": "裁切阈值",
     "type": "integer",
-    "default": 60,
-    "hint": "攒到这么多条就裁一次。"
+    "default": 80,
+    "hint": "按用户消息计数（含待发）。普通模式在请求时裁切；智能模式从这里开始问模型。"
   },
   "protect_tool_groups": {
     "name": "保护工具",
@@ -723,23 +861,17 @@
     "default": true,
     "hint": "工具调用不进窗口，关闭会增加 token 消耗，但能提升窗口质量；推荐等后续优化再关闭。"
   },
-  "summary_enabled": {
-    "name": "启用中期摘要",
+  "smart_trim_enabled": {
+    "name": "智能裁切",
     "type": "switch",
     "default": false,
-    "hint": "把裁掉的消息压成摘要放窗口顶部。"
+    "hint": "将裁切时机交给模型决定。会增加 token 消耗，不增加模型调用。"
   },
-  "summary_max_chars": {
-    "name": "中期摘要字数上限",
+  "smart_trim_buffer": {
+    "name": "智能缓冲",
     "type": "integer",
-    "default": 300,
-    "hint": "超了从最旧丢起。"
-  },
-  "summary_line_chars": {
-    "name": "摘要每条压多少字",
-    "type": "integer",
-    "default": 40,
-    "hint": ""
+    "default": 70,
+    "hint": "开启智能裁切时使用。到裁切阈值再加这几条，程序直接强制裁切，不增加模型调用。"
   },
   "media_cache_limit": {
     "name": "图片缓存上限（每个群组）",
@@ -753,23 +885,29 @@
     "default": 200,
     "hint": "每个私聊最多留多少张图，超了从最旧的删。"
   },
-  "media_other_limit": {
-    "name": "其他图片上限（每个群组）",
+  "derived_cache_limit": {
+    "name": "派生图缓存上限（群聊）",
     "type": "integer",
-    "default": 40,
-    "hint": "推文卡片等不属于聊天图片的图，每个群组各自留多少张；0 = 不限。"
+    "default": 700,
+    "hint": "每个群聊最多保留多少张动图拼图和静态压缩副本，超了从最旧的删；未归属派生图也按这个上限清理。"
   },
-  "media_other_limit_dm": {
-    "name": "其他图片上限（私聊）",
+  "derived_cache_limit_dm": {
+    "name": "派生图缓存上限（私聊）",
     "type": "integer",
-    "default": 40,
-    "hint": "推文卡片等不属于聊天图片的图，每个私聊留多少张；0 = 不限。"
+    "default": 100,
+    "hint": "每个私聊最多保留多少张派生图，超了从最旧的删。"
   },
-  "media_other_keep_days": {
-    "name": "其他图片保留天数",
+  "derived_cache_keep_days": {
+    "name": "派生图缓存保留天数",
     "type": "integer",
     "default": 30,
-    "hint": "推文卡片等不属于聊天图片的图保留多少天，超期从最旧的删；0 = 不限。"
+    "hint": "超过这么多天的派生图自动删掉，0 = 不限。"
+  },
+  "media_other_keep_days": {
+    "name": "其他缓存保留天数",
+    "type": "integer",
+    "default": 30,
+    "hint": "推文卡片图、链接缓存和自动重试记录保留多少天，超期删掉；0 = 不限。"
   },
   "media_cache_keep_days": {
     "name": "缓存保留天数",
@@ -873,24 +1011,6 @@
     "default": 60,
     "hint": "每个私聊最多留多少份窗口快照，回复轮、决策轮、裁切那一刻各存一份，都算在这里，0 = 不限。"
   },
-  "summaries_keep": {
-    "name": "中期摘要上限（群聊）",
-    "type": "integer",
-    "default": 150,
-    "hint": "最多留多少个群的摘要，0 = 不限。"
-  },
-  "summaries_keep_dm": {
-    "name": "中期摘要上限（私聊）",
-    "type": "integer",
-    "default": 50,
-    "hint": "最多留多少个私聊的摘要，0 = 不限。"
-  },
-  "summaries_keep_days": {
-    "name": "中期摘要保留天数",
-    "type": "integer",
-    "default": 30,
-    "hint": "摘要留多久自动删，0 = 不限。"
-  },
   "forward_media_keep": {
     "name": "转发缓存上限（群聊）",
     "type": "integer",
@@ -908,24 +1028,6 @@
     "type": "integer",
     "default": 30,
     "hint": "超过这么多天的转发缓存自动删掉，0 = 不限。"
-  },
-  "retry_keep": {
-    "name": "自动重试记录上限（群聊）",
-    "type": "integer",
-    "default": 120,
-    "hint": "每个群最多保留多少条自动重试记录，默认 120；正在重试的不会被删，0 = 不限。"
-  },
-  "retry_keep_dm": {
-    "name": "自动重试记录上限（私聊）",
-    "type": "integer",
-    "default": 30,
-    "hint": "每个私聊最多保留多少条自动重试记录，默认 30；正在重试的不会被删，0 = 不限。"
-  },
-  "retry_keep_days": {
-    "name": "自动重试记录保留天数",
-    "type": "integer",
-    "default": 30,
-    "hint": "超过这么多天的自动重试记录自动删掉；正在重试的不会被删，0 = 不限。"
   },
   "retry_max": {
     "name": "自动重试次数",

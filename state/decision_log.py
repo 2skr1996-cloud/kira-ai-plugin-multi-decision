@@ -574,7 +574,7 @@ class DecisionLog:
                 continue
         return removed
 
-    def purge_session(self, sid: str) -> int:
+    def purge_session(self, sid: str, *, cutoff: float | None = None, strict: bool = False) -> int:
         """删掉某个会话的全部记录，返回删除条数。
 
         日志按天一个文件、多会话混写，只能逐行筛掉再整体重写；
@@ -586,38 +586,50 @@ class DecisionLog:
         try:
             files = sorted(self.dir.glob("*.jsonl"))
         except Exception:
+            if strict:
+                raise
             return 0
         removed = 0
         for path in files:
             try:
-                lines = path.read_text(encoding="utf-8").splitlines()
+                if path.is_symlink():
+                    continue
+                lines = path.read_bytes().splitlines(keepends=True)
             except Exception:
+                if strict:
+                    raise
                 continue
             keep = []
             hit = 0
             for line in lines:
                 if not line.strip():
+                    keep.append(line)
                     continue
                 try:
                     rec = json.loads(line)
+                    match = isinstance(rec, dict) and rec.get("sid") == sid
+                    if match and cutoff is not None:
+                        match = 0 < float(rec.get("ts") or 0) < cutoff
                 except Exception:
                     keep.append(line)
                     continue
-                if str(rec.get("sid") or "") == sid:
+                if match:
                     hit += 1
                 else:
                     keep.append(line)
             if not hit:
                 continue
-            removed += hit
             try:
                 if keep:
                     tmp = path.with_suffix(".jsonl.tmp")
-                    tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                    tmp.write_bytes(b"".join(keep))
                     tmp.replace(path)
                 else:
                     path.unlink()
+                removed += hit
             except Exception:
+                if strict:
+                    raise
                 logger.exception(f"[multi-decision] 清理会话日志失败：{path}")
         return removed
 

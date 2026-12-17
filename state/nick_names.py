@@ -92,3 +92,48 @@ class NickNames:
                     tmp.unlink()
                 except OSError:
                     pass
+
+    def stats(self):
+        """缓存记录页用：记了多少个昵称、文件占多少字节（用户 m17864）。"""
+        names = self._data.get("names")
+        count = len(names) if isinstance(names, dict) else 0
+        try:
+            size = int(self.path.stat().st_size)
+        except OSError:
+            size = 0
+        return {"count": count, "bytes": size}
+
+    def clear(self, cutoff=None):
+        """缓存记录页用：删掉截止时间前的昵称；cutoff 为空表示全清。返回删掉的条数。"""
+        names = self._data.get("names")
+        if not isinstance(names, dict) or not names:
+            return 0
+        if cutoff is None:
+            removed = len(names)
+            names.clear()
+        else:
+            try:
+                cutoff = float(cutoff)
+            except (TypeError, ValueError):
+                return 0
+            stale = []
+            for uid, item in names.items():
+                try:
+                    at = float((item or {}).get("at") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    at = 0.0
+                if at < cutoff:
+                    stale.append(uid)
+            for uid in stale:
+                names.pop(uid, None)
+            removed = len(stale)
+        if not removed:
+            return 0
+        if names:
+            self.save()
+        else:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return removed

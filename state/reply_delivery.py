@@ -6,13 +6,29 @@ from functools import wraps
 from types import SimpleNamespace
 from typing import Awaitable, Callable
 
-from .reply_media import _contains, _remember, _restore
+from .reply_media import _OWN, _PREVIOUS, _contains, _remember, _restore
 
 
 REPLY_ATTEMPT: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
     "mdp_reply_attempt", default=None,
 )
 _BARRIER = "_mdp_reply_delivery_barrier"
+
+
+def qq_partial_id(event, result) -> str:
+    """QQ keeps the first delivered anchor on a failed mixed chain, not its text."""
+    if (getattr(result, "ok", None) is not False or getattr(result, "is_notice", False)
+            or getattr(result, "_mdp_reference_blocked", False)):
+        return ""
+    mid = getattr(result, "message_id", None)
+    if type(mid) not in (str, int) or not str(mid).strip():
+        return ""
+    adapter = getattr(event, "adapter", None)
+    platform = getattr(adapter, "platform", None) or getattr(adapter, "adapter_id", None)
+    if not platform:
+        raw = getattr(getattr(event, "session", None), "sid", "") or getattr(event, "sid", "")
+        platform = str(raw).split(":", 1)[0]
+    return str(mid).strip() if str(platform).strip().lower() == "qq" else ""
 
 
 def _contains_barrier(method, barrier):
@@ -68,6 +84,7 @@ class ReplyDeliveryGuard:
             return self._unavailable("message_delivery cannot be wrapped reversibly")
         barrier = attributes.get(_BARRIER)
         if (barrier is not None and not getattr(barrier, "_closed", True)
+                and getattr(barrier, "filters_reference", False)
                 and _contains_barrier(previous, barrier)):
             barrier.guard = self
             self._context = barrier.context
@@ -78,7 +95,12 @@ class ReplyDeliveryGuard:
         # Preserve an existing service context even if another plugin replaced
         # the method, so inherited old-task bindings do not disappear on reload.
         context = getattr(barrier, "context", self._context)
-        barrier = SimpleNamespace(_closed=False, context=context, guard=self, wrapper=None)
+        # Upgrade a pre-filter retained wrapper in place, preserving its context.
+        # Never unwrap another plugin, even if it copied our wrapper metadata.
+        if barrier is not None and previous is getattr(barrier, "wrapper", None):
+            previous, owned = getattr(previous, _PREVIOUS), getattr(previous, _OWN)
+        barrier = SimpleNamespace(_closed=False, context=context, guard=self, wrapper=None,
+                                  filters_reference=True)
 
         @wraps(previous)
         async def send_message_chain(*args, **kwargs):
@@ -86,6 +108,17 @@ class ReplyDeliveryGuard:
             check = context.get()
             if check is not None:
                 await check()
+                # Only workflow replies have an assistant memory message. Tool
+                # children inherit the timeout check, not a ban on their own sends.
+                block = getattr(check, "blocks_reference", None)
+                if block is not None and kwargs.get("memory_message") is not None:
+                    session = kwargs.get("session", args[0] if args else None)
+                    chain = kwargs.get("chain", args[1] if len(args) > 1 else None)
+                    if block(session, chain):
+                        from core.chat.message_utils import KiraIMSentResult
+                        result = KiraIMSentResult(ok=False)
+                        result._mdp_reference_blocked = True
+                        return result
             try:
                 result = await previous(*args, **kwargs)
             except BaseException:

@@ -38,10 +38,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import compat
+from .followup_rules import (FOLLOWUP_LIMITS, FOLLOWUP_MENTION, FOLLOWUP_PACE, FOLLOWUP_REPEAT,
+                             FOLLOWUP_SIGNAL, FOLLOWUP_TOPICS, PRE_R106_LIMITS, PRE_R106_PACE,
+                             upgrade_stock, when_yes)
+from .model_pool import client_identity, plan_for, pool_for
 from .sids import bot_name
 
 try:  # 离线测试里 core 不一定在
@@ -70,11 +74,25 @@ CRITERIA = {
     "no_reply": "这一轮什么都不说，让群里继续。",
 }
 
+_PRE_R106_JEV_PROMPT = """判断此刻该不该有{{bot}}的声音，只给一个概率。
+
+- 有人在问{{bot}}、叫{{bot}}的名字、接着{{bot}}上一句说，有可接的内容：可以给高概率。
+- """ + FOLLOWUP_SIGNAL + """，可以给高概率。
+- """ + PRE_R106_LIMITS + """
+- 在等别人回答、别人私下对聊、聊的事与{{bot}}无关、刷屏 / 吵架 / 只发表情：给低概率。
+- 话题冷场、有人抛出问题没人接、气氛正需要有人接一句：可以给高一点。
+- 拿不准就给中间概率，交给「不确定区间」去决定，别硬凑一个 0 或 1。
+
+只给概率，不写回复内容。"""
+
 DEFAULT_JEV_PROMPT = """判断此刻该不该有{{bot}}的声音，只给一个概率。
 
-- 有人在问{{bot}}、叫{{bot}}的名字、接着{{bot}}上一句说：给高概率。
-- 群里两人在对聊、聊的事与{{bot}}无关、刷屏 / 吵架 / 只发表情：给低概率。
-- 话题冷场、有人抛出问题没人接、气氛正需要有人接一句：可以给高一点。
+""" + FOLLOWUP_MENTION + """
+- """ + FOLLOWUP_SIGNAL + """，可以给高概率。
+""" + FOLLOWUP_TOPICS + """
+- """ + FOLLOWUP_LIMITS + """
+- 在等别人回答、别人私下对聊、聊的事与{{bot}}无关、刷屏 / 旁人吵架 / 只发表情：给低概率。
+- 话题冷场、气氛正需要有人接一句：可以给高一点。
 - 拿不准就给中间概率，交给「不确定区间」去决定，别硬凑一个 0 或 1。
 
 只给概率，不写回复内容。"""
@@ -89,20 +107,14 @@ JEV_ROLE = """### 角色设定
 #: 2026-11-08（J）：JEV 的判断规则也拆成默认模板（跟决策页同一个长相、同一种骨架），
 #: 内容按「一道概率题、只吐一个回复概率」的合同写，参考判断规则·模板2 的四维口径，
 #: 但不再逐个维度打分，只把「什么局面给高、什么局面给低、拿不准给中间」说清。
+_JEV_CONVERSATION = """- 有人情绪吐槽（「好累」「不想上班」）——同一个人说到第二条再接；
+- 两三个人在实质聊天，{{bot}}插一句不会把话打断。别人在互相说话，不等于不该插话；"""
 JEV_SKELETONS = (
-    ("when-yes", "该给高概率", """### 该给高概率
-- 有人 @{{bot}}、叫{{bot}}的名字或昵称、直接回复{{bot}}的消息——一条就够；
-- 有人自我宣告（「睡了」「晚安」「早」「来了」）——一条就够；
-- 有人情绪吐槽（「好累」「不想上班」）——同一个人说到第二条再接；
-- 两三个人在实质聊天，{{bot}}插一句不会把话打断。别人在互相说话，不等于不该插话；
-- 有人分享自己的经历；
-- 有人问了个完整的问题，还没人接；
-- 明显在玩梗、接梗、双关、谐音梗；
-- 三个人以上围着同一个话题聊得很热——偶尔插一句，不逐轮跟。"""),
+    ("when-yes", "该给高概率", when_yes("该给高概率", _JEV_CONVERSATION)),
     ("when-no", "别给高概率", """### 别给高概率
-- 两个人或几个人正在点对点说一件具体的事（约时间、吵架、交接事情、私人约定）；
+- 对方明确在等别人回答，或其他人正在点对点说一件具体的事（约时间、吵架、交接事情、私人约定）；
 - 最近一条已经过去 5 分钟以上、中间没有新消息接着——不起话头；
-- 5 分钟内有人（包括{{bot}}自己）说过差不多的话——不重复；
+- """ + FOLLOWUP_REPEAT + """；
 - 只是表情、「哈哈」「草」「6」这类附和，没有可接的内容；
 - 出现不认识的词、黑话、简称，拿不准在说什么——别硬给；
 - 消息里带链接：纯链接、链接加一句话、视频没有文字评论；
@@ -116,22 +128,23 @@ JEV_SKELETONS = (
 - 「bot」「机器人」→ 不是；
 - @的是别人 → 不是；
 - 几点钟不影响判断，凌晨深夜一样按上面走。"""),
-    ("pace", "分寸", """### 分寸
-- 同一个人连着发的几条算一件事，别当成好几轮；
-- 同一个话题连着接不超过 3 轮；话题换了重新算；
-- 被追问时接一两轮就该收；
-- 一模一样的话由不同人说出来，只当一次触发；
-- 不主动分析 5 分钟前的消息；旧消息只用来理解背景，除非被当前消息直接引用或追问。"""),
+    ("pace", "分寸", FOLLOWUP_PACE),
     ("bottom", "底线", """### 底线
 宁可少给，不要硬给；但话题合适时也不用等着被点名。
 明显该接给 0.75 以上；明显别接给 0.25 以下；拿不准给中间概率，交给不确定区间去定，别硬凑 0 或 1。
 不写回复内容，也不替{{bot}}决定说什么。"""),
 )
+PRE_R106_JEV_RULES = {
+    "jev-skel-when-yes": when_yes("该给高概率", _JEV_CONVERSATION, previous=True),
+    "jev-skel-pace": PRE_R106_PACE,
+}
+_JEV_RULES = {"jev-skel-" + key: text for key, _, text in JEV_SKELETONS} | PRE_R106_JEV_RULES
 
 
-#: 两条后端：framework = 宿主的 decision 类模型（get_model_client + choice()）；
-#: custom = 用户自己填的第三方 SystemOne 接口。
-JEV_BACKENDS = ("framework", "custom")
+def migrate_jev_rule_module(module_id: str, text: str) -> str:
+    return upgrade_stock(module_id, text, _JEV_RULES.get(module_id, text))
+
+
 DEFAULT_API_BASE = "https://api.typesafe.ai"
 DEFAULT_API_MODEL = "jev-latest"
 #: 官方协议自己限的响应体上限（astrbot-plugin-jev 同样按 64KB 拦）。
@@ -144,7 +157,6 @@ CUSTOM_CRITERIA = {
     "false": CRITERIA["no_reply"],
 }
 
-_zones = ("reply", "no_reply", "uncertain")
 _actions = ("reply", "no_reply", "decision")
 
 
@@ -254,7 +266,6 @@ def api_endpoint(base: str) -> str:
     return text + "/v1/systemone"
 
 
-PROTOCOLS = ("systemone", "openai")
 DEFAULT_PROTOCOL = "systemone"
 
 
@@ -376,9 +387,6 @@ def parse_apis(raw) -> list:
     return out
 
 
-def dump_apis(items) -> str:
-    """存回配置用：始终写归一后的 JSON，页面读到的和运行时用的同一份。"""
-    return json.dumps(parse_apis(items), ensure_ascii=False)
 
 
 def endpoint_url(protocol: str, base: str) -> str:
@@ -469,9 +477,9 @@ class JevOptions:
     persona: str = ""
     retry: int = 2
     retry_delay: float = 3.0
-    # 用户 m08153：连续失败切换从「几次」改成开关，阈值固定 2。
+    # Cooldown starts when a candidate exhausts the allowed retries.
     fail_switch: bool = True
-    cooldown: float = 300.0
+    cooldown: float = 1800.0
     timeout: float = 60.0
     fail_action: str = "allow"
     # 用户 m08123：除宿主 decision 模型外，还能走自定义第三方接口
@@ -483,6 +491,11 @@ class JevOptions:
     protocol: str = DEFAULT_PROTOCOL
     # 用户 m09981：多份自定义接口（设置页 1/2/3/4 小页签），运行前由插件补上各自密钥。
     apis: list = field(default_factory=list)
+    model_3: str = ""
+    model_4: str = ""
+    model_5: str = ""
+    rotation_enabled: bool = False
+    rotation_count: int = 3
 
     def endpoint(self, eid):
         """按页签编号取一条自定义接口；没有就 None。"""
@@ -569,7 +582,7 @@ def options_from_config(get) -> JevOptions:
         lower=lower,
         upper=upper,
         action=normalize_action(get("jev_action", "no_reply")),
-        prompt=str(get("jev_prompt", DEFAULT_JEV_PROMPT) or DEFAULT_JEV_PROMPT),
+        prompt=upgrade_stock("jev_prompt", str(get("jev_prompt", "") or DEFAULT_JEV_PROMPT), _PRE_R106_JEV_PROMPT),
         # 用户 m06706：判断「要不要开口」也得知道自己在装谁，所以 JEV 自己有一份 jev_persona。
         # v4.89（用户 m14715 第 1 条）：旧 decision_persona 已删除，不再回退到它。
         persona=str(get("jev_persona", "") or "").strip(),
@@ -591,6 +604,11 @@ def options_from_config(get) -> JevOptions:
         api_key="",
         protocol=str(chosen.get("protocol") or DEFAULT_PROTOCOL),
         apis=apis,
+        model_3=str(get("jev_model_3", "") or "").strip(),
+        model_4=str(get("jev_model_4", "") or "").strip(),
+        model_5=str(get("jev_model_5", "") or "").strip(),
+        rotation_enabled=_bool("jev_rotation_enabled", False),
+        rotation_count=_int("jev_rotation_count", 3, 1, 999),
     )
 
 
@@ -966,10 +984,7 @@ class JevPhase:
 
     def __init__(self, plugin=None):
         self.plugin = plugin
-        # 失败计数与冷却按「主模型」分键（2026-11-18 审查 M01）：以前一份标量，
-        # 备用成功就把主模型的失败数清零，冷却攒不到 2，两个主模型之间也互相串。
-        self._fail_by_model: dict = {}
-        self._cool_by_model: dict = {}
+        self._pool = pool_for(plugin if plugin is not None else self)
         self._fail_model_key = ""
         self._last_error = ""
 
@@ -992,18 +1007,19 @@ class JevPhase:
         return mt is not None and hasattr(mt, "DECISION")
 
     def _streak_of(self, key: str) -> int:
-        return int(self._fail_by_model.get(key) or 0)
-
-    def _cool_of(self, key: str) -> float:
-        return float(self._cool_by_model.get(key) or 0.0)
+        return self._pool.failures.get(key, 0)
 
     def _note_fail(self, key: str, streak: int) -> None:
-        self._fail_by_model[key] = int(streak)
-        self._fail_model_key = key
+        self._pool.failures[key] = int(streak)
 
-    def _note_cool(self, key: str, until: float) -> None:
-        self._cool_by_model[key] = float(until)
-        self._fail_model_key = key
+    @staticmethod
+    def _custom_identity(target: dict) -> str:
+        # Distinguish providers serving identically named models. Never include API keys.
+        base, _ = check_api_base(target.get("base"))
+        if not base:
+            return "@jev:invalid:" + str(target.get("id") or "")
+        endpoint = endpoint_url(target.get("protocol"), base)
+        return "@jev:" + json.dumps([endpoint, target.get("model")], ensure_ascii=False)
 
     def status(self) -> dict:
         return {
@@ -1077,7 +1093,7 @@ class JevPhase:
         return compat.direct_client(client), ""
 
     async def _one_call(self, key: str, state_text: str, instructions: str,
-                        timeout: float, sid: str = "") -> dict:
+                        timeout: float, sid: str = "", *, resolved=None) -> dict:
         """发一次 choice()。返回 {ok, error, probabilities, choice, confidence, usage, model...}。"""
         started = time.time()
 
@@ -1088,7 +1104,7 @@ class JevPhase:
                     "choice": "", "confidence": None,
                     "elapsed": round(time.time() - started, 3)}
 
-        client, why = self._client_for(key)
+        client, why = resolved if resolved is not None else self._client_for(key)
         if client is None:
             return _fail(why)
         # 用户 m19406：JEV 也是真实 API 请求，provider 超时按当前会话看门狗现算。
@@ -1187,7 +1203,8 @@ class JevPhase:
             return _fail("自定义接口地址不合法：%s" % (base_why or "还没填地址"), fatal=True)
         if not api_key.strip():
             return _fail("自定义接口还没填密钥", fatal=True)
-        rules = str(opt.prompt or DEFAULT_JEV_PROMPT)[:4000]
+        # 无布局的默认题面已由 decide 准备；显式关闭全部规则时不要再补回。
+        rules = str(opt.prompt or "")[:4000]
         if is_openai:
             # 用户 m08755：阿里这类网关只有 OpenAI 兼容，没有 SystemOne——
             # 就让普通模型按 JSON 回一个概率，判定口径不变。
@@ -1312,48 +1329,6 @@ class JevPhase:
             return None, "模型 %s 不完整（要 provider:model）" % text
         return {"kind": "host", "key": text, "provider": pid, "model": mid}, ""
 
-    async def _chain_custom(self, opt: JevOptions, state_obj: dict,
-                            target: dict = None, sid: str = "") -> dict:
-        """自定义接口这条路：重试（没有「备用模型」概念，备用是另一个键的事）。"""
-        attempts = 0
-        tgt = target if isinstance(target, dict) else {
-            "kind": "custom", "id": "1", "protocol": opt.protocol,
-            "base": opt.api_base, "model": opt.api_model, "api_key": opt.api_key}
-        _first_url = endpoint_url(tgt.get("protocol") or opt.protocol, tgt.get("base") or "")
-        last = {"ok": False, "error": "自定义接口还没配置好", "key": _first_url,
-                "model": "", "model_ref": "", "usage": [], "attempts": 0, "elapsed": 0.0,
-                "probabilities": {}, "prob_reply": None, "choice": "", "confidence": None,
-                "via": "custom", "backend": "custom",
-                "api_base": _first_url, "api_model": str(tgt.get("model") or "")}
-        tries = max(1, int(opt.retry) + 1)
-        # 2026-11-18 审查 M08：以前每次尝试的 usage 各自一份，循环里 last = got 一覆盖，
-        # 前面失败那几次的用量就丢了，账上只剩最后一次。这里按次累加。
-        usage_all = []
-        for t in range(tries):
-            attempts += 1
-            got = await self._custom_call(opt, state_obj, tgt, sid=sid)
-            got["attempts"] = attempts
-            got["via"] = "custom"
-            usage_all.extend(got.get("usage") or [])
-            got["usage"] = list(usage_all)
-            if got.get("ok"):
-                self._note_fail(str(tgt.get("id") or ""), 0)
-                self._note_cool(str(tgt.get("id") or ""), 0.0)
-                self._last_error = ""
-                return got
-            last = got
-            self._last_error = str(got.get("error") or "")[:300]
-            logger.warning("[multi-decision] JEV 自定义接口失败（第 %d 次）：%s",
-                           attempts, self._last_error[:160])
-            if got.get("fatal"):
-                # 地址本身不合法：重试多少次都是同一个结果，别白等 retry_delay。
-                break
-            if t < tries - 1 and opt.retry_delay > 0:
-                await asyncio.sleep(opt.retry_delay)
-        self._note_fail(str(tgt.get("id") or ""), self._streak_of(str(tgt.get("id") or "")) + 1)
-        last["attempts"] = attempts
-        last["usage"] = list(usage_all)
-        return last
 
     async def _chain(self, state_text: str, instructions: str, opt: JevOptions,
                      state_obj: dict = None, sid: str = "") -> dict:
@@ -1362,38 +1337,58 @@ class JevPhase:
         用户 m09981：主模型与备用各自可以是宿主模型或某一页自定义接口，
         所以这里按目标类型分别调用，不再在最外层分叉。
         """
-        now = time.time()
-        # 老配置（backend=custom，没有页签列表）只有那一份接口，模型键不参与选路。
         legacy = opt.is_custom() and not opt.apis
-        main_key = "" if legacy else opt.model
-        fb_key = "" if legacy else opt.fallback
-        # 2026-11-18 审查 M01：fail_switch 关掉时不该还排备用，冷却也只看当前主模型。
-        fallback_on = bool(opt.fail_switch) and bool(fb_key)
-        order = [("main", main_key)]
-        if fallback_on:
-            order.append(("fallback", fb_key))
-        if fallback_on and self._cool_of(main_key) > now:
-            order = [("fallback", fb_key), ("main", main_key)]
+        main_key = "" if legacy else str(opt.model or "").strip()
+
+        def get(name, default):
+            attr = name.removeprefix("jev_")
+            attr = {"fallback_model": "fallback", "fallback_cooldown": "cooldown"}.get(attr, attr)
+            if legacy and attr in ("model", "fallback", "model_3", "model_4", "model_5"):
+                return ""
+            return getattr(opt, attr, default)
+
+        default_client = None
+        if not main_key and not opt.is_custom() and compat.has_default_decision():
+            default_client = self._client_for("")
+
+        def identity(key):
+            if key.startswith("custom:") or (not key and opt.is_custom()):
+                target, _ = self._resolve_target(opt, key)
+                if target:
+                    return self._custom_identity(target)
+            if not key and default_client:
+                return client_identity(default_client[0])
+            return key
+
+        owner = self.plugin if self.plugin is not None else self
+        plan = plan_for(owner, "jev", sid, get, identity=identity)
+        self._fail_model_key = plan.slots[0].identity
+
+        def failed(slot):
+            self._note_fail(slot.identity, self._streak_of(slot.identity) + 1)
+            plan.failure(slot)
+
         last = {"ok": False, "error": "没有可用的 JEV 决策模型", "key": main_key,
                 "usage": [], "attempts": 0, "elapsed": 0.0, "probabilities": {},
                 "prob_reply": None, "choice": "", "confidence": None, "via": ""}
         attempts = 0
         usage_all = []
-        for kind, key in order:
-            if not str(key or "").strip():
-                # 用户 C1/O5：framework 后端留空 = 跟随官方默认决策槽，主模型这一格要放行；
-                # 宿主没有这个槽（3.2.1 以前）时照旧跳过，错误文案还是「没有可用的 JEV 决策模型」。
-                if kind != "main" or not (opt.is_custom() or compat.has_default_decision()):
-                    continue
+        for idx, slot in enumerate(plan.order):
+            if not plan.available(slot):
+                continue
+            key = slot.key
+            kind = "main" if slot.index == 1 else "fallback"
+            if not key and not opt.is_custom() and default_client is None:
+                continue
             target, why = self._resolve_target(opt, key)
             if target is None:
-                last = dict(last, error=why, key=str(key or ""))
+                last = dict(last, error=why, key=key, via=kind)
                 self._last_error = str(why)[:300]
+                failed(slot)
                 continue
-            # 用户 m08153：开关打开时主模型最多试 2 次（第一次 + 重试一次），
-            # 第三次尝试直接交给备用模型；0 次重试时就是「主模型 1 次 + 备用 1 次」。
-            tries = (max(0, int(opt.retry)) + 1) if kind == "main" else 1
-            if kind == "main" and bool(opt.fail_switch) and fb_key:
+            primary = idx == 0 and (plan.rotate or slot.index == 1)
+            tries = max(0, int(opt.retry)) + 1 if primary else 1
+            if plan.switch and len(plan.slots) > 1:
                 tries = min(tries, 2)
             for t in range(tries):
                 attempts += 1
@@ -1401,19 +1396,20 @@ class JevPhase:
                     got = await self._custom_call(opt, state_obj or {}, target, sid=sid)
                 else:
                     got = await self._one_call(target["key"], state_text, instructions,
-                                               opt.timeout, sid=sid)
+                                               opt.timeout, sid=sid,
+                                               resolved=default_client if not key else None)
                 got["attempts"] = attempts
                 got["via"] = kind
                 # 2026-11-18 审查 M08：重试 / 备用换手时用量也要累加，别只留最后一次。
                 usage_all.extend(got.get("usage") or [])
                 got["usage"] = list(usage_all)
-                if got.get("ok"):
-                    if kind == "main":
-                        # 备用答对不代表主模型恢复，只清主模型自己的账。
-                        self._note_fail(main_key, 0)
-                        self._note_cool(main_key, 0.0)
+                if got.get("ok") and got.get("prob_reply") is not None:
+                    self._pool.failures.pop(slot.identity, None)
+                    plan.success(slot)
                     self._last_error = ""
                     return got
+                if got.get("ok"):
+                    got.update(ok=False, error="模型没有给出可用的回复概率")
                 last = got
                 self._last_error = str(got.get("error") or "")[:300]
                 logger.warning("[multi-decision] JEV 判定失败（%s，第 %d 次）：%s",
@@ -1423,11 +1419,8 @@ class JevPhase:
                     break
                 if t < tries - 1 and opt.retry_delay > 0:
                     await asyncio.sleep(opt.retry_delay)
-            if kind == "main":
-                streak = self._streak_of(main_key) + 1
-                self._note_fail(main_key, streak)
-                if fallback_on and streak >= 2:
-                    self._note_cool(main_key, time.time() + float(opt.cooldown))
+            failed(slot)
+        self._last_error = str(last.get("error") or "")[:300]
         last["attempts"] = attempts
         last["usage"] = list(usage_all)
         return last
@@ -1467,12 +1460,12 @@ class JevPhase:
         system_parts = []
         # 用户 m09981：主模型与备用各自可能是自定义接口的某一页，所以这里按
         # 「这一轮会不会用到第三方」把题面与 state 都备好；真正走哪条由 _chain 定。
-        want_custom = (opt.is_custom()
-                       or str(opt.model).strip().startswith("custom:")
-                       or str(opt.fallback).strip().startswith("custom:"))
-        # 2026-11-08（J）：默认判断规则里指代 bot 的地方写成{{bot}}，这里一次性换成这个会话
-        # 的昵称；写回 opt 之后，下面骨架、自定义接口两条路拿到的都是填好的那份。
-        opt.prompt = self._fill_bot(str(opt.prompt or DEFAULT_JEV_PROMPT), sid)
+        want_custom = opt.is_custom() or any(
+            str(getattr(opt, name, "")).strip().startswith("custom:")
+            for name in ("model", "fallback", "model_3", "model_4", "model_5")
+        )
+        # 只给本次请求填昵称，复用配置时不能把上一会话的昵称带过来。
+        opt = replace(opt, prompt=self._fill_bot(str(opt.prompt or DEFAULT_JEV_PROMPT), sid))
         rules_text = ""
         persona_text = ""
         context_parts = []
@@ -1503,8 +1496,7 @@ class JevPhase:
             instructions = "\n\n".join(system_parts)
             rules_text = opt.prompt or DEFAULT_JEV_PROMPT
             persona_text = str(persona or "")
-        if want_custom:
-            instructions = rules_text.strip() or (opt.prompt or DEFAULT_JEV_PROMPT)
+
         body = dp.transcript(messages, sid) if dp is not None else ""
         state_text = body or "（这段时间没人说话）"
         if dyn:
@@ -1512,9 +1504,14 @@ class JevPhase:
         state_obj = None
         if want_custom:
             state_obj = self._custom_state(persona_text or persona, body, dyn, context_parts)
+            # 第三方题面读 opt.prompt，而非宿主的 instructions；两边都用实际启用的布局正文。
+            opt.prompt = rules_text.strip()
+        request_start = time.monotonic()
         got = await self._chain(state_text, instructions, opt, state_obj, sid=sid)
         backend = "custom" if str(got.get("backend") or "") == "custom" else "framework"
         lower, upper = opt.bounds()
+        if backend == "custom":
+            instructions = opt.prompt[:4000]
         usage = list(got.get("usage") or [])
         prob = got.get("prob_reply")
         clean = dict(got.get("probabilities") or {})
@@ -1587,6 +1584,7 @@ class JevPhase:
             "via": via,
             "attempts": attempts,
             "elapsed": round(time.time() - started, 3),
+            "request_elapsed": round(time.monotonic() - request_start, 3),
             "input_tokens": sum(int(item.get("input") or 0) for item in usage),
             "output_tokens": sum(int(item.get("output") or 0) for item in usage),
             "cached_tokens": sum(int(item.get("cached") or 0) for item in usage),
@@ -1605,6 +1603,9 @@ class JevPhase:
             "images_fallback_attempts": (int(delegated.get("images_fallback_attempts") or 0)
                                          if delegated else 0),
             "upstream_busy": bool(delegated.get("upstream_busy")) if delegated else False,
+            "trim_requested": bool(delegated and delegated.get("trim_requested")),
+            "trim_signal": delegated.get("trim_signal") if delegated else None,
+            "trim_status": delegated.get("trim_status") if delegated else "not_requested",
             "sid": sid,
             # ---- JEV 自己的结论（结构化存，改区间不回写旧记录）
             "decision_mode": "jev",
@@ -1703,6 +1704,49 @@ class JevPhase:
             return {"ok": False, "reply": True, "failed": True,
                     "error": "%s: %s" % (type(exc).__name__, exc),
                     "usage": [], "model": "", "attempts": 0}
+
+    async def _chain_custom(self, opt: JevOptions, state_obj: dict,
+                            target: dict = None, sid: str = "") -> dict:
+        """自定义接口这条路：重试（没有「备用模型」概念，备用是另一个键的事）。"""
+        attempts = 0
+        tgt = target if isinstance(target, dict) else {
+            "kind": "custom", "id": "1", "protocol": opt.protocol,
+            "base": opt.api_base, "model": opt.api_model, "api_key": opt.api_key}
+        _first_url = endpoint_url(tgt.get("protocol") or opt.protocol, tgt.get("base") or "")
+        last = {"ok": False, "error": "自定义接口还没配置好", "key": _first_url,
+                "model": "", "model_ref": "", "usage": [], "attempts": 0, "elapsed": 0.0,
+                "probabilities": {}, "prob_reply": None, "choice": "", "confidence": None,
+                "via": "custom", "backend": "custom",
+                "api_base": _first_url, "api_model": str(tgt.get("model") or "")}
+        tries = max(1, int(opt.retry) + 1)
+        # 2026-11-18 审查 M08：以前每次尝试的 usage 各自一份，循环里 last = got 一覆盖，
+        # 前面失败那几次的用量就丢了，账上只剩最后一次。这里按次累加。
+        usage_all = []
+        for t in range(tries):
+            attempts += 1
+            got = await self._custom_call(opt, state_obj, tgt, sid=sid)
+            got["attempts"] = attempts
+            got["via"] = "custom"
+            usage_all.extend(got.get("usage") or [])
+            got["usage"] = list(usage_all)
+            if got.get("ok"):
+                self._pool.failures.pop(self._custom_identity(tgt), None)
+                self._last_error = ""
+                return got
+            last = got
+            self._last_error = str(got.get("error") or "")[:300]
+            logger.warning("[multi-decision] JEV 自定义接口失败（第 %d 次）：%s",
+                           attempts, self._last_error[:160])
+            if got.get("fatal"):
+                # 地址本身不合法：重试多少次都是同一个结果，别白等 retry_delay。
+                break
+            if t < tries - 1 and opt.retry_delay > 0:
+                await asyncio.sleep(opt.retry_delay)
+        key = self._custom_identity(tgt)
+        self._note_fail(key, self._streak_of(key) + 1)
+        last["attempts"] = attempts
+        last["usage"] = list(usage_all)
+        return last
 
 
 def models_of_type(kind: str) -> list:

@@ -30,9 +30,16 @@ adapter 的 emoji.json 只收 99 个 id、128 不在里面，标签那版的表�
 from __future__ import annotations
 
 import re
+import unicodedata
+import xml.etree.ElementTree as ET
 from typing import List, Tuple
 
-__all__ = ["dedupe_reply", "strip_text_emoji"]
+__all__ = [
+    "dedupe_reply",
+    "merge_soft_breaks",
+    "repair_reply_xml",
+    "strip_text_emoji",
+]
 
 
 #: 一个气泡：开标签带属性（模型常自己编 message_id），内容非贪婪
@@ -200,3 +207,154 @@ def wrap_plain_reply(text: str) -> Tuple[str, bool]:
     for a, b in (("&", "＆"), ("<", "＜"), (">", "＞")):
         body = body.replace(a, b)
     return "<msg><text>" + body + "</text></msg>", True
+
+
+#: 任意一段标签（允许标签名/属性中间被模型硬折行，也允许结束标签的 </ 后被断开，
+#: 也允许 < 后面先换行再接标签名——20:48 那条真实回复就是 < 换行 text> 这种断法）
+_TAG_CHUNK_RE = re.compile(
+    r"<(?:[ \t]*[\r\n]\s*)?(?:/(?:[ \t]*[\r\n]\s*)?)?[A-Za-z_][^<>]*>", re.S)
+#: 属性名被折行拆开：message _id= → message_id=
+_TAG_SPLIT_ATTR_RE = re.compile(r"(?<=[A-Za-z0-9_])\s+(?=_[A-Za-z0-9_:-]+\s*=)")
+_TAG_PARTS_RE = re.compile(r"<\s*(/?)\s*([A-Za-z_][A-Za-z0-9_.:-]*)([^<>]*)>")
+_CONTAINER_TAGS = {"msg", "text"}
+
+
+def _xml_well_formed(text: str) -> bool:
+    try:
+        ET.fromstring("<root>" + text + "</root>")
+        return True
+    except ET.ParseError:
+        return False
+
+
+def _squash_tag(m) -> str:
+    tag = re.sub(r"\s+", " ", m.group(0))
+    tag = re.sub(r"<\s+", "<", tag)
+    tag = re.sub(r"</\s+", "</", tag)
+    tag = _TAG_SPLIT_ATTR_RE.sub("", tag)
+    tag = re.sub(r"\s+>", ">", tag)
+    return tag
+
+
+def _balance_containers(text: str) -> str:
+    """只补 msg/text 的未闭合标签，别的标签原样留着。"""
+    out: List[str] = []
+    stack: List[str] = []
+    for part in re.split(r"(<[^<>]+>)", text):
+        m = _TAG_PARTS_RE.match(part)
+        if not m:
+            out.append(part)
+            continue
+        closing = bool(m.group(1))
+        name = m.group(2).lower()
+        if name not in _CONTAINER_TAGS:
+            out.append(part)
+            continue
+        if closing:
+            if stack and stack[-1] == name:
+                stack.pop()
+                out.append(part)
+            elif name in stack:
+                while stack and stack[-1] != name:
+                    out.append("</%s>" % stack.pop())
+                if stack:
+                    stack.pop()
+                out.append(part)
+            else:
+                out.append(part)
+        else:
+            out.append(part)
+            if not part.rstrip().endswith("/>"):
+                stack.append(name)
+    while stack:
+        out.append("</%s>" % stack.pop())
+    return "".join(out)
+
+
+def _escape_stray_markup(text: str) -> str:
+    text = re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9A-Fa-f]+);)", "&amp;", text)
+    text = re.sub(r"<(?!/?[A-Za-z_])", "&lt;", text)
+    return text
+
+
+def repair_reply_xml(text: str) -> Tuple[str, bool]:
+    """修模型回复里被硬折行拆坏的 XML 标签，返回 (修好的文本, 是否改过)。
+
+    用户 m09710 图1：2026-12-06 00:19 的重试请求成功、回复也生成了，但中间层
+    把输出按 40 字硬折行，连标签名和属性都断开（`</text\n>`、
+    `<msg message\n_id="">`），宿主 parse_xml 直接报 not well-formed，这一轮
+    就记成未回复。这里只做机械修复，不改正文：
+
+    1) 标签内部的换行/连续空白压成一个空格，属性名被拆开的接回去；
+    2) msg/text 有未闭合的按顺序补齐；
+    3) 还解析不了就把正文里的裸 & < 转义。
+    修完仍不是合法 XML 时原样返回，交给上层走原来的兜底。
+    """
+    if not isinstance(text, str) or "<msg" not in text.lower():
+        return text, False
+    fixed = _TAG_CHUNK_RE.sub(_squash_tag, text)
+    if _xml_well_formed(fixed):
+        return fixed, fixed != text
+    balanced = _balance_containers(fixed)
+    if _xml_well_formed(balanced):
+        return balanced, balanced != text
+    escaped = _escape_stray_markup(balanced)
+    if _xml_well_formed(escaped):
+        return escaped, escaped != text
+    return text, False
+
+
+# --------------------------------------------------- 正文被硬插换行时接回去
+# 用户 m36068 / m36103：2026-12-06 的群聊回复正文「莫名换行」，断点落在词中间
+# （`不过能再｜领个plus`、`<text>拆｜成单条`），有的还把 `</text>` 拆成两行。
+# 对照实验（绕开 KiraAI 直接打同一接口，模型 gemini-4-hydrogen）证明：换行在
+# 模型/渠道返回的原文里就有——明确要求「不许换行」也照断，换 deepseek 一处
+# 都没有。所以只能在发送前把这类断点接回去：改的是发送副本，记录里的原文不动。
+_NL = chr(10)
+_CR = chr(13)
+_WORD_CLOSE_PUNCT = "。，、；：！？…‥．.」』】》〉）)]｝〕〗〙〛”’" + chr(34) + chr(39)
+
+
+def _is_word_char(ch: str) -> bool:
+    """这个字符算不算「字」：字母、数字、组合符（中日韩文字归在字母里）。"""
+    if not ch or ch.isspace() or ch in "<>":
+        return False
+    if ch in _WORD_CLOSE_PUNCT:
+        return False
+    return unicodedata.category(ch)[0] in ("L", "N", "M")
+
+
+def merge_soft_breaks(text: str) -> Tuple[str, int]:
+    """把模型硬插在字中间的换行接回去，返回 (新文本, 接回处数)。
+
+    只接两种断点：① 换行前后都是字（`女｜孩子`、`小卖｜部`）；② 前面是字、
+    后面是收尾标点（`呢｜。`）。标签边界、空行、正文分段、气泡之间的换行
+    一律不动，所以正常排版不会被压成一行。
+
+    没接回任何断点时原样返回传进来的对象，方便上层判断「这次动没动」。
+    """
+    if not isinstance(text, str) or (_NL not in text and _CR not in text):
+        return text, 0
+    src = text.replace(_CR + _NL, _NL).replace(_CR, _NL) if _CR in text else text
+    out: List[str] = []
+    merged = 0
+    total = len(src)
+    for i, ch in enumerate(src):
+        if ch == _NL and out:
+            prev = out[-1]
+            nxt = src[i + 1] if i + 1 < total else ""
+            if (
+                prev != _NL
+                and nxt
+                and nxt != _NL
+                and (
+                    (_is_word_char(prev) and _is_word_char(nxt))
+                    or (_is_word_char(prev) and nxt in _WORD_CLOSE_PUNCT)
+                )
+            ):
+                merged += 1
+                continue
+        out.append(ch)
+    if not merged:
+        return text, 0
+    return "".join(out), merged

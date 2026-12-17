@@ -144,12 +144,6 @@ _MID_MEDIA_MAX = 64
 # 老索引没有这条记录，统一归到空 sid（仍受一份上限约束），不猜它属于哪个群。
 _MEDIA_SIDS: dict = {}
 _MEDIA_SIDS_LOADED = False
-_MEDIA_HARD_MAX = 5000
-# 由插件注入：返回某个会话该留多少条（0 / 非法值 = 不限）。没注入时保持老行为。
-_MEDIA_KEEP_FN = None
-# v4.55（用户 m19940）：转发配图索引也按保留天数清理。老索引没有时间戳，首次读到
-# 时按当前时间补一份，给已有记录留一个完整周期，不立刻删老数据。
-_MEDIA_KEEP_DAYS_FN = None
 _MEDIA_SEEN = {}
 _MEDIA_SEEN_LOADED = False
 #: 回收孤儿转发图时防重入：GC 里会读索引，读索引可能触发保存，保存又会调 GC。
@@ -247,73 +241,27 @@ def _media_seen() -> dict:
     return _MEDIA_SEEN
 
 
-def _media_seen_save() -> None:
-    path = _media_seen_path()
-    if path is None:
-        return
-    import json
-    import os
-    import uuid
-    tmp = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex[:8])
-        blob = json.dumps(_media_seen(), ensure_ascii=False).encode("utf-8")
-        with open(tmp, "xb") as fp:
-            fp.write(blob)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(tmp, path)
-        tmp = None
-    except Exception as exc:
-        logger.info("[multi-decision] 转发配图时间索引没写成 %s: %s",
-                    type(exc).__name__, exc)
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
 
 
-def _media_db_pop(mid, sids=None) -> None:
-    """删掉一条转发缓存（图片和正文一起走，用户 m10466）。"""
-    key = str(mid or "").strip()
-    if not key:
-        return
-    records = _forward_cache_read()
-    if records is None:
-        return
-    hit = _FORWARD_MID_INDEX.get(key)
-    if hit is not None:
-        records.pop(hit, None)
-        _FORWARD_MID_INDEX.pop(key, None)
 
 
-def _media_db_trim() -> int:
-    """图片索引不再单独裁：条数上限、保留天数都跟着转发缓存一起裁（用户 m10466）。"""
-    return 0
 
 
 def set_media_db_limit_fn(fn) -> None:
     """插件注入「这个会话留多少条」的回调；传 None 恢复老的全局限额。
 
     2026-11-18 审查 H01/128：真正裁条数的是 _forward_cache_trim，它读的是
-    _DISPLAY_PROOF_KEEP_FN。以前这里只写 _MEDIA_KEEP_FN，全插件没有读取点，
-    main.py 注入的每会话条数永远不生效，恒按全局 128 裁。现在两个一起写。
+    _DISPLAY_PROOF_KEEP_FN；main.py 注入的每会话条数由它生效。
     """
-    global _MEDIA_KEEP_FN, _DISPLAY_PROOF_KEEP_FN
-    _MEDIA_KEEP_FN = fn
+    global _DISPLAY_PROOF_KEEP_FN
     _DISPLAY_PROOF_KEEP_FN = fn
 
 def set_media_db_keep_days_fn(fn) -> None:
     """插件注入「这个会话留多少天」的回调；传 None 不按天清理。
 
-    2026-11-18 审查 H01/128：天数同理，_forward_cache_trim 读的是
-    _DISPLAY_PROOF_DAYS_FN，以前写进 _MEDIA_KEEP_DAYS_FN 也没人读。
+    2026-11-18 审查 H01/128：_forward_cache_trim 读的是 _DISPLAY_PROOF_DAYS_FN。
     """
-    global _MEDIA_KEEP_DAYS_FN, _DISPLAY_PROOF_DAYS_FN
-    _MEDIA_KEEP_DAYS_FN = fn
+    global _DISPLAY_PROOF_DAYS_FN
     _DISPLAY_PROOF_DAYS_FN = fn
 
 
@@ -1413,16 +1361,8 @@ def _display_proofs_read():
     return _forward_cache_read()
 
 
-def set_display_proof_keep_fn(fn) -> None:
-    """插件注入「这个会话留多少条原始凭证」；传 None 恢复全局 128。"""
-    global _DISPLAY_PROOF_KEEP_FN
-    _DISPLAY_PROOF_KEEP_FN = fn
 
 
-def set_display_proof_keep_days_fn(fn) -> None:
-    """插件注入「这个会话留多少天原始凭证」；传 None 不按天清理。"""
-    global _DISPLAY_PROOF_DAYS_FN
-    _DISPLAY_PROOF_DAYS_FN = fn
 
 
 def _display_proof_trim(records: dict) -> None:
@@ -1440,14 +1380,8 @@ def _display_proof_write(records: dict) -> bool:
         _FORWARD_MID_INDEX = _forward_mid_index_of(records)
     return ok
 
-def display_proof_stats(sid: str = "") -> dict:
-    """转发缓存的条数 / 磁盘占用（用户 m10466：跟转发图片合成一份，统计也共用）。"""
-    return media_db_stats(sid)
 
 
-def display_proof_clear(cutoff=None) -> int:
-    """清转发缓存，返回删掉的条数（用户 m21482 / m10466）。"""
-    return media_db_clear(cutoff)
 
 
 def _display_proof_denied(key, *, reject=False, clear=False) -> bool:

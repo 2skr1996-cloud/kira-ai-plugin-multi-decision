@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -45,6 +46,7 @@ except Exception:  # pragma: no cover - 只在脱离宿主时走到
 
 
 from . import compat
+from .subagent_usage import observe_response, observe_stream, subagent_for_request
 
 PLUGIN_ID = "kira-ai-plugin-multi-decision"
 LEDGER_NAME = "plugin_usage.jsonl"
@@ -71,6 +73,7 @@ _WRITER: Optional[threading.Thread] = None
 _WRITER_STOP: Optional[threading.Event] = None
 _CURRENT_MONTH = ""
 _DEPTH = contextvars.ContextVar("mdp_probe_depth", default=0)
+_LLM_CALL = contextvars.ContextVar("mdp_probe_llm_call", default=None)
 _EMBED_SLOT = contextvars.ContextVar("mdp_probe_embed_slot", default=None)
 _RERANK_SLOT = contextvars.ContextVar("mdp_probe_rerank_slot", default=None)
 _REGISTRY_CACHE: Dict[str, Any] = {"at": 0.0, "map": {}}
@@ -99,11 +102,11 @@ def _as_float(value) -> Optional[float]:
 
 
 def _int_or_none(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
     try:
-        if value is None or isinstance(value, bool):
-            return None
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -181,6 +184,15 @@ def _plugin_of_module(name) -> Optional[str]:
     name = str(name or "")
     if not name:
         return None
+    try:
+        from core.plugin import registry
+
+        lookup = getattr(registry, "get_plugin_id_for_module", None)
+        owner = lookup(name) if callable(lookup) else None
+        if owner:
+            return str(owner)
+    except Exception:
+        logger.debug("[multi-decision] 插件归属查询失败，沿用旧版映射", exc_info=True)
     parts = name.split(".")
     if parts[0] == "plugins" and len(parts) >= 2 and parts[1]:
         return parts[1]
@@ -438,9 +450,94 @@ def flush(timeout: float = 2.0) -> bool:
     return _QUEUE.unfinished_tasks <= 0
 
 
+def stats() -> Dict[str, int]:
+    """主账本 + 归档的条数与字节。"""
+    count = 0
+    size = 0
+    for path in _ledger_files():
+        try:
+            size += int(path.stat().st_size or 0)
+        except OSError:
+            pass
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.strip():
+                        count += 1
+        except Exception:
+            logger.debug("[multi-decision] 用量探针统计账本失败（已忽略）", exc_info=True)
+    return {"count": count, "bytes": size}
+
+
+def clear_before(cutoff: float) -> int:
+    """删掉 ts 早于 cutoff 的行，返回删掉的条数。"""
+    cut = _as_float(cutoff)
+    if cut is None:
+        return 0
+    removed = 0
+    for path in _ledger_files():
+        keep: List[str] = []
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        row = json.loads(text)
+                    except Exception:
+                        continue
+                    ts = _as_float(row.get("ts") if isinstance(row, dict) else None)
+                    if ts is not None and ts < cut:
+                        removed += 1
+                    else:
+                        keep.append(text)
+            _rewrite(path, keep)
+        except Exception:
+            logger.debug("[multi-decision] 用量探针清理账本失败（已忽略）", exc_info=True)
+    return removed
+
+
+def clear_all() -> int:
+    """删掉主账本与全部归档，返回删掉的条数。"""
+    removed = 0
+    for path in _ledger_files():
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                removed += sum(1 for line in fh if line.strip())
+            path.unlink()
+        except Exception:
+            logger.debug("[multi-decision] 用量探针清空账本失败（已忽略）", exc_info=True)
+    return removed
+
+
+
 # ---------------------------------------------------------------------------
 # 记录
 # ---------------------------------------------------------------------------
+
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_tokens")
+
+
+def _merge_usage(counts, snapshot) -> bool:
+    """Merge cumulative snapshots like TokenUsage.merge, never sum one call twice."""
+    if snapshot is None:
+        return False
+    reported = False
+    for key in _USAGE_FIELDS:
+        value = _int_or_none(_field_of(snapshot, key))
+        if value is None:
+            continue
+        reported = True
+        if value > 0 or not counts.get(key):
+            counts[key] = value
+    return reported
+
+
+def _merge_response(counts, response) -> None:
+    _merge_usage(counts, response)
+    _merge_usage(counts, _field_of(response, "usage"))
+
 
 def _safe_record(client, kind, started, resp=None, ok=True, nested=False,
                  usage=None, chars=None, tokens=None, model=None) -> None:
@@ -469,14 +566,10 @@ def _safe_record(client, kind, started, resp=None, ok=True, nested=False,
             "ok": bool(ok),
         }
         if kind == "llm":
-            if isinstance(usage, dict):
-                rec["in"] = _int_or_none(usage.get("input_tokens"))
-                rec["out"] = _int_or_none(usage.get("output_tokens"))
-                rec["cached"] = _int_or_none(usage.get("cached_tokens"))
-            elif resp is not None:
-                rec["in"] = _int_or_none(getattr(resp, "input_tokens", None))
-                rec["out"] = _int_or_none(getattr(resp, "output_tokens", None))
-                rec["cached"] = _int_or_none(getattr(resp, "cached_tokens", None))
+            counts = {}
+            _merge_usage(counts, usage)
+            _merge_response(counts, resp)
+            rec["in"], rec["out"], rec["cached"] = (counts.get(k) for k in _USAGE_FIELDS)
         else:
             rec["in"], rec["out"], rec["cached"] = 0, 0, 0
             if tokens is not None:
@@ -503,39 +596,78 @@ def _record_quietly(*args, **kwargs) -> None:
 # 包装器
 # ---------------------------------------------------------------------------
 
+def _llm_call(native_stream=False):
+    parent = _LLM_CALL.get()
+    # Wrappers around the same request share counts, not parser capabilities.
+    return SimpleNamespace(counts=parent.counts if parent else {},
+                           native_stream=native_stream, choice_reported=False)
+
+
+@contextmanager
+def _inside_client(call):
+    depth = _DEPTH.set(_DEPTH.get() + 1)
+    token = _LLM_CALL.set(call)
+    try:
+        yield
+    finally:
+        _LLM_CALL.reset(token)
+        _DEPTH.reset(depth)
+
+
 def _make_chat_wrapper(orig):
     async def wrapper(self, *args, **kwargs):
         nested = _DEPTH.get() > 0
-        token = _DEPTH.set(_DEPTH.get() + 1)
+        call = _llm_call()
         started = time.perf_counter()
         try:
-            resp = await orig(self, *args, **kwargs)
+            with _inside_client(call):
+                resp = await orig(self, *args, **kwargs)
         except BaseException:
             _record_quietly(self, "llm", started, ok=False, nested=nested)
             raise
-        finally:
-            _DEPTH.reset(token)
-        _record_quietly(self, "llm", started, resp=resp, ok=True, nested=nested)
+        if nested:
+            _merge_response(call.counts, resp)
+            return resp
+        if _ENABLED:
+            try:
+                request = args[0] if args else kwargs.get("request")
+                if observe_response(request, self, resp, started):
+                    return resp  # native telemetry owns this call, not the invoking plugin
+            except Exception:
+                logger.debug("[multi-decision] 子代理请求归属不可用", exc_info=True)
+        _record_quietly(self, "llm", started, resp=resp, usage=call.counts)
         return resp
 
     return wrapper
 
 
 def _make_stream_wrapper(orig):
+    # Only the parser using these helpers reads usage on non-empty choices and
+    # flushes pending counts after EOF. A legacy provider can coexist with it.
+    provider = getattr(orig, "__globals__", {})
+    native = (provider.get("__name__") == "core.provider.openai_compatible"
+              and callable(provider.get("extract_openai_usage"))
+              and callable(getattr(provider.get("TokenUsage"), "merge", None)))
+
     async def wrapper(self, *args, **kwargs):
         nested = _DEPTH.get() > 0
-        token = _DEPTH.set(_DEPTH.get() + 1)
+        call = _llm_call(native)
         started = time.perf_counter()
-        usage = None
+        request = args[0] if args else kwargs.get("request")
         ok = True
+        stream = None
         try:
-            async for chunk in orig(self, *args, **kwargs):
-                try:
-                    one = getattr(chunk, "usage", None)
-                    if isinstance(one, dict) and one:
-                        usage = one
-                except Exception:
-                    pass
+            stream = orig(self, *args, **kwargs).__aiter__()
+            while True:
+                # Do not leak the client depth into the consumer between chunks.
+                with _inside_client(call):
+                    try:
+                        chunk = await stream.__anext__()
+                    except StopAsyncIteration:
+                        stream = None
+                        break
+                if _merge_usage(call.counts, _field_of(chunk, "usage")):
+                    call.choice_reported = True
                 yield chunk
         except GeneratorExit:
             raise
@@ -543,8 +675,24 @@ def _make_stream_wrapper(orig):
             ok = False
             raise
         finally:
-            _DEPTH.reset(token)
-            _record_quietly(self, "llm", started, ok=ok, nested=nested, usage=usage)
+            if stream is not None:
+                await _close_stream_quietly(stream)
+            if not nested and _ENABLED:
+                # The executor computes response_time_ms only after EOF. Leave
+                # the native row unconfirmed rather than guessing its signature.
+                try:
+                    child = subagent_for_request(request)
+                except Exception:
+                    logger.debug("[multi-decision] 子代理请求归属不可用", exc_info=True)
+                    child = None
+                if child is None:
+                    _record_quietly(self, "llm", started, ok=ok, usage=call.counts)
+                else:
+                    # 用户 m35627 图4：流式子代理也记精确用量，别再退回时间窗估算。
+                    try:
+                        observe_stream(child, self, call.counts, started)
+                    except Exception:
+                        logger.debug("[multi-decision] 流式子代理用量归属不可用", exc_info=True)
 
     return wrapper
 
@@ -689,7 +837,7 @@ def _field_of(obj, name, default=None):
 async def _close_stream_quietly(stream) -> None:
     """桥接流的 finally 里关闭上游流；关不掉也不影响原调用。"""
     for attr in ("aclose", "close"):
-        fn = getattr(stream, attr, None)
+        fn = _field_of(stream, attr)
         if not callable(fn):
             continue
         try:
@@ -705,9 +853,10 @@ async def _iter_bridged_usage(stream):
     """原样转发事件，并在需要时补一个 choices=[] 的 usage-only 事件。
 
     用户 m28133 要的是治本：WorkBuddy 与 DS官 把 usage 放在最后一个 choices
-    非空的块里，宿主只在 choices 为空时读 usage，所以流式调用一直拿不到 token。
+    非空的块里，旧宿主只在 choices 为空时读 usage，所以流式调用一直拿不到 token。
     这里只在探针自己的调用深度里补事件，宿主现有解析逻辑不用改。
     """
+    call = _LLM_CALL.get()
     seen_usage_only = False
     pending_usage = None
     try:
@@ -719,8 +868,11 @@ async def _iter_bridged_usage(stream):
                     seen_usage_only = True
                 else:
                     pending_usage = usage
+                    if call is not None:
+                        # An earlier snapshot says nothing about this choice.
+                        call.choice_reported = False
             yield event
-        if pending_usage is not None and not seen_usage_only:
+        if pending_usage is not None and not seen_usage_only and not (call and call.choice_reported):
             yield SimpleNamespace(choices=[], usage=pending_usage)
     finally:
         await _close_stream_quietly(stream)
@@ -761,7 +913,7 @@ def _install_chat_patch() -> bool:
 
     客户端类那层已经记过的（_DEPTH > 0）直接透传，避免双算。stream=True 时
     只在探针记录的调用里补一个 usage-only 事件：WorkBuddy 与 DS官 把 usage
-    放在最后一个 choices 非空的块里，宿主原逻辑读不到，补事件后就能记上。
+    放在最后一个 choices 非空的块里，原生支持的解析器透传，旧解析器按需补尾。
     """
     try:
         import openai  # noqa: F401
@@ -775,7 +927,8 @@ def _install_chat_patch() -> bool:
 
     async def wrapper(self, *args, **kwargs):
         if kwargs.get("stream"):
-            if _DEPTH.get() <= 0:
+            call = _LLM_CALL.get()
+            if _DEPTH.get() <= 0 or (call and call.native_stream):
                 return await orig(self, *args, **kwargs)
             stream = await orig(self, *args, **kwargs)
             try:
@@ -1181,7 +1334,7 @@ def iter_records(start=None, end=None) -> Iterator[dict]:
             logger.debug("[multi-decision] 用量探针读账本失败（已忽略）", exc_info=True)
 
 
-def totals(start=None, end=None) -> Dict[str, Dict[str, Dict[str, dict]]]:
+def totals(start=None, end=None, *, skip=None) -> Dict[str, Dict[str, Dict[str, dict]]]:
     """按本地日 / 插件 / 类别汇总，并带按模型明细。
 
     返回 {day: {plugin: {kind: {"calls","in","out","cached","chars",
@@ -1193,6 +1346,8 @@ def totals(start=None, end=None) -> Dict[str, Dict[str, Dict[str, dict]]]:
     """
     out: Dict[str, Dict[str, Dict[str, dict]]] = {}
     for row in iter_records(start, end):
+        if skip is not None and skip(row):
+            continue
         ts = _as_float(row.get("ts"))
         if ts is None:
             continue
@@ -1275,4 +1430,7 @@ __all__ = [
     "totals",
     "status",
     "flush",
+    "stats",
+    "clear_before",
+    "clear_all",
 ]

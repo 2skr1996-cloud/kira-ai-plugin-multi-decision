@@ -186,21 +186,6 @@ def _split_head(orig: Any, kept: Any) -> Any:
     return out
 
 
-def choose_cut_index(messages: List[Any], target: int, tolerance: float = 0.2) -> int:
-    """在 target 附近找一个安全的切点，找不到就退回 target。"""
-    n = len(messages)
-    if n <= 1:
-        return n
-    target = max(1, min(n - 1, target))
-    low = max(1, int(target * (1 - tolerance)))
-    high = min(n - 1, int(target * (1 + tolerance)))
-    for i in range(target, high + 1):
-        if is_cut_boundary(messages[i]):
-            return i
-    for i in range(target - 1, low - 1, -1):
-        if is_cut_boundary(messages[i]):
-            return i
-    return target
 
 
 def clean_orphans(messages: List[Any]) -> int:

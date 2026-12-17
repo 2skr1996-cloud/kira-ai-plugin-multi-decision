@@ -197,28 +197,25 @@
     });
     var silMin = Number(ef.silent_trigger_minutes) || 0;
     var silOn = !!ef.silent_trigger_enabled;
-    // v3.71（用户 m23596 第 1 条）：休息时段里静默兜底不生效 → 胶囊按「没开」显示。
-    var silRest = silOn && inRestWindow(ef, sid);
+    // 两个开关独立，先确定时段，再选共用标签的状态。
+    var silRest = inRestWindow(ef, sid);
     var silEta = (silOn && !silRest && etaKind === "silent" && etaAt > 0) ? etaAt : 0;
     var silFired = firedOf(sid).silent;
     var silDone = !silEta && silOn && !silRest && silFired > 0;
     // 用户 m02245：待发里只有链接 / 转发 / 图片时兜底不冒泡，胶囊上标一下，
     // 免得倒计时突然消失看着像坏了。
     var silSkip = !silEta && !silDone && silOn && !silRest && firedOf(sid).hold > 0;
-    out.push({
-      t: silEta ? etaText("静默", silEta) : (silDone ? "静默 ✓" : (silSkip ? "静默 跳过" : "静默")),
-      sec: "st", on: silOn && !silRest, ok: silDone,
-      eta: silEta, lbl: "静默"
-    });
-    var rsMin = Number(ef.rest_silent_minutes) || 0;
-    var rsOn = !!ef.rest_silent_enabled;
-    var rsEta = (rsOn && etaKind === "rest" && etaAt > 0) ? etaAt : 0;
+    var restSilentOn = !!ef.rest_silent_enabled;
+    var rsEta = (restSilentOn && etaKind === "rest" && etaAt > 0) ? etaAt : 0;
     var rsFired = firedOf(sid).rest;
-    var rsDone = !rsEta && rsOn && rsFired > 0;
+    var rsDone = !rsEta && restSilentOn && rsFired > 0;
+    // 用户 m13960 图3：休息时段那条「休静」撤掉，跟「静默」共用一颗胶囊——
+    // 开着休息静默时休息段里静默也亮，没开就不亮。
+    var silNowEta = rsEta || silEta;
     out.push({
-      t: rsEta ? etaText("休静", rsEta) : (rsDone ? "休静 ✓" : "休静"),
-      sec: "st", on: rsOn, ok: rsDone,
-      eta: rsEta, lbl: "休静"
+      t: silNowEta ? etaText("静默", silNowEta) : ((rsDone || silDone) ? "静默 ✓" : (silSkip ? "静默 跳过" : "静默")),
+      sec: "st", on: silRest ? restSilentOn : silOn, ok: rsDone || silDone,
+      eta: silNowEta, lbl: "静默"
     });
     return out;
   }
@@ -251,7 +248,9 @@
     // v3.87（用户 m04715 第 1 条）：非请求触发的裁切快照，别在表里露英文 trim
     trim: "窗口裁切",
     // v3.91（用户 m05749）：进阶决策那一层的判定记录
-    decision: "决策模式" };
+    decision: "决策模式",
+    // 用户 m1521：子代理完成回传那条记录显示成中文
+    subagent_completed: "子代理返回" };
   // 触发模式的中文名（用户 m31156：不要显示 count/probability 这种英文）
   var MODE_LABEL = { count: "计数模式", probability: "概率模式", adaptive: "自适应模式", bands: "曲线模式" };
 
@@ -413,13 +412,6 @@
       return mb >= 0.1 ? mb.toFixed(1) + " MB" : Math.max(1, Math.round((bytes || mb * 1048576) / 1024)) + " KB";
     }
 
-    // v4.85（用户 m10425 第 5 条）：概览卡的「数量」一列——几千个文件直接写数字太长，
-    // 上万就折成「x.x 万」，免得把三列清单撑宽。
-    function fmtCnt(n){
-      n = Number(n) || 0;
-      if(n < 10000) return String(n);
-      return (n / 10000).toFixed(n >= 100000 ? 0 : 1) + " 万";
-    }
 
     // 用户 m06348 第 2 条：以前用「轮数 − 回复数」当未回复，失败轮也被算进去，
     // 于是 186 轮只回 90 次时看不出差在哪。现在失败只算失败；真正的沉默由后端
@@ -441,13 +433,13 @@
     // 「%命中」整体当单位，走跟其他卡一样的 <small>（11px 淡色）。
     // 百分号不留 3px 间距（small 默认 margin-left:3px），否则会写成「48 %命中」，
     // 所以单独给一个 .pct 类（见 index.html）。
-    // null 一律写「命中 —」：回复这一路框架回的 LLMResponse 不带 cached_tokens，
-    // 0 是「没记录」不是「没命中」，写成 0% 会让人以为缓存全废了。
+    // 用户 m04290 图5：「命中 —」摆在同一行里读起来还是旧排版，现在一律按新写法给数字：
+    // 没有缓存记录就是 0%命中，具体原因写在悬浮里，主值行不再出现破折号。
     var pctTxt = function(v){
       return (v == null || typeof v !== "number") ? "—" : Math.round(v) + "%";
     };
     var hitTxt = function(v){
-      return (v == null || typeof v !== "number") ? "命中 —" : Math.round(v) + "<small class='pct'>%命中</small>";
+      return (v == null || typeof v !== "number") ? "0<small class='pct'>%命中</small>" : Math.round(v) + "<small class='pct'>%命中</small>";
     };
     var seg = function(s){ return "<span class='nowrap'>" + s + "</span>"; };
     // 主值行三段：段之间用淡一点的斜杠，别让 / 抢了数字的注意力
@@ -557,8 +549,10 @@
       return tokText(n);
     };
 
-    if(tk.total){
-      items.push(["最近24小时 token", tokHtml(tk.total), "",
+    var oldTk = t.history_tokens || {};
+    var hasHistory = !!(oldTk.total || ((t.history_cost || {}).parts || []).length);
+    if(tk.total || oldTk.total){
+      items.push([hasHistory ? "近24小时当前 token" : "最近24小时 token", tokHtml(tk.total || 0), "",
                   "输入 " + Math.max(0, (tk.input || 0) - (tk.cached || 0)) + " · 缓存 " + (tk.cached || 0) +
                   " · 输出 " + (tk.output || 0) +
                   (tk.cache_hit == null ? "" : " · 命中 " + tk.cache_hit + "%") +
@@ -567,6 +561,11 @@
                   "输入 " + tokTextSub(Math.max(0, (tk.input || 0) - (tk.cached || 0))) + " · 缓存 " + tokTextSub(tk.cached) +
                   " · 输出 " + tokTextSub(tk.output)]);
     }
+    if(oldTk.total){
+      items.push(["近24小时历史 token", tokHtml(oldTk.total), "",
+                  "所选时段内、在单价表删除前发起的请求，按历史单列",
+                  "输入 " + tokTextSub(oldTk.input) + " · 输出 " + tokTextSub(oldTk.output)]);
+    }
     // 最近 24 小时花费（用户 m02080 第 4 条）：紧挨着 token 卡，token × 设置页手填单价。
     // 用户 m02580：这张要做成常驻卡片并顶掉「活跃会话」那一格——所以不管有没有填价
     // 都占位；没填价的模型不算钱，副行说清楚，免得用户以为统计漏了。
@@ -574,7 +573,7 @@
     var costTotal = (typeof cost.total === "number") ? cost.total : null;
     {
       var cparts = cost.parts || [];
-      var unpriced = cost.unpriced || [];
+      var unpriced = cost.unset || cost.unpriced || [];
       var money = function(v){
         if(!(v > 0)) return "¥0";
         return "¥" + (v < 0.01 ? v.toFixed(4) : v.toFixed(2));
@@ -590,12 +589,11 @@
         var s = String(name || "");
         return s.length > 16 ? (s.slice(0, 8) + "…" + s.slice(-6)) : s;
       };
-      // 副行按类型拆开：回复 / 决策 / 插件各多少钱；插件只算带 plugin 的探针，是 probe 的子集。
-      // 用户 m30814 第 6 条：第三方插件的探针花费只合计一次；plugin_parts 是
-      // by_kind 里 probe 那批的另一种切法，不能再加到 total 或 by_kind 上。
+      // 子代理与普通插件都是费用分项，已经计入总额，不能再加一次。
+      var child = cost.subagent || {};
       var cplug = 0, cplugN = 0, cplugPriced = false;
       (cost.plugin_parts || []).forEach(function(p){
-        if(!p || typeof p !== "object") return;
+        if(!p || typeof p !== "object" || p.subagent) return;
         cplug += (typeof p.cost === "number" && isFinite(p.cost)) ? p.cost : 0;
         cplugN++;
         if(!p.unset) cplugPriced = true;
@@ -609,7 +607,7 @@
         if(ck.reply) sp.push("回复 " + money(p.reply_cost || 0));
         if(ck.decision) sp.push("决策 " + money(p.decision_cost || 0));
         var split = sp.length ? "（" + sp.join(" / ") + "）" : "";
-        return shortModel(p.model) + " " + (p.priced ? money(p.cost) : "未定价") +
+        return shortModel(p.model) + " " + (!p.unset && p.priced ? money(p.cost) : "未定价") +
                "（输入 " + Math.max(0, (p.input || 0) - (p.cached || 0)) + " · 缓存 " + (p.cached || 0) +
                " · 输出 " + (p.output || 0) + "）" + split;
       }).join(" · ") : "还没填价目") + " ｜ 单位：" + (cost.unit || "元 / 百万 token");
@@ -618,7 +616,7 @@
       var costSub, costSubHtml = null;
       if(unpriced.length){
         costSub = unpriced.length + " 个模型未定价";
-      } else if(ckRep != null || ckDec != null || cplugN){
+      } else if(ckRep != null || ckDec != null || cplugN || child.calls){
         // 没填价的模型算不出钱：写「未定价」而不是 ¥0（回复那一路的模型名框架没回，
         // 一直是「未记录模型」，写 ¥0 会让人以为回复不要钱）。
         var kMoney = function(v, priced){
@@ -636,12 +634,25 @@
           var cp = "插件 " + kMoney(cplug, cplugPriced);
           segs.push(cp); segsHtml.push(seg(cp));
         }
+        if(child.calls){
+          var cs = "子代理 " + kMoney(child.total, child.priced);
+          segs.push(cs); segsHtml.push(seg(cs));
+        }
         costSub = segs.join(" / ");
-        costSubHtml = segsHtml.join(" / ");
+        costSubHtml = child.calls ? "<span class='cost-split'>" + segsHtml.join("") + "</span>" : segsHtml.join(" / ");
       } else {
         costSub = cost.priced ? "按设置页价目估算" : "还没填价目";
       }
-      items.push(["最近24小时花费", costTotal == null ? "—" : moneyHtml(costTotal), "", costTip, costSub, costSubHtml]);
+      var allUnset = unpriced.length && unpriced.length === cparts.length;
+      items.push([hasHistory ? "近24小时当前花费" : "最近24小时花费",
+                  allUnset ? "未定价" : costTotal == null ? "—" : moneyHtml(costTotal), "", costTip, costSub, costSubHtml]);
+      var old = t.history_cost || {}, count = (old.parts || []).length;
+      if(count){
+        var missing = (old.unset || []).length;
+        items.push(["近24小时历史花费", missing === count ? "未定价" : moneyHtml(old.total), "",
+                    "仅按归档时保留的单价计算，不包含当前账的费用",
+                    count + " 期" + (missing ? " · " + missing + " 期未定价" : " · 按历史单价")]);
+      }
     }
     // 最右一格放内存（用户 m28965）：窗口和待发都吃内存，出问题先看这里。
     // 峰值和明细挂 title，格子里只留一位小数，别把统计条撑高。
@@ -651,7 +662,7 @@
     // 一行一项「名字 + 容量」，七类全列出来，比原来「只列前三项 +N 项」看得全。
     // 目录名太技术，清单里用短名（用户 m30252：插件数据要能看出是哪一块占的）。
     // v3.73（用户 m24640 第 2 条 + m25042）：固定 7 类——缓存记录里那五类
-    // （图片缓存 / 快照 / 窗口快照 / 消息日志与统计 / 用量账本）加「摘要」和「其他」；
+    // （图片缓存 / 快照 / 窗口快照 / 消息日志与统计 / 用量账本）加「其他」；
     // 2026-11-18（用户 m13966）：消息日志和会话统计合成一类，用量账本单独一类。
     // v4.00（用户 m10782）：requests 目录里现在既有回复快照也有决策快照，
     // 目录级统计拆不开，清单上就合称「快照」。
@@ -660,14 +671,14 @@
     var MEM_GROUPS = [["图片缓存", "media_cache"], ["转发图片", "forward_cache"],
                       ["其他图片", "media_other"], ["快照", "requests"],
                       ["窗口快照", "windows"], ["消息日志与统计", "logs"],
-                      ["用量账本", "ledger"], ["摘要", "summaries"]];
+                      ["用量账本", "ledger"]];
     // 2026-11-18：后端把这一类从 forward_media 改名成 forward_cache，
     // 旧键留作别名，免得旧数据或旧后端落进「其他」。
     var MEM_ALIAS = { "forward_media": "forward_cache" };
     function memKey(p){ return MEM_ALIAS[p.name] || p.name; }
     var PIE_SHORT = { "图片缓存": "图片", "转发图片": "转发", "其他图片": "其他图",
                       "快照": "快照", "窗口快照": "窗口",
-                      "消息日志与统计": "日志", "用量账本": "账本", "摘要": "摘要", "其他": "其他" };
+                      "消息日志与统计": "日志", "用量账本": "账本", "其他": "其他" };
     var memGroups = MEM_GROUPS.map(function(g){
       var mb = 0, bytes = 0, cnt = 0;
       (mem.parts || []).forEach(function(p){
@@ -694,7 +705,7 @@
       });
     // 用户 m13028：第三项固定写「其他」，值是除前两类以外的全部缓存合计。
     // 以前列第三大的类目，卡片窄的时候正好被省略号切掉，等于白占一格。
-    var memTop = memBySize.slice(0, 2);
+      var memTop = memBySize.filter(function(g){ return g.name !== "其他"; }).slice(0, 2);
     var memRestMb = 0, memRestBytes = 0;
     memGroups.forEach(function(g){
       if(memTop.indexOf(g) < 0){ memRestMb += (g.mb || 0); memRestBytes += (g.bytes || 0); }
@@ -1036,11 +1047,45 @@ var ctxSnapRequest = 0;
 
   // 一键把静音的会话全部恢复：静音最容易看成卡死，得给条明路
   var lastListSig = "";
+  // Delivery belongs to the decision, not to a second reply request.
+  function decisionStickerResult(r){
+    if(!r.sticker_status || r.outcome !== "decision" || r.decision_reply || r.failed || r.error ||
+       r.smart_trim_forced || r.trim_only || r.reply_state === "missing") return null;
+    var result;
+    if(r.sticker_status === "sent") result = {label:"已发表情", cls:"dec", tag:"neutral"};
+    else if(r.sticker_status === "failed") result = {label:"表情发送失败", cls:"error", tag:"bad"};
+    else if(r.sticker_status === "unknown") result = {label:"表情未确认", cls:"pending", tag:"wait"};
+    else return null;
+    result.sticker = r.sticker_status;
+    result.detail = String(r.sticker_detail || "").trim();
+    return result;
+  }
+
+  function decisionStickerHtml(result){
+    if(!result || !result.sticker) return "";
+    var style = result.sticker === "sent"
+      ? " style='color:var(--reload);background:var(--reload-soft);border-color:currentColor'" : "";
+    return "<span class='tag " + result.tag + "'" + style +
+           (result.detail ? " title='" + esc(result.detail) + "'" : "") + ">" + result.label + "</span>";
+  }
+
   function roundResult(r){
     r = r || {};
     var outcome = String(r.outcome || "");
     var error = r.error ? (typeof r.error === "string" ? r.error : JSON.stringify(r.error)) : "";
     if(r.failed || outcome === "failed" || outcome === "error" || error) return { label: "运行出错", cls: "error", tag: "bad", detail: error };
+    var spawn = r.subagent_spawn;
+    if(spawn && (!Array.isArray(spawn) || spawn.length)){
+      var spawnNames = Array.isArray(spawn) ? spawn.filter(function(x){ return !!x; }) : [];
+      return {
+        label: "派子代理",
+        cls: "notice",
+        tag: "cut",
+        detail: spawnNames.length
+          ? "这一轮调用了子代理工具，把任务派给：" + spawnNames.join("、")
+          : "这一轮调用了子代理工具，把任务派给子代理。"
+      };
+    }
     // v3.75（用户本轮第 5 条）：这不是一次请求，而是「没人说话时顺手做的一次
     // 窗口裁切」单独落的快照。不能算成「未回复」——那样颜色和统计都说错话。
     if(outcome === "trim") return { label: "窗口裁切", cls: "trim", tag: "cut", detail: "" };
@@ -1057,6 +1102,8 @@ var ctxSnapRequest = 0;
         detail: "建议回复之后，这一轮没有对应的回复请求：可能没跑起来，也可能跑到一半断了。分不清是失败还是空输出，按失败算。",
       };
     }
+    var sticker = decisionStickerResult(r);
+    if(sticker) return sticker;
     // v3.99（用户 m10577）：决策轮的快照不是「未回复」，它压根没发请求。
     if(outcome === "decision") return { label: r.decision_reply ? "建议回复" : "建议不回", cls: "dec", tag: "neutral", detail: String(r.decision_reason || "") };
     if(outcome === "pending" || outcome === "running") return { label: "运行中", cls: "pending", tag: "neutral", detail: "" };
@@ -1073,6 +1120,15 @@ var ctxSnapRequest = 0;
         detail: "模型写了话，但没有包在 <msg> 里，框架解析出 0 条消息，所以没发出去。现在会自动补一层壳再发。"
       };
     }
+    // 用户 m42463 图1：回复模型主动选择不回复，不是空输出，也不是失败——记录里只写「建议回复」。
+    if(outcome === "no_reply"){
+      // 记录层已分清：只有空 <msg> 壳是主动不说话，完全没有文本才是空输出。
+      if(String(r.reply_state || "") === "empty"){
+        return { label: "空回复", cls: "no", tag: "neutral", detail: "这一轮跑完了，但没有产出能发出去的内容。" };
+      }
+      return { label: "建议回复", cls: "dec", tag: "neutral", detail: "模型主动选择这一轮不回复，不是空输出，也不是失败。" };
+    }
+
     // 用户 m35302：跑了、但什么都没产出，这是「空回复」，跟「运行出错」分开写。
     return { label: "空回复", cls: "no", tag: "neutral", detail: "这一轮跑完了，但没有产出能发出去的内容。" };
   }
@@ -1141,6 +1197,7 @@ var ctxSnapRequest = 0;
     // 重试轮：这一行本身就是某次重试，只写它是第几次、到哪一步（重试成功 / 重试失败 X1）。
     if(r.retry_of) return retryBadge(r);
     var result = roundResult(r);
+    if(result.sticker) return decisionStickerHtml(result);
     return "<span class='" + resultDcon(result) + "'>" + result.label + "</span>";
   }
   // 悬停只补颜色无法表达的信息；重试史绑定原事件，不改变各次真实请求的快照。
@@ -1199,11 +1256,19 @@ var ctxSnapRequest = 0;
     // 就成了「先吞两条、下一轮再补回来」。这里把待发也算进柱高，
     // 悬停里写明拆分（窗口 X + 待发 Y），跟记录详情 ②+③ 的条数对得上。
     var wc = function(r){
+      var pu = Number(r.window_pending_user) || 0;
+      // 用户 m19791：后端给的是「不含摘要的真实用户条数」；回复快照的 window_user
+      // 本来就不含摘要，以前再减一次摘要会把柱子压矮（21:27 那根只剩 1）。
+      var chat = r.window_user_chat;
+      if(typeof chat === "number" && chat >= 0){
+        return Math.max(0, chat + (pu > 0 ? pu : 0));
+      }
       var base = (typeof r.window_user === "number")
         ? r.window_user
         : (r.window_total || r.window_counted || r.window_size || 0);
-      var pu = Number(r.window_pending_user) || 0;
-      return base + (pu > 0 ? pu : 0);
+      // 旧记录没有这个键：按老口径扣一次【中期摘要】注入行。
+      var sn = Number(r.window_summary_n) || 0;
+      return Math.max(0, base + (pu > 0 ? pu : 0) - sn);
     };
     var cutAt = Object.create(null);
     arr.forEach(function(r, i){
@@ -1222,11 +1287,15 @@ var ctxSnapRequest = 0;
         if(!cutAt[i] || c.ts > cutAt[i].ts) cutAt[i] = c;
       }
     });
+    // 用户 m04290 图1：纵轴上限只按这一轮自己的窗口规模定。
+    // 以前这里还借 cutAt[i].user_total_before（邻轮裁切前的规模）抬高刻度，
+    // 一有裁切，前后几根柱子全被压扁，柱子高低跟实际条数对不上。
     var max = 1;
     arr.forEach(function(r, i){
+      // 用户 m05832 图1：柱子一律按这一轮自己记下的用户条数站高（已扣摘要）。
+      // 以前裁切轮还用 cutAt[i].user_after 顶替，那是裁完之后的窗口条数，
+      // 跟快照标题报的「用户 69 条」差一截，看着就像「连 60 都没有」。
       var v = wc(r);
-      var c0 = cutAt[i];
-      if(c0){ var ub0 = Number(c0.user_total_before) || 0; if(ub0 > v) v = ub0; }
       if(v > max) max = v;
     });
     if(liveN > max) max = liveN;
@@ -1249,15 +1318,20 @@ var ctxSnapRequest = 0;
                   (isTrim && String(r.trim_trigger || "") === "decision");
       // 独立裁切不再借邻轮的橙标；决策触发的裁切在自身结果里保留来源。
       var cut = isTrim ? null : (cutAt[i] || null);
-      // v4.24（用户 m22078）：这一轮触发了裁切时，柱子按「裁切前」的规模站高——
-      // 决策轮自己只有 56 条 user，裁切却是 83 条（user 70），柱子和悬浮都该写 70。
+      // 用户 m04290 图1：柱子只按这一轮自己的窗口规模站高（窗口 + 待发）。
+      // 以前裁切轮会借 user_total_before 站到「裁切前」的高度，看着一高一低没规律。
+      // 用户 m05079 图1 时任用「裁切后剩余的 user 条数」站高，用户 m05832 图2 指出
+      // 这会让裁切轮跟标题对不上（标题 69 条、柱子不到 60）：窗口字段本来就是裁后
+      // 记的，直接用 wc(r) 即可，不再拿 cut.user_after 顶替。
       var v = wc(r);
-      if(cut){ var ubv = Number(cut.user_total_before) || 0; if(ubv > v) v = ubv; }
       var ph = Math.max(2, Math.round(v / max * h));
       // 用户 m35302：判定要回、却从头到尾没等到回复请求的那一轮，柱子照旧出现，但画成红的。
       // 分不清是失败还是空输出，一律当失败；空回复不是这个分支，它有自己的回复柱子。
       var _missDec = isDec && String(r.reply_state || "") === "missing";
       var result = isDec ? {cls: (_missDec ? "error" : (isTrim ? "dec cut" : "dec"))} : roundResult(r);
+      var sticker = isDec && decisionStickerResult(r);
+      if(sticker) result = sticker;
+      if(r.smart_trim_forced || (isTrim && String(r.trim_trigger || "") === "buffer")) result.cls += " force";
       if(!isDec && retryIsError(r)) result = {cls: "error"};
       var sel = (snapName && (r.name === snapName || (selectedRoot && r.event_id === selectedRoot))) ? " sel" : "";
       // 用户 m00942 第 5 条：折叠开关打开后只留「裁切（橙）」「裁切快照（青）」
@@ -1266,6 +1340,7 @@ var ctxSnapRequest = 0;
       return { keep: keepBar,
                html: "<span class='bar " + result.cls + (cut ? " cut" : "") + sel +
                      "' style='height:" + ph + "px'" +
+                     (sticker ? " title='" + esc("决策：" + sticker.label + (sticker.detail ? " · " + sticker.detail : "")) + "'" : "") +
                      (r.name ? " data-trend='" + esc(r.name) + "'" : "") + "></span>" };
     });
     // 从左往右 = 新到旧（用户 m28965）：最左边是「现在」，越往右越早。
@@ -1332,7 +1407,7 @@ var ctxSnapRequest = 0;
              "<i class='tb error'></i>出错" +
              "<i class='tb cut'></i>裁切" +
              "<i class='tb trim'></i>快照" +
-              "<i class='tb dec'></i>决策" +
+             "<i class='tb dec'></i>决策" +
              "<i class='tb live'></i>实时" +
              (far ? "<span class='hint'>" + far + "</span>" : "") + "</span></div>" +
            "<div class='trend'><div class='trend-in'>" +
@@ -1352,6 +1427,8 @@ var ctxSnapRequest = 0;
   // 群消息基本就一两行，超过 2 行才折（用户 m27270）。字数只是初判，
   // 真正超没超要等渲染完量高度 —— 见 settleFolds()。
   var FOLD_LINES = 2;
+  // 一条消息里连着几十条分享链接时，卡片先只露几张，其余收起来（用户 m1743）。
+  var DY_CARDS_MAX = 6, DY_CARDS_SHOW = 3;
   // 折几行由 CSS 定，但「有没有超出」渲染前猜不准：先按初判挂上 clip，
   // 渲完再量一次，没超出的放开并把「展开」按钮删掉，免得按钮点了没反应。
   // 用户 m12643：bot 卡的正文是按行拆开的块级 .qqmd-p，气泡直接 append 到 .mono 末尾
@@ -1365,8 +1442,11 @@ var ctxSnapRequest = 0;
     }
     el.appendChild(node);
   }
-  function settleFolds(){
-    var els = document.querySelectorAll(".mono.clip, .qbody.clip");
+  function settleFolds(root){
+    // 用户 m03969 图1：记录页详情里的摘要卡画完没人量高度，估算两行挂上的「展开（N 字）」
+    // 就留在明明放得下的卡片下面。这里加 root 参数，让详情画完也能就地量一次。
+    var scope = root || document;
+    var els = scope.querySelectorAll ? scope.querySelectorAll(".mono.clip, .qbody.clip") : [];
     for(var i = 0; i < els.length; i++){
       var el = els[i];
       if(!el.isConnected || !el.clientHeight) continue;   // 还没布局，下一轮 mutation 再来
@@ -1655,8 +1735,27 @@ var ctxSnapRequest = 0;
     if(cls !== "rawtxt"){
       var video = nativeVideoHtml(t, function(part){ return bodyHtml(part, "", foldAt, cls, noFold); }, false);
       if(video !== null) return video;
+      // 用户 m1743（快照 W20261207-140734-577）：有人一条消息塞了 93 条抖音分享，以前一条链接一张卡、
+      // 93 张竖着排下来把这一条撑到 8400px，美化模式看着就是崩了。连着超过 DY_CARDS_MAX 张时，
+      // 先只露前 DY_CARDS_SHOW 张，其余收进「还有 N 条分享」，点一下再展开。
       var dyc = douyinCard(t);
-      if(dyc) return dyc.html + (dyc.rest ? bodyHtml(dyc.rest, "", foldAt, cls, noFold) : "");
+      if(dyc){
+        var dyHtml = "", dyRest = t, dyN = 0, dyOne = null;
+        while(true){
+          dyOne = douyinCard(dyRest);
+          if(!dyOne) break;
+          dyHtml += dyOne.html;
+          dyN++;
+          if(dyOne.rest === dyRest) break;
+          dyRest = dyOne.rest || "";
+          if(!dyRest) break;
+        }
+        var dyTail = dyRest ? bodyHtml(dyRest, "", foldAt, cls, noFold) : "";
+        if(dyN <= DY_CARDS_MAX) return dyHtml + dyTail;
+        var dyMore = dyN - DY_CARDS_SHOW;
+        return "<div class='dy-stack clip'>" + dyHtml + "</div>" +
+               "<span class='more' data-dyfold='1' data-label='还有 " + dyMore + " 条分享'>还有 " + dyMore + " 条分享</span>" + dyTail;
+      }
     }
     // 超过 2 行先折起来，点「展开」再看全部——不截断内容，只收版面。
     // 字数只是初判（一行按 60 字估，比真实宽度保守），渲染完 settleFolds() 会纠正。
@@ -1670,6 +1769,14 @@ var ctxSnapRequest = 0;
     var inner = cls === "rawtxt" ? esc(t) : (renderer ? renderer(t) : richText(t));
     return "<div class='mono" + (cls ? " " + cls : "") + (long ? " clip" : "") + "'>" + inner + "</div>" +
            (long ? "<span class='more' data-more='1' data-label='" + esc(lb) + "'>" + lb + "</span>" : "");
+  }
+
+  // 「还有 N 条分享」的展开/收起：.dy-stack 上的 clip 拿掉，剩下的卡片就露出来。
+  function toggleDyFold(btn){
+    var st = btn.previousElementSibling;
+    if(!st || !st.classList || !st.classList.contains("dy-stack")) return;
+    var clipped = st.classList.toggle("clip");
+    btn.textContent = clipped ? (btn.getAttribute("data-label") || "展开") : "收起";
   }
 
   // 字数/工具气泡要 inline 跟在正文最后一行后面。挂在正文 div 外面就成了块级兄弟，
@@ -1772,4 +1879,3 @@ var ctxSnapRequest = 0;
       return "<div class='chip-line'>" + pre + chip + "</div>";
     return tailChip(pre, chip);
   }
-

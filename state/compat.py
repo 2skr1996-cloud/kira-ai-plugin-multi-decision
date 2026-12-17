@@ -52,6 +52,44 @@ def accepts_kwarg(fn, name: str) -> bool:
         return False
 
 
+def subagent_executor_class(build):
+    """检查当前管理器实际使用的构造方法及末轮拦截入口，不执行或缓存构造方法。"""
+    try:
+        if inspect.iscoroutinefunction(build):
+            return None
+        inspect.signature(build).bind(None, None, None)
+        namespace = inspect.unwrap(build).__globals__
+        executor = namespace.get("SubAgentExecutor")
+        hooks = namespace.get("SubAgentExecutionHooks")
+        if (isinstance(executor, type)
+                and inspect.isasyncgenfunction(getattr(executor, "_run", None))
+                and inspect.iscoroutinefunction(getattr(executor, "_execute_tools", None))
+                and inspect.iscoroutinefunction(getattr(hooks, "on_llm_request", None))):
+            return executor
+    except Exception:
+        return None
+    return None
+
+
+def reply_messaging_mixin(ctx):
+    """Only use a standalone native mixin for an unmodified filtered flush."""
+    module = _module("core.plugin.context_mixins.messaging")
+    cls = getattr(module, "MessagingMixin", None)
+    if not isinstance(cls, type) or not isinstance(ctx, cls):
+        return None
+    flush = getattr(ctx, "flush_session_messages", None)
+    native = getattr(cls, "flush_session_messages", None)
+    if (getattr(flush, "__self__", None) is not ctx
+            or getattr(flush, "__func__", None) is not native
+            or not inspect.iscoroutinefunction(native) or hasattr(native, "__wrapped__")
+            or not accepts_kwarg(native, "filter_fn")
+            or cls.__init__ is not object.__init__ or cls.__new__ is not object.__new__
+            or not callable(getattr(getattr(ctx, "session_buffer_mgr", None), "flush_messages", None))
+            or not callable(getattr(getattr(ctx, "event_bus", None), "publish", None))):
+        return None
+    return cls
+
+
 def has_session_llm() -> bool:
     """get_default_llm_client 是否接受 session 关键字（3.2.1 起）。
 

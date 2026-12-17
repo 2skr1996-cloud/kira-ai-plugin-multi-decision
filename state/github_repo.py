@@ -230,6 +230,35 @@ class GitHubRepos:
         out["cached"] = False
         return out
 
+    # ---------- 缓存账本 ----------
+    def stats(self) -> dict:
+        """缓存页用：条数与文件占用。"""
+        items = self._load()
+        try:
+            size = int(self.path.stat().st_size) if self.path.exists() else 0
+        except OSError:
+            size = 0
+        return {"count": len(items), "bytes": size}
+
+    def clear(self, cutoff=None) -> int:
+        """清缓存：cutoff=None 全清，否则只删早于 cutoff 的条目。"""
+        with self._lock:
+            items = dict(self._load())
+            if cutoff is None:
+                alive = {}
+            else:
+                alive = {k: e for k, e in items.items()
+                         if float(e.get("t") or 0) >= cutoff}
+            removed = len(items) - len(alive)
+            if removed:
+                self._save(alive)
+                if not alive:
+                    try:
+                        self.path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return removed
+
     # ---------- 抓取 ----------
     def _get_json(self, api: str) -> dict:
         req = Request(api, headers={

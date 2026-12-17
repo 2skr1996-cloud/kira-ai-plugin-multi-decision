@@ -70,7 +70,7 @@
       // v3.31（用户 m48323 第 2/3 条）：兜底起始条数不再手填，按概率自动算
       // （10% → 10 条、33% → 3 条，四舍五入），空出来的位置改成「每轮没中再加多少」。
       // v3.42（用户 m03616 第 5 条）：随机兜底三项搬去「通用设置」——
-      // 曲线模式下也吃这套兜底（engine.py 的 _should_trigger 两条分支都用了 prob_pseudo）。
+      // 曲线模式下也吃这套兜底（engine.py 的 _judge 两条分支都用了 prob_pseudo）。
       // v3.71（用户第 8 条末）：这三项又搬回这一列——v3.71 起曲线 / 动态调整不再吃伪随机兜底
       // （引擎只在普通概率模式里用它），挂在「全模式生效的设置」里反而会让人以为曲线也用它。
       // v3.44（用户 m04471 第 5 条）：连发合并只对计数模式生效（engine.py 的防线是
@@ -219,9 +219,9 @@
     // 渲染器只把「相邻且同 col」的组并进同一张卡，所以同栏的组必须连着写：
     // 用户 m26550：窗口显示与图片压缩互换位置——左栏 win = 实时窗口 / 窗口实验 / 窗口显示，
     // 右栏 media = 图片压缩 / 动图设置 / 转发消息 / 摘要。
-    { p: "window", t: "实时窗口", split: 2, col: "win",
+    { p: "window", t: "窗口裁切", split: 2, col: "win",
       keys: ["window_keep", "window_trim_threshold", "window_buffer",
-             "history_images", "protect_tool_groups"] },
+             "history_images", "protect_tool_groups", "smart_trim_enabled", "smart_trim_buffer"] },
     // 用户 m24812：这两项都会让模型少看到东西——省 token 是真的，丢信息也是真的，
     // 所以单独成组并挂「双刃剑」，别混在「实时窗口」里当成普通参数。
     // 用户 m25921：两个「看图」开关也挪进来——它们同样是「让模型少看到东西」的取舍，
@@ -238,7 +238,7 @@
              "window_show", "window_show_dm"] },
     // 用户 m25921：图片组改名「图片压缩」。
     // 用户 m26550：跟「窗口显示」互换位置，现在排在右栏第一组。
-    { p: "window", t: "图片压缩", custom: "img", split: 2, col: "media", keys: [] },
+    { p: "window", t: "图片压缩", custom: "img", split: 2, col: "media", keys: ["image_dedup", "burst_images"] },
     // v4.45（用户 m22611）：历史里的动图怎么发给模型，三档互斥、默认九帧拼图。
     // 用户 m27095：三档改成跟「转发消息处理」一样的分段按钮，一次只能选一个——
     // 三个开关互斥那套（gifMutex）随之撤掉，全关＝跳过也不再从界面走。
@@ -247,12 +247,6 @@
     // 用户 m04115：组说明去掉——「转发消息处理」那一行本来就把当前档位的说明写在行里。
     { p: "window", t: "转发消息", split: 2, col: "media",
       keys: ["forward_mode", "forward_drop_gif", "forward_images_all"] },
-    // v3.67（用户 m20117 第 1 条）：中期摘要的保留份数 / 天数原本也归到这一组。
-    // v4.84：这三项（私聊上限 / 群聊上限 / 保留天数）挪去「缓存记录」页——它们管的是留存，
-    // 跟缓存占用摆在一起更顺；这一页只留「启用 / 字数上限 / 每条压多少字」三个压缩参数。
-    // v3.86（用户 m04620）：这一组功能还没接进引擎，标题右边挂「功能未实现」，做完再去掉。
-    { p: "window", t: "摘要", todo: "功能未实现", split: 2, col: "media",
-      keys: ["summary_enabled", "summary_max_chars", "summary_line_chars"] },
     // v3.57（用户 m16357 图 3）：撤掉窗口页最后一组「实验功能」——它只剩 dynamic_to_tail
     // 一项，本来就锁定不可改，环境信息也已并入系统提示词，不该再摆给用户看。
     // （原来的「实验设置」整页在 m10749 第 4 条就撤了，PAGES 里没有 lab。）
@@ -263,12 +257,8 @@
     //    消息日志 / 窗口快照改成固定 60 天滚动（就是这个键原来的默认值），不用再问用户；
     //  · 一块里只剩「保留请求数」+ 图片缓存三条上限 + 一张各类缓存占用表（见 cacheBlockHtml）。
     // solo：表格要整幅宽，挤在两列里看不全。
-    // v4.84：中期摘要的三项（私聊上限 / 群聊上限 / 保留天数）从「摘要」组挪到这一组——
-    // 它们管的是留存，跟缓存占用摆在一起更顺。三项直接长在表格里「中期摘要」那一行上
-    // （后端 _cache_kinds 给了 limit_key / days_key），不再由 cacheExtraHtml 补在表格下面。
     { p: "log", t: "缓存记录", solo: 1,
-      keys: ["trace_keep", "media_cache_limit", "media_cache_keep_days",
-             "summaries_keep_dm", "summaries_keep", "summaries_keep_days"],
+      keys: ["trace_keep", "media_cache_limit", "media_cache_keep_days"],
       custom: "cache" },
     // 用户 m06193：缓存记录与 API 价目之间加一页「黑名单」。
     // 短语黑名单从聊天决策页的「通用设置」搬过来——它只影响触发判定，消息本身还在上下文里；
@@ -387,12 +377,14 @@ var DM_SPECIAL = { trigger_probability: 1 };
   var MODEL_MISSING = [];
   function modelMissing(){ return MODEL_MISSING; }
   function loadModelCheck(){
+    var scope = saveScopeVersion, edit = saveEditVersion;
     var url = API + "/model-check" + (scopeSid ? "?sid=" + encodeURIComponent(scopeSid) : "");
     return get(url).then(function(d){
+      if(scope !== saveScopeVersion || edit !== saveEditVersion) return MODEL_MISSING;
       MODEL_MISSING = (d && d.missing) || [];
       return MODEL_MISSING;
     }).catch(function(){
-      MODEL_MISSING = [];
+      if(scope === saveScopeVersion && edit === saveEditVersion) MODEL_MISSING = [];
       return MODEL_MISSING;
     });
   }
@@ -590,8 +582,9 @@ var DM_SPECIAL = { trigger_probability: 1 };
   // 白色滑块滑到对应一侧。onTxt / offTxt 是轨道里那两个字，默认「开启 / 关闭」；
   // 用户 m04656：全部写「开启 / 关闭」，插件开关也不再单独写「接管」。真实 input 仍在标签里，collectSettings 照旧读 checked。
   function swPill(k, on, onTxt, offTxt, title, cls){
+    var id = /_(rotation_enabled|fail_switch)$/.test(k) ? " id='" + esc(k) + "'" : "";
     return "<label class='sw2" + (cls ? " " + cls : "") + "'" + (title ? " title='" + esc(title) + "'" : "") + ">" +
-      "<input type='checkbox' data-k='" + esc(k) + "'" + (on ? " checked" : "") + ">" +
+      "<input type='checkbox' data-k='" + esc(k) + "'" + id + (on ? " checked" : "") + ">" +
       "<span class='tr' data-on='" + esc(onTxt || "开启") + "' data-off='" + esc(offTxt || "关闭") + "'></span></label>";
   }
   // 用户 m25921：保护工具锁死开启——裁切时拆开工具调用和结果，模型会看到半截配对，
@@ -685,7 +678,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
       // collectSettings 只扫 .chip，这个按钮和隐藏输入框不会被当成数据。
       return "<div class='chips' data-k='" + esc(k) + "' data-list='1'>" +
         arr.map(function(x){ return "<span class='chip'>" + esc(x) + "<b data-del='1'>×</b></span>"; }).join("") +
-        "<button type='button' class='chip-add' data-add='1' title='添加'>+</button>" +
+        "<button type='button' class='chip-add' data-add='1'>+</button>" +
         "<input class='chip-in' placeholder='输入后回车添加' hidden></div>";
     }
     // 用户 m00697 第 1 条：机器人昵称的框跟着内容走、文字右对齐（跟左边名字一样宽）。
@@ -749,40 +742,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }
   }
 
-  function dPersonaOpts(cur){
-    var h = "<option value=''" + (cur ? "" : " selected") + ">不用人格</option>";
-    var list = (DOPT && DOPT.personas) || [];
-    var seen = false;
-    list.forEach(function(p){
-      var nm = String((p && (p.name || p.persona_name)) || "");
-      if(!nm) return;
-      if(nm === cur) seen = true;
-      h += "<option value='" + esc(nm) + "'" + (nm === cur ? " selected" : "") + ">" + esc(nm) + "</option>";
-    });
-    if(cur && !seen) h += "<option value='" + esc(cur) + "' selected>" + esc(cur) + "（框架里已经没有了）</option>";
-    return h;
-  }
 
-  function dModelOpts(cur, emptyText){
-    var h = "<option value=''" + (cur ? "" : " selected") + ">" + esc(emptyText) + "</option>";
-    var list = (DOPT && DOPT.models) || [];
-    var seen = false;
-    list.forEach(function(m){
-      var v = String((m && m.value) || "");
-      if(!v) return;
-      var lb = String(m.label || v);
-      if(m.fast) lb += "（框架快速模型）";
-      else if(m.main) lb += "（框架默认模型）";
-      if(v === cur) seen = true;
-      h += "<option value='" + esc(v) + "'" + (v === cur ? " selected" : "") + ">" + esc(lb) + "</option>";
-    });
-    // 用户 m03889 图4：清单还没回来时别把内部引用直接摆出来，先写「读取中…」，
-    // 等 /decision-options 回来由 dcRefresh 换成真名字。
-    if(cur && !seen) h += DOPT
-      ? ("<option value='" + esc(cur) + "' selected>" + esc(cur) + "（已不在框架配置里）</option>")
-      : ("<option value='" + esc(cur) + "' selected>读取中…</option>");
-    return h;
-  }
 
   function dToolsInner(){
     var list = (DOPT && DOPT.tools) || [];
@@ -815,12 +775,11 @@ var DM_SPECIAL = { trigger_probability: 1 };
     return "<span class='ipt" + (u ? (" has-unit" + (u.length > 1 ? " uw2" : "") + (u.length >= 4 ? " uw3" : "")) : "") + "'><input class='dipt num' type='number' data-k='" +
       esc(k) + "'" + (mul ? " data-mul='" + mul + "'" : "") + " value='" + esc(v) + "'>" + (u ? "<b class='unit'>" + esc(u) + "</b>" : "") + "</span>";
   }
-  // 用户 m10202：两行并一行——每格「短标签 + 控件」，跟 JEV 卡同一套 .drow.pair2。
-  function dPair(l1, c1, l2, c2){
-    function cell(l, c){
-      return "<span class='p2'><label class='dlb'>" + esc(l) + "</label>" + c + "</span>";
-    }
-    return "<div class='drow pair2'>" + cell(l1, c1) + cell(l2, c2) + "</div>";
+  // Pair each mode with its own value. The action describes the switch, not the duration.
+  function dPair(label, pill, action, input, key, measure){
+    return "<div class='mc-controls' role='group' aria-label='" + esc(action) + "'>" +
+      "<span class='mc-mode'><label class='dlb' for='" + esc(key) + "'>" + esc(label) + "</label>" + pill + "</span>" +
+      "<label class='mc-amount'><span>" + esc(measure) + "</span>" + input + "</label></div>";
   }
 
   // 用户 m16307 图2：不确定段从「一行两个下拉」改成一根长条——每 5% 一格刻度，
@@ -849,7 +808,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
   }
 
   // 用户 m1821：三张模型卡从提示词页抽出来单独一页，卡顶各挂一行标题，不然分不清哪张管哪条链。
-  // 用户 m3096：卡片默认收起，只留主模型和备用模型两行。
+  // 三张卡默认收起，只保留模型多选入口。
   // 用户 m3096 追加：卡顶那行标题不要了，折叠开关挪到左栏工具条「恢复默认」右边。
   var MC_OPEN = {};
   var MC_CARD = { decision: "dec-card", jev: "jev-card", reply: "rep-card" };
@@ -865,32 +824,331 @@ var DM_SPECIAL = { trigger_probability: 1 };
       "<span class='pp-mc-st'>" + (open ? "展开" : "折叠") + "</span>" +
       "<span class='pp-mc-chev'></span></button>";
   }
-  // 折叠时只留这两行；其余 .drow 由样式表按 .mc-collapsed 收起来。
-  function mcRowKeep(label, ctl){
-    return "<div class='drow mc-keep'><label class='dlb'>" + esc(label) + "</label>" + ctl + "</div>";
-  }
   // 用户 m01994：思考等级（reasoning_effort）。留空 = 跟随模型自己的设置，不传这个参数。
   // 用户 m13066：选项文案用英文，跟配置值同名，不再写中文档位。
   var MC_EFFORT = [["", "default"], ["off", "off"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]];
-  function dEffortOpts(cur){
-    var v = String(cur == null ? "" : cur).trim().toLowerCase();
-    var known = false;
-    MC_EFFORT.forEach(function(it){ if(it[0] === v) known = true; });
-    if(!known) v = "";
-    return MC_EFFORT.map(function(it){
-      return "<option value='" + it[0] + "'" + (it[0] === v ? " selected" : "") + ">" + it[1] + "</option>";
+  // 模型只按用户的选择顺序编号。首项空串是框架默认，后续空串表示没有备用。
+  var MC_LIMIT = 5;
+  var MC_MENU = null;
+  var MC_REQUEST = { decision: 0, jev: 0 };
+  var MC_JEV_EDIT = 0;
+  function mcKey(kind, field, i){
+    if(i === 1) return kind + "_fallback_" + field;
+    return kind + "_" + field + (i ? "_" + (i + 1) : "");
+  }
+  function mcSlots(kind){
+    var slots = [];
+    for(var i = 0; i < MC_LIMIT; i++){
+      var key = String(dVal(mcKey(kind, "model", i), "")).trim();
+      // 旧回复配置仅填备用时，实际直接走备用。只调整显示顺序，未编辑不迁移。
+      if(!i && kind === "reply" && !key && String(dVal("reply_fallback_model", "")).trim()) continue;
+      if(i && (!key || slots.some(function(s){ return s.key === key; }))) continue;
+      var effort = kind === "jev" ? "" : String(dVal(mcKey(kind, "reasoning_effort", i), "")).trim().toLowerCase();
+      if(!MC_EFFORT.some(function(e){ return e[0] === effort; })) effort = "";
+      slots.push({ key: key, effort: effort });
+    }
+    return slots;
+  }
+  function mcFields(kind, fn){
+    for(var i = 0; i < MC_LIMIT; i++){
+      fn(mcKey(kind, "model", i), i, "key");
+      if(kind !== "jev") fn(mcKey(kind, "reasoning_effort", i), i, "effort");
+    }
+  }
+  function mcChoices(kind, slots){
+    var jev = kind === "jev", opts = jev ? JEVOPT : DOPT;
+    var empty = jev ? jevEmptyText() : "跟随默认模型";
+    if(kind === "reply" && slots[0].key) empty += "（单独使用）";
+    var names = new Map([["", empty]]);
+    ((opts && opts.models) || []).forEach(function(m){
+      if(!m || !m.value) return;
+      var name = String(m.label || m.value);
+      if(!jev && m.fast) name += "（框架快速模型）";
+      else if(!jev && m.main) name += "（框架默认模型）";
+      names.set(String(m.value), name);
+    });
+    if(jev) jevPages().forEach(function(pg){
+      names.set("custom:" + String(pg.id || "1"), jevPageName(pg) + " · " + (String(pg.model || "").trim() || "还没填模型"));
+    });
+    // 清单异步抵达，不能因为暂时查不到就把已选引用抹掉。
+    slots.forEach(function(s){
+      if(!names.has(s.key)) names.set(s.key, opts ? s.key + "（已不在清单里）" : "读取中…");
+    });
+    if(kind === "reply" && !String(dVal("reply_model", "")).trim() && slots[0].key){
+      names.set(slots[0].key, names.get(slots[0].key) + "（旧配置备用）");
+    }
+    return names;
+  }
+  function mcSummary(slots, names){
+    return "<span class='mc-name'>" + esc(slots.map(function(s){ return names.get(s.key); }).join(" → ")) +
+      "</span><span class='mc-total'>" + slots.length + "/" + MC_LIMIT + "</span>";
+  }
+  function mcCount(v){
+    var n = parseInt(v, 10);
+    return isFinite(n) ? Math.max(1, Math.min(999, n)) : 3;
+  }
+  function mcModelRow(label, kind, failover){
+    var id = ppPrefix(kind) + "-model", slots = mcSlots(kind), fields = "";
+    // 仍由页面原有 data-k 收集、恢复默认和自动保存。未编辑时原样保留旧配置。
+    mcFields(kind, function(k){
+      fields += "<input type='hidden' data-mc-slot='1' data-k='" + k + "' value='" + esc(dVal(k, "")) + "'>";
+    });
+    var enabled = kind + "_rotation_enabled", count = kind + "_rotation_count";
+    var rounds = "<span class='ipt has-unit'><input type='number' class='dipt num' min='1' max='999' step='1' id='" +
+      count + "' data-k='" + count + "' value='" + mcCount(dVal(count, 3)) + "'><b class='unit'>轮</b></span>";
+    return "<div class='drows mtop'><div class='drow mc-keep mrow'>" +
+      "<label class='dlb' for='" + id + "'>" + label + "</label>" +
+      "<button type='button' class='dipt mc-trigger' id='" + id + "' data-mc-kind='" + kind +
+      "' aria-haspopup='dialog' aria-expanded='false'>" + mcSummary(slots, mcChoices(kind, slots)) + "</button>" + fields + "</div>" +
+      "<div class='mc-rotation'>" +
+        dPair("轮询", swPill(enabled, dVal(enabled, false)), "同一模型成功达到指定轮数后轮换", rounds, enabled, "成功") +
+        failover + "</div></div>";
+  }
+  function mcStore(kind, slots){
+    var card = document.getElementById(MC_CARD[kind]);
+    mcFields(kind, function(k, i, field){
+      var node = card && card.querySelector("[data-k='" + k + "']");
+      var value = slots[i] ? slots[i][field] : "";
+      if(node) node.value = value;
+      configCache[k] = value;
+    });
+    mcRefresh(kind);
+  }
+  function mcChoose(kind, key, effort){
+    var slots = mcSlots(kind);
+    var at = slots.findIndex(function(s){ return s.key === key; });
+    if(at >= 0){
+      if(effort !== undefined){
+        if(slots[at].effort === effort) return;
+        slots[at].effort = effort;
+      }else{
+        if(!key && slots.length === 1) return;
+        slots.splice(at, 1);
+      }
+    }else{
+      if(slots.length >= MC_LIMIT){
+        if(MC_MENU) MC_MENU.note.textContent = "最多选择 5 个模型，请先取消一个。";
+        return;
+      }
+      if(kind === "reply" && !key && slots.length > 1){
+        if(MC_MENU) MC_MENU.note.textContent = "跟随默认只能单独使用，请先取消其他模型。";
+        return;
+      }
+      if(slots.length === 1 && (!slots[0].key || (kind === "reply" && !key))) slots = [];
+      // 决策与 JEV 的默认槽只能在首位，已有的模型依次后移。
+      var slot = { key: key, effort: effort || "" };
+      if(key) slots.push(slot); else slots.unshift(slot);
+    }
+    mcStore(kind, slots);
+    dirty = true;
+    scheduleSave();
+  }
+  function mcScopeChanged(){
+    mcClose();
+    ++MC_REQUEST.decision;
+    ++MC_REQUEST.jev;
+    DOPT = JEVOPT = null;
+    JEV_APIS = [];
+    JEV_MODELS = [];
+    JEV_MODEL_ERR = "";
+    JEV_PAGE = "1";
+    delete pageDataDone.prompt;
+    // 新数据回来前，旧卡不能把上一会话的草稿提交到新会话。
+    lastSettingsSig = "";
+    Object.keys(MC_CARD).forEach(function(kind){
+      var card = document.getElementById(MC_CARD[kind]);
+      if(card) card.inert = true;
+    });
+  }
+  function mcOptionsHtml(kind, slots, names){
+    var html = "";
+    names.forEach(function(name, key){
+      var n = slots.findIndex(function(s){ return s.key === key; });
+      var level = n < 0 ? "" : slots[n].effort;
+      html += "<div class='mc-option' data-model='" + esc(key) + "'>" +
+        "<button type='button' class='mc-pick' aria-pressed='" + (n >= 0) + "' title='" + esc(name) + "'>" +
+        "<span class='mc-index'>" + (n < 0 ? "" : n + 1) + "</span><span class='mc-name'>" + esc(name) + "</span></button>";
+      if(kind !== "jev"){
+        html += "<button type='button' class='mc-effort' aria-haspopup='menu' aria-expanded='false' aria-label='" +
+          esc(name) + " 思考等级 " + (level || "default") + "'>" + (level || "default") + "</button>";
+      }
+      html += "</div>";
+    });
+    return html;
+  }
+  function mcEffortsHtml(level){
+    return MC_EFFORT.map(function(e){
+      return "<button type='button' role='menuitemradio' aria-checked='" + (e[0] === level) +
+        "' data-effort='" + e[0] + "'>" + e[1] + "</button>";
     }).join("");
   }
-  function dEffortSel(k, cur){
-    return "<select class='dipt eff' data-k='" + esc(k) + "'>" + dEffortOpts(cur) + "</select>";
+  function mcRefresh(kind){
+    var trigger = document.getElementById(ppPrefix(kind) + "-model");
+    if(!trigger) return;
+    var slots = mcSlots(kind), names = mcChoices(kind, slots);
+    trigger.innerHTML = mcSummary(slots, names);
+    var menu = MC_MENU;
+    if(!menu || menu.kind !== kind) return;
+    if(trigger !== menu.trigger){ mcClose(); return; }
+    var active = document.activeElement, row = active && active.closest && active.closest(".mc-option");
+    var key = row && row.getAttribute("data-model");
+    var focusLevel = active && active.classList.contains("mc-effort");
+    var scroll = menu.list.scrollTop;
+    mcHideEfforts();
+    menu.list.innerHTML = mcOptionsHtml(kind, slots, names);
+    menu.list.scrollTop = scroll;
+    menu.note.textContent = "按选择顺序调用，最多 5 个模型";
+    mcPosition();
+    if(row){
+      var next = Array.prototype.find.call(menu.list.children, function(el){ return el.getAttribute("data-model") === key; });
+      if(next) next.querySelector(focusLevel ? ".mc-effort" : ".mc-pick").focus({preventScroll:true});
+      else menu.list.querySelector(".mc-pick").focus();
+    }
   }
-  // 用户 m7217：主模型和备用模型各配一档思考等级——左边模型、右边等级，两行对齐。
-  function mcModelRow(label, modelCtl, effKey, effCur){
-    return "<div class='drow mc-keep mrow'>" +
-      "<label class='dlb'>" + esc(label) + "</label>" + modelCtl +
-      "<label class='dlb eff'>思考等级</label>" + dEffortSel(effKey, effCur) +
-      "</div>";
+  // 弹层挂在 body，避开固定模型卡和滚动区的裁剪。桌面为右侧档位菜单留位。
+  function mcPosition(){
+    var menu = MC_MENU;
+    if(!menu) return;
+    var r = menu.trigger.getBoundingClientRect(), w = window.innerWidth, h = window.innerHeight;
+    if(!r.width || r.bottom < 0 || r.top >= h){ mcClose(); return; }
+    var reserve = menu.kind !== "jev" && w >= 420 ? 112 : 0;
+    var width = Math.min(Math.max(r.width, 336), 580, w - 16 - reserve);
+    var below = h - r.bottom - 12, above = r.top - 12;
+    var down = below >= Math.min(328, above);
+    var style = menu.box.style;
+    style.width = width + "px";
+    style.left = Math.max(8, Math.min(r.left, w - width - reserve - 8)) + "px";
+    style.maxHeight = Math.min(400, Math.max(96, down ? below : above)) + "px";
+    style.top = Math.max(8, down ? r.bottom + 4 : r.top - menu.box.offsetHeight - 4) + "px";
   }
+  function mcHideEfforts(restore){
+    var menu = MC_MENU;
+    if(!menu || !menu.owner) return;
+    menu.side.hidden = true;
+    menu.owner.setAttribute("aria-expanded", "false");
+    if(restore) menu.owner.focus({preventScroll:true});
+    menu.owner = null;
+  }
+  function mcShowEfforts(owner, focus){
+    var menu = MC_MENU;
+    if(!menu || !owner) return;
+    if(menu.owner !== owner){
+      mcHideEfforts();
+      menu.owner = owner;
+      owner.setAttribute("aria-expanded", "true");
+      var side = menu.side;
+      side.innerHTML = mcEffortsHtml(owner.textContent === "default" ? "" : owner.textContent);
+      side.hidden = false;
+      side.style.left = Math.max(8, Math.min(menu.box.getBoundingClientRect().right - 1, window.innerWidth - side.offsetWidth - 8)) + "px";
+      side.style.top = Math.max(8, Math.min(owner.getBoundingClientRect().top - 5, window.innerHeight - side.offsetHeight - 8)) + "px";
+    }
+    if(focus) menu.side.querySelector("[aria-checked=true]").focus();
+  }
+  function mcClose(restore){
+    var menu = MC_MENU;
+    if(!menu) return;
+    MC_MENU = null;
+    menu.trigger.setAttribute("aria-expanded", "false");
+    menu.trigger.removeAttribute("aria-controls");
+    menu.box.remove();
+    menu.side.remove();
+    if(restore) menu.trigger.focus({preventScroll:true});
+  }
+  function mcOpen(trigger){
+    mcClose();
+    var kind = trigger.getAttribute("data-mc-kind");
+    var box = document.createElement("div"), side = document.createElement("div");
+    box.id = "mc-menu";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", "按顺序选择模型，最多 5 个");
+    box.innerHTML = "<div class='mc-list'></div><div class='mc-note' role='status'></div>";
+    side.id = "mc-efforts";
+    side.hidden = true;
+    side.setAttribute("role", "menu");
+    side.setAttribute("aria-label", "思考等级");
+    document.body.appendChild(box);
+    document.body.appendChild(side);
+    var menu = MC_MENU = {kind:kind, trigger:trigger, box:box, list:box.firstChild, note:box.lastChild, side:side};
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", box.id);
+    mcRefresh(kind);
+    if(!MC_MENU) return;
+    function describe(e){
+      var row = e.target.closest(".mc-option");
+      if(row) menu.note.textContent = row.querySelector(".mc-name").textContent;
+    }
+    box.onfocusin = describe;
+    box.onpointerover = function(e){
+      if(e.pointerType === "touch") return;
+      describe(e);
+      var owner = e.target.closest(".mc-effort");
+      if(owner) mcShowEfforts(owner, false);
+      else if(e.target.closest(".mc-pick")) mcHideEfforts();
+    };
+    box.onclick = function(e){
+      var row = e.target.closest(".mc-option");
+      if(!row) return;
+      var owner = e.target.closest(".mc-effort");
+      if(owner){ mcShowEfforts(owner, true); return; }
+      mcHideEfforts();
+      mcChoose(kind, row.getAttribute("data-model"));
+    };
+    side.onclick = function(e){
+      var item = e.target.closest("[data-effort]");
+      if(!item || !menu.owner) return;
+      var key = menu.owner.closest(".mc-option").getAttribute("data-model");
+      mcHideEfforts(true);
+      mcChoose(kind, key, item.getAttribute("data-effort"));
+    };
+    var first = menu.list.querySelector(".mc-pick[aria-pressed=true]");
+    first.focus({preventScroll:true});
+    first.scrollIntoView({block:"nearest"});
+  }
+  function mcKeyDown(e){
+    var menu = MC_MENU, t = e.target;
+    if(!menu) return;
+    var onSide = menu.side.contains(t);
+    if(e.key === "Escape" || e.key === "ArrowLeft"){
+      if(menu.owner) mcHideEfforts(true);
+      else if(e.key === "Escape") mcClose(true);
+      else if(t.closest(".mc-option")) t.closest(".mc-option").querySelector(".mc-pick").focus();
+    }else if(e.key === "ArrowRight" && t.closest(".mc-option")){
+      mcShowEfforts(t.closest(".mc-option").querySelector(".mc-effort"), true);
+    }else if(e.key === "Tab"){
+      // 浮层在 body 末尾，回到触发按钮后按原表单顺序走。
+      mcClose(true);
+      return;
+    }else if(["ArrowUp", "ArrowDown", "Home", "End"].indexOf(e.key) >= 0){
+      var items = onSide ? menu.side.children : menu.list.querySelectorAll(".mc-pick");
+      if(!onSide) mcHideEfforts();
+      var row = t.closest(".mc-option");
+      if(!onSide && !row) return;
+      var i = Array.prototype.indexOf.call(items, onSide ? t : row.querySelector(".mc-pick"));
+      var j = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : (i + (e.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+      items[j].focus();
+    }else return;
+    e.preventDefault();
+  }
+  function mcOutside(e){
+    var m = MC_MENU;
+    if(m && !m.box.contains(e.target) && !m.side.contains(e.target) && !m.trigger.contains(e.target)) mcClose();
+  }
+  document.addEventListener("pointerdown", mcOutside, true);
+  document.addEventListener("focusin", mcOutside, true);
+  document.addEventListener("keydown", mcKeyDown);
+  document.addEventListener("scroll", function(e){
+    var m = MC_MENU;
+    if(!m || m.side.contains(e.target) || e.target === m.note) return;
+    mcHideEfforts();
+    if(e.target !== m.list) mcPosition();
+  }, true);
+  window.addEventListener("resize", function(){ mcHideEfforts(); mcPosition(); });
+  document.addEventListener("click", function(e){
+    var trigger = e.target.closest && e.target.closest("[data-mc-kind]");
+    if(!trigger) return;
+    if(MC_MENU && MC_MENU.trigger === trigger) mcClose(true); else mcOpen(trigger);
+  });
+
   function dmodelBlockHtml(){
     var act = String(dVal("decision_fail_action", "allow")) === "block" ? "block" : "allow";
     // 用户 m08153：这一页的「!」图标和悬浮说明全删了；hint 参数留着不渲染，
@@ -904,37 +1162,22 @@ var DM_SPECIAL = { trigger_probability: 1 };
     return "<div class='dcard mcard" + mcCls("dec-card") + "' id='dec-card'>" +
       "<input type='hidden' data-k='decision_tools' id='dec-tools' value='" +
         esc(JSON.stringify(dPickedRaw())) + "'>" +
-      // 用户 m04343 第 8 条：两个模型选择框各自贴在标题右边，标题和下面六行同一列左对齐。
-      // 用户 m09611：跟 JEV 卡一样套成两列小卡——左边模型与失败处理，右边工具那几项。
-      // 用户 m7217：模型行独占整卡宽度——左边模型、右边它自己的思考等级，两行对齐。
-      "<div class='drows mtop'>" +
-        mcModelRow("决策模型", "<select class='dipt' data-k='decision_model' id='dec-model'>" +
-          dModelOpts(String(dVal("decision_model", "")), "跟随默认模型") + "</select>",
-          "decision_reasoning_effort", dVal("decision_reasoning_effort", "")) +
-        mcModelRow("备用模型", "<select class='dipt' data-k='decision_fallback_model' id='dec-fb'>" +
-          dModelOpts(String(dVal("decision_fallback_model", "")), "未选择模型") + "</select>",
-          "decision_fallback_reasoning_effort", dVal("decision_fallback_reasoning_effort", "")) +
-      "</div>" +
-      "<div class='jev-cols flat-cols'>" +
+      mcModelRow("决策模型", "decision",
+        dPair("失败切换", swPill("decision_fail_switch", dVal("decision_fail_switch", true)),
+          "切换模型", dnum("decision_fallback_cooldown", "分钟", 1800), "decision_fail_switch", "冷却")) +
+      "<div class='jev-cols flat-cols mc-tools'>" +
         "<div class='jev-col dcol flat'><div class='drows'>" +
-          // 用户 m08678：决策页保留自己的一套，默认值与回复一致，可各自调整。
-          // 用户 m10202：这两行并成一行；等待时间按分钟填（存盘仍是秒）。
-          // 用户 m15201：「连续失败切换」改名「失败切换」，「单轮工具调用上限」改名「单轮工具上限」。
-          dPair("失败切换", swPill("decision_fail_switch", dVal("decision_fail_switch", true)),
-            "切换模型", dnum("decision_fallback_cooldown", "分钟", 1800)) +
-          row("决策失败时", "<select class='dipt' data-k='decision_fail_action' id='dec-fail'>" +
-            "<option value='allow'" + (act === "allow" ? " selected" : "") + ">跳过决策调用回复</option>" +
-            "<option value='block'" + (act === "block" ? " selected" : "") + ">这一轮不回</option></select>",
-            "决策模型挂了的时候：跳过判断、直接交给回复模型，还是这一轮干脆不回。") +
-          // 用户 m02969：工具超时挪到左边，左右两列各三行，看着对称。
           row("工具调用超时", dnum("decision_tool_timeout", "秒", 180), "单个工具最多等多久，0 = 不限制。") +
-          // 用户 m09851：「决策看图」搬到窗口设置页的「图片」组了，这里不再重复一份。
+          row("Agent循环数", dnum("decision_tool_loop", "轮", 5), "最多调用几轮工具，最后判断那一轮不算。") +
         "</div></div>" +
         "<div class='jev-col dcol flat'><div class='drows'>" +
-          row("Agent循环数", dnum("decision_tool_loop", "轮", 5), "最多调用几轮工具，最后判断那一轮不算。") +
           row("单轮工具上限", dnum("decision_tool_calls_per_turn", "个", 5), "一轮里最多调几个工具，多出来的不执行。") +
           row("工具输出上限", dnum("decision_tool_output_tokens", "token", 10000), "工具结果最多留多少，超了保留首尾，0 = 不限制。") +
         "</div></div>" +
+        row("决策失败时", "<select class='dipt' data-k='decision_fail_action' id='dec-fail'>" +
+          "<option value='allow'" + (act === "allow" ? " selected" : "") + ">跳过决策调用回复</option>" +
+          "<option value='block'" + (act === "block" ? " selected" : "") + ">这一轮不回</option></select>",
+          "决策模型挂了的时候：跳过判断、直接交给回复模型，还是这一轮干脆不回。") +
       "</div></div>";
   }
 
@@ -948,29 +1191,15 @@ var DM_SPECIAL = { trigger_probability: 1 };
       return "<div class='drow'><label class='dlb'>" + esc(label) + "</label>" + ctl + "</div>";
     }
     return "<div class='dcard mcard" + mcCls("rep-card") + "' id='rep-card'>" +
-      // 用户 m09611：跟 JEV 卡一样套成两列小卡——左边模型与看图，右边工具那几项。
-      // 用户 m7217：模型行独占整卡宽度——左边模型、右边它自己的思考等级，两行对齐。
-      "<div class='drows mtop'>" +
-        mcModelRow("回复模型", "<select class='dipt' data-k='reply_model' id='rep-model'>" +
-          dModelOpts(String(dVal("reply_model", "")), "跟随默认模型") + "</select>",
-          "reply_reasoning_effort", dVal("reply_reasoning_effort", "")) +
-        mcModelRow("备用模型", "<select class='dipt' data-k='reply_fallback_model' id='rep-fb'>" +
-          dModelOpts(String(dVal("reply_fallback_model", "")), "未选择模型") + "</select>",
-          "reply_fallback_reasoning_effort", dVal("reply_fallback_reasoning_effort", "")) +
-      "</div>" +
-      "<div class='jev-cols flat-cols'>" +
+      mcModelRow("回复模型", "reply",
+        dPair("失败切换", swPill("reply_fail_switch", dVal("reply_fail_switch", true)),
+          "切换模型", dnum("reply_fallback_cooldown", "分钟", 1800), "reply_fail_switch", "冷却")) +
+      "<div class='jev-cols flat-cols mc-tools'>" +
         "<div class='jev-col dcol flat'><div class='drows'>" +
-          // 用户 m07859：重试 / 重试间隔 / 单次超时统一在「基础设置 · 重试」里改，这里不再重复。
-          // 用户 m10202：这两行并成一行；等待时间按分钟填（存盘仍是秒）。
-          // 用户 m15201：跟决策卡一样，「连续失败切换」改名「失败切换」，「单轮工具调用上限」改名「单轮工具上限」。
-          dPair("失败切换", swPill("reply_fail_switch", dVal("reply_fail_switch", true)),
-            "切换模型", dnum("reply_fallback_cooldown", "分钟", 1800)) +
-          // 用户 m02969：工具超时挪到左边，跟决策卡一样左右对称。
           row("工具调用超时", dnum("reply_tool_timeout", "秒", 180), "单个工具最多等多久，0 = 不限制。") +
-          // 用户 m09851：「回复看图」搬到窗口设置页的「图片」组了，这里不再重复一份。
+          row("Agent循环数", dnum("reply_tool_rounds", "轮", 5), "回复时最多调用几轮工具，最后写回复那一轮不算。") +
         "</div></div>" +
         "<div class='jev-col dcol flat'><div class='drows'>" +
-          row("Agent循环数", dnum("reply_tool_rounds", "轮", 5), "回复时最多调用几轮工具，最后写回复那一轮不算。") +
           row("单轮工具上限", dnum("reply_tool_calls_per_turn", "个", 5), "一轮里最多调几个工具，多出来的不执行。") +
           row("工具输出上限", dnum("reply_tool_output_tokens", "token", 10000), "工具结果最多留多少，超了保留首尾，0 = 不限制。") +
         "</div></div>" +
@@ -1038,27 +1267,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
     JEV_MODEL_ERR = "";
     jevRerenderCard();
   }
-  function jevModelOpts(cur, emptyText, emptyTitle){
-    var h = "<option value=''" + (cur ? "" : " selected") +
-      (emptyTitle ? " title='" + esc(emptyTitle) + "'" : "") + ">" + esc(emptyText) + "</option>";
-    var list = (JEVOPT && JEVOPT.models) || [];
-    var seen = false;
-    list.forEach(function(m){
-      var v = String((m && m.value) || "");
-      if(!v) return;
-      if(v === cur) seen = true;
-      h += "<option value='" + esc(v) + "'" + (v === cur ? " selected" : "") + ">" +
-        esc(String(m.label || v)) + "</option>";
-    });
-    jevPages().forEach(function(pg){
-      var v = "custom:" + String(pg.id || "1");
-      if(v === cur) seen = true;
-      h += "<option value='" + esc(v) + "'" + (v === cur ? " selected" : "") + ">" +
-        esc(jevPageName(pg)) + " · " + esc(String(pg.model || "").trim() || "还没填模型") + "</option>";
-    });
-    if(cur && !seen) h += "<option value='" + esc(cur) + "' selected>" + esc(cur) + "（已不在清单里）</option>";
-    return h;
-  }
 
   function jevEmptyText(){
     if(JEVOPT && JEVOPT.status && JEVOPT.status.available === false && !(JEVOPT.models || []).length){
@@ -1071,11 +1279,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
     return "请选择模型";
   }
 
-  // 用户 C1/O5：留空到底跟的是哪个模型，写在选项的悬浮说明里（这一行没有常驻说明位）。
-  function jevEmptyHint(){
-    return (JEVOPT && JEVOPT.status && JEVOPT.status.default_decision)
-      ? "留空则使用 KiraAI 设置里的默认决策模型" : "";
-  }
 
   // 用户 m08755：接口地址只填到 api 前缀，真正要打的那条由插件补路径。
   // 下面这个跟后端的 api_endpoint / api_chat_url 同一套规则，只用来「边打字边看」。
@@ -1113,32 +1316,13 @@ var DM_SPECIAL = { trigger_probability: 1 };
     function row(label, ctl, hint){
       return "<div class='drow'><label class='dlb'>" + esc(label) + "</label>" + ctl + "</div>";
     }
-    // 用户 m01978 第 1/2 条：两项并一行——每格「短标签 + 控件」，控件自己撑开。
-    function pair2(l1, c1, l2, c2, h1, h2){
-      function cell(l, c){
-        return "<span class='p2'><label class='dlb'>" + esc(l) + "</label>" + c + "</span>";
-      }
-      return "<div class='drow pair2'>" + cell(l1, c1) + cell(l2, c2) + "</div>";
-    }
-    // 用户 m01978 第 1 条：单位（次 / 秒）搬进框里，跟基础设置页 .ipt.has-unit 一套做法。
-    function dnumIn(k, unit, dft){
-      var v = dVal(k, dft === undefined ? "" : dft);
-      var u = unit ? String(unit) : "";
-      // 用户 m10202：按分钟填的键，显示时把存盘的秒换算成分钟，提交时再乘回去。
-      var mul = MIN_KEYS[String(k || "")] || 0;
-      if(mul && v !== "" && v !== null && v !== undefined && isFinite(Number(v))) v = Math.round(Number(v) / mul);
-      return "<span class='ipt" + (u ? (" has-unit" + (u.length > 1 ? " uw2" : "") + (u.length >= 4 ? " uw3" : "")) : "") + "'><input class='dipt num' type='number' data-k='" +
-        esc(k) + "'" + (mul ? " data-mul='" + mul + "'" : "") + " value='" + esc(v) + "'>" + (u ? "<b class='unit'>" + esc(u) + "</b>" : "") + "</span>";
-    }
+    var dnumIn = dnum;
     // 用户 m01978 第 3 条：这一行的标签就是接口页的名字，点一下能改名。
     // 用户 m02469：名字后面挂一把铅笔（跟首页改名那个图标同款），悬浮说明去掉。
     function rowName(ctl, hint){
       return "<div class='drow'><label class='dlb'>" +
         "<span class='jev-pgname' data-jev-rename='1'><span class='jev-pgnm'>" + esc(jevPageName(pg)) + "</span>" + ICON_PENCIL + "</span>" +
         "</label>" + ctl + "</div>";
-    }
-    function rowS(label, ctl, hint){
-      return "<div class='drow stack'><label class='dlb'>" + esc(label) + "</label>" + ctl + "</div>";
     }
     function col(title, body){
       return "<div class='jev-col flat'>" +
@@ -1147,13 +1331,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }
     // ---- 左边：模型与不确定区间 ----
     var fwBody = "<div class='drows'>" +
-        mcRowKeep("JEV 模型", "<select class='dipt' data-k='jev_model' id='jev-model'>" +
-          jevModelOpts(String(dVal("jev_model", "")), jevEmptyText(), jevEmptyHint()) + "</select>") +
-        mcRowKeep("备用模型", "<select class='dipt' data-k='jev_fallback_model' id='jev-fb'>" +
-          jevModelOpts(String(dVal("jev_fallback_model", "")), "未选择模型") + "</select>") +
-        // 用户 m01978 第 1 条：这两项并成一行，名字缩短，单位（次 / 秒）搬进框里。
-        pair2("失败切换", swPill("jev_fail_switch", dVal("jev_fail_switch", true)),
-          "切换模型", dnumIn("jev_fallback_cooldown", "分钟", 1800)) +
         // 用户 m02469：名字从「不确定区间」改成「不确定段」。
         // 用户 m16307 图2：两个下拉换成一根长条（dRange）。
         row("不确定段", dRange("jev_lower", "jev_upper", 25, 75)) +
@@ -1171,11 +1348,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var tabs = "<div class='jev-tabs'>" + pages.map(function(p){
         var on = String(p.id) === String(pg.id);
         return "<button type='button' class='jev-tab" + (on ? " on" : "") + "' data-jev-page='" +
-          esc(String(p.id)) + "' title='" + esc(jevPageName(p)) + "'>" + esc(String(p.id)) + "</button>";
+          esc(String(p.id)) + "'>" + esc(String(p.id)) + "</button>";
       }).join("") +
-      "<button type='button' class='jev-tab jev-tab-add' data-jev-pageadd='1' title='再加一个第三方接口'>+</button></div>";
+      "<button type='button' class='jev-tab jev-tab-add' data-jev-pageadd='1'>+</button></div>";
     var keyState = pg.api_key_set ? "已保存" : "还没保存";
-    var keyTitle = pg.api_key_set ? ("已保存（" + String(pg.api_key_masked || "") + "）") : "还没保存";
     var apiBody = "<div class='jev-api'>" +
         "<div class='jev-api-body'><div class='drows'>" +
           row("选择协议", "<select class='dipt' data-jev-pg='protocol' id='jev-proto'>" +
@@ -1204,11 +1380,14 @@ var DM_SPECIAL = { trigger_probability: 1 };
           "<div class='jev-api-tabs'>" + tabs + "</div>" +
           "<span class='jev-foot-end'>" +
             (pages.length > 1 ? "<button type='button' class='dbtn' data-jev-pagedel='1'>删除这一页</button>" : "") +
-            "<span class='jev-keystate' id='jev-key-state' title='" + esc(keyTitle) + "'>" + esc(keyState) + "</span>" +
+            "<span class='jev-keystate' id='jev-key-state'>" + esc(keyState) + "</span>" +
           "</span>" +
         "</div>" +
       "</div>";
     return "<div class='dcard mcard" + mcCls("jev-card") + "' id='jev-card'>" +
+      mcModelRow("JEV 模型", "jev",
+        dPair("失败切换", swPill("jev_fail_switch", dVal("jev_fail_switch", true)),
+          "切换模型", dnumIn("jev_fallback_cooldown", "分钟", 1800), "jev_fail_switch", "冷却")) +
       "<div class='jev-cols flat-cols'>" +
         // v4.85（用户 m10425 第 6 条）：左边这列不再挂「决策设置」标题。
         col("", fwBody) +
@@ -1220,6 +1399,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
   function jevRerenderCard(){
     var old = document.getElementById("jev-card");
     if(!old || !old.parentNode) return;
+    if(MC_MENU && MC_MENU.kind === "jev") mcClose();
     var box = document.createElement("div");
     box.innerHTML = jevBlockHtml();
     var fresh = box.firstChild;
@@ -1228,11 +1408,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
   }
 
   function jevRefresh(){
-    if(!JEVOPT) return;
-    var ms = document.getElementById("jev-model");
-    if(ms) ms.innerHTML = jevModelOpts(ms.value || String(dVal("jev_model", "")), jevEmptyText(), jevEmptyHint());
-    var fs = document.getElementById("jev-fb");
-    if(fs) fs.innerHTML = jevModelOpts(fs.value || String(dVal("jev_fallback_model", "")), "未选择模型");
+    mcRefresh("jev");
   }
 
   // 用户 m09506：模型清单不再用 <datalist>（那边点了展不开）。改成自己画的下拉面板：
@@ -1262,11 +1438,17 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var btn = document.getElementById("jev-get");
     var typed = base ? String(base.value || "").trim() : "";
     var proto = jevPageProtocol(jevPage());
+    var scope = saveScopeVersion, page = jevPage();
+    function stale(){
+      return scope !== saveScopeVersion || page !== jevPage() || btn !== document.getElementById("jev-get") ||
+        typed !== String(page.base || "").trim() || proto !== jevPageProtocol(page);
+    }
     if(btn){ btn.disabled = true; btn.textContent = "获取中…"; }
     JEV_MODEL_ERR = "";
     get(API + "/jev-api-models?id=" + encodeURIComponent(JEV_PAGE) + "&base=" + encodeURIComponent(typed) + "&protocol=" + encodeURIComponent(proto))
       .then(function(d){
         if(btn){ btn.disabled = false; btn.textContent = "获取"; }
+        if(stale()) return;
         JEV_MODELS = ((d && d.models) || []).map(String);
         if(!JEV_MODELS.length){
           JEV_MODEL_ERR = "没取到" + (d && d.error ? "：" + String(d.error) : "模型");
@@ -1276,6 +1458,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
       })
       .catch(function(err){
         if(btn){ btn.disabled = false; btn.textContent = "获取"; }
+        if(stale()) return;
         JEV_MODELS = [];
         JEV_MODEL_ERR = "没取到：" + String((err && err.message) || err);
         jevPaintModelList();
@@ -1283,21 +1466,23 @@ var DM_SPECIAL = { trigger_probability: 1 };
       });
   }
 
-  // /jev-options 回来得比首屏渲染晚：把卡重画一次，密钥状态与实际请求地址才是新的。
-  // 正在这张卡里打字就不动它（免得输入框被抽走）。
+  // 选项回来只重绘右侧接口，保留左侧菜单、阈值与轮询草稿。
   function jevRerenderCardIfIdle(){
-    var card = document.getElementById("jev-card");
-    if(!card) return;
-    var a = document.activeElement;
-    if(a && card.contains(a)) return;
-    jevRerenderCard();
+    var panel = document.querySelector("#jev-card .jev-cols > .jev-col:last-child");
+    if(!panel || panel.contains(document.activeElement)) return;
+    var box = document.createElement("div");
+    box.innerHTML = jevBlockHtml();
+    panel.replaceWith(box.querySelector(".jev-cols > .jev-col:last-child"));
+    jevPaintEndpoint();
   }
 
   function loadJevOptions(){
-    get(API + "/jev-options" + (scopeSid ? "?sid=" + encodeURIComponent(scopeSid) : ""))
+    var request = ++MC_REQUEST.jev, edit = MC_JEV_EDIT;
+    return get(API + "/jev-options" + (scopeSid ? "?sid=" + encodeURIComponent(scopeSid) : ""))
       .then(function(d){
-        if(!d || !d.ok) return;
+        if(request !== MC_REQUEST.jev || !d || !d.ok) return;
         JEVOPT = d;
+        if(edit !== MC_JEV_EDIT){ jevRefresh(); return; }
         JEV_APIS = (d.apis || []).map(function(pg){
           return {
             id: String(pg.id || "1"),
@@ -1309,20 +1494,13 @@ var DM_SPECIAL = { trigger_probability: 1 };
             api_key_masked: String(pg.api_key_masked || "")
           };
         });
-        JEV_PAGE = JEV_APIS.length ? String(JEV_APIS[0].id || "1") : "1";
+        JEV_PAGE = String(jevPage(JEV_PAGE).id || "1");
         jevRefresh();
         jevRerenderCardIfIdle();
       })
       .catch(function(){ /* 拿不到就按空清单画，不影响别的页 */ });
   }
 
-  function dtoolsBlockHtml(){
-    var hint = "勾选的工具作为原生工具发送，是否写入 system 由工具模块决定；模型要调就真的去调，最多连着调几轮由「回复提示词」页的「Agent循环数」决定。";
-    return "<div class='dcard'><div class='dhead'>决策可用的工具" +
-      "<span class='dhead-x'>最多 <b id='dec-rounds-hint'>5</b> 轮</span></div>" +
-      "<input type='hidden' data-k='decision_tools' id='dec-tools' value='" + esc(JSON.stringify(dPickedRaw())) + "'>" +
-      "<div class='dtools' id='dec-tools-box'>" + dToolsInner() + "</div></div>";
-  }
 
   // Shared prompt editor: drafts never enter data-k/config/reload or browser storage.
   // The server is the only assembler; even unsaved previews use POST /prompt-preview.
@@ -1402,8 +1580,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(!PP_STATES[key]) PP_STATES[key] = {
       kind:kind, sid:sid, loaded:false, loading:null, layout:null, defaultLayout:null,
       catalog:[], officialReference:null, nativeTemplates:null, referenceOpen:false,
-      toolChoices:[], toolsSelected:[], formatCheck:null,
-      revision:null, inherited:false, contextSid:"", dirty:false, saving:false,
+      recommendations:[],
+      toolChoices:[], toolsSelected:[], formatCheck:null, pluginFormats:null, reminderSources:[],
+      reminderCandidates:[], disabledProviders:null,
+      revision:null, inherited:false, contextSid:"", dirty:false, saving:false, hiddenModules:[], showInactive:false, baseContent:Object.create(null),
       editSeq:0, seq:0, timer:0, preview:null, previewPending:false, referencesPending:false, open:Object.create(null),
       previewError:"", error:"", notice:"", collapsed:ppFoldLoad(kind), prevFold:ppPrevFoldLoad(kind)
     };
@@ -1460,8 +1640,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
   // 用户 m06935 图3：新增下拉不再列出页面上已经有的默认段；用户删掉的默认段会重新出现，方便加回。
   // 只认新增（forAdd），来源下拉的过滤规则一点不动。
   function ppAddUsed(s, c){
-    var st = ppState(s.kind);
-    var mods = (st && st.layout && st.layout.modules) || [];
+    var mods = (s.layout && s.layout.modules) || [];
     if(!mods.length) return false;
     var ck = String(c.key || ""), cl = String(c.label || "");
     return mods.some(function(m){
@@ -1488,13 +1667,82 @@ var DM_SPECIAL = { trigger_probability: 1 };
       c.type === "dynamic_marker" || c.type === "module" ||
       (c.type === "framework" && String(c.key || "") === "tools");
   }
+  // Source metadata belongs to this session, not to the editable layout or its request body.
+  function ppAcceptSources(s, data){
+    if(Array.isArray(data.recommendations)){
+      var seen = new Set();
+      s.recommendations = data.recommendations.filter(function(r){
+        var m = r && r.module;
+        if(!m || typeof m.id !== "string" || !m.id || seen.has(m.id) || !m.type ||
+           (r.region !== "dynamic" && r.region !== "system")) return false;
+        seen.add(m.id); return true;
+      });
+    }
+    s.contextSid = String(data.context_sid || "");
+    s.hiddenModules = Array.isArray(data.hidden_modules) ? data.hidden_modules.map(String) : [];
+    s.reminderSources = s.contextSid && Array.isArray(data.reminder_sources) ? data.reminder_sources : [];
+    s.reminderCandidates = Array.isArray(data.reminder_candidates) ? data.reminder_candidates : [];
+    s.disabledProviders = data.disabled_providers || null;
+    s.pluginFormats = null;
+    if(s.kind === "jev" || !Array.isArray(data.plugin_formats)) return;
+    s.pluginFormats = Object.create(null);
+    data.plugin_formats.forEach(function(f){
+      if(!f || typeof f.key !== "string" || !ppFormatPart(f.key)) return;
+      var name = String(f.label || f.tag || "").trim();
+      var source = typeof f.source === "string" ? f.source.trim() : "";
+      s.pluginFormats[f.key] = {type:"framework", key:f.key, group:"format", available:true,
+        label:name ? "输出格式 · " + name : "输出格式", tag:f.tag, parent:f.parent,
+        source:source, suffix:source || "来源未知"};
+    });
+  }
+  function ppPluginFormat(s, key){
+    key = String(key || "").split("#")[0];
+    var match = s && s.pluginFormats && s.pluginFormats[key];
+    if(match || !ppFormatPart(key)) return match;
+    // 旧接口或插件暂不可用时，仍按保留键和布局归属锁定，不能把它降级成可编辑的原生段。
+    var plus = key === "format:sticker_plus";
+    var reserved = /^format:plugin:(msg|root):[a-f0-9]{24}$/.exec(key);
+    var managed = s && s.layout && s.layout.plugin_formats_managed;
+    if(!plus && !reserved && !(Array.isArray(managed) && managed.indexOf(key) >= 0)) return null;
+    return {type:"framework", key:key, suffix:plus ? "Sticker Plus" : "来源未知",
+      parent:plus ? "msg" : (reserved ? reserved[1] : "")};
+  }
+  function ppInjected(s, m){
+    return !!m && (m.type === "plugin_seg" || m.type === "plugin_memory" || m.type === "plugin_memory_ctx" ||
+      (m.type === "framework" && !!ppPluginFormat(s, m.key || m.name)));
+  }
+  function ppProviderOff(s, m){
+    if(!s || !s.disabledProviders || !m || m.type !== "framework") return "";
+    var reason = s.disabledProviders[String(m.key || m.name || "").split("#")[0]];
+    return typeof reason === "string" ? reason.trim() : "";
+  }
+  function ppInjectionTip(s, m, p){
+    var format = m.type === "framework" && ppPluginFormat(s, m.key || m.name);
+    if(format){
+      var token = format.parent === "root" ? "{{root_tags}}" : (format.parent === "msg" ? "{{message_types}}" : "");
+      return "来源：" + format.suffix + (token ? " · " + token : "");
+    }
+    var source = (p && p.source) || m.source;
+    if(typeof source === "string" && source.trim()) return "来源：" + source.trim();
+    if(m.type !== "plugin_seg") return "来源：记忆插件";
+    var name = m.key || m.name || (p && p.name);
+    return name ? "注入段：" + name : "来源未知";
+  }
   function ppRef(s, module){
+    // Dynamic modules share an empty catalog key. Only an exact ID owns a default.
+    if(module.type === "dynamic"){
+      var entry = (s.recommendations || []).find(function(r){ return r.module.id === module.id; });
+      var defaults = (s.defaultLayout && s.defaultLayout.modules) || [];
+      var source = entry ? entry.module : defaults.find(function(m){ return m.id === module.id && m.type === "dynamic"; });
+      return {type:"dynamic", key:module.key || "", label:module.label || "动态段",
+        text:String((source || module).content || ""), available:true};
+    }
     var hit = s.catalog.filter(function(c){
       return c.type === module.type && String(c.key || "") === String(module.key || "");
     })[0] || null;
     // 用户 m01358（A9）：输出格式的 12 个分块目录里没有条目；换来源时 lib-2 靠 ppRef 拿新标题，
     // 不补一份合成的，换过去会留着上一块的旧名字。
-    if(!hit && String(module.type || "") === "framework") hit = ppFormatPartMeta(module.key);
+    if(!hit && String(module.type || "") === "framework") hit = ppPluginFormat(s, module.key) || ppFormatPartMeta(module.key);
     return hit;
   }
   function ppReferenceText(s, module){
@@ -1503,9 +1751,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
   }
   // 用户 m03879：系统动态段是框架自己拼进去的，卡片上直接把预览里那一段真正的字显示出来，
   // 否则永远是「0 字」，玩家看不出这一格到底注入了什么。
-  function ppRenderedPart(s, name){
+  function ppRenderedPart(s, name, moduleId){
     var parts = (s && s.preview && s.preview.parts) || [];
     for(var i = 0; i < parts.length; i++){
+      if(moduleId && parts[i].id !== moduleId) continue;
       // 用户 m23323 图2：人格段的 part.name 是人格文件名（不是 persona），只按 name 找会漏，
       // 卡片就退回目录里那份 60 字预览——看着像「选了人设反而没注入」。type 也一起认。
       if(String(parts[i].name || "") === name || String(parts[i].type || "") === name) return parts[i];
@@ -1515,11 +1764,13 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 所以后端另给一份 inactive，这里当回退值用。
     var off = (s && s.preview && s.preview.inactive) || [];
     for(var j = 0; j < off.length; j++){
+      if(moduleId && off[j].id !== moduleId) continue;
       if(String(off[j].name || "") === name) return off[j];
     }
     return null;
   }
   function ppCanConvert(s, module){
+    if(ppInjected(s, module)) return false;
     var ref = ppRef(s,module);
     return !!ref && ref.available !== false && typeof ref.text === "string";
   }
@@ -1527,7 +1778,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
   // 这里只给「来源」下拉补目录还没覆盖到的块，顺序跟后端 FORMAT_PART_ORDER 一致。
   var PP_FORMAT_PARTS = [["struct", "结构"], ["text", "文本与引用"], ["img", "图片"], ["voice", "语音"],
     ["emoji", "emoji"], ["poke", "戳一戳"], ["file", "文件"], ["forward", "转发"], ["sticker", "表情包"],
-    ["rules", "使用规则"], ["examples", "示例"], ["input", "输入消息解析"]];
+    ["sticker_plus", "表情包增强"], ["rules", "使用规则"], ["examples", "示例"], ["input", "输入消息解析"]];
   // 用户 m01358（A9）：12 个分块目录里没有自己的条目，这里合成一份跟目录同形的——
   // 来源下拉、换来源后改标题（lib-2 用 ppRef 查新名字）都查同一份，标题才不会留着上一块的旧名。
   function ppFormatPartMeta(key){
@@ -1538,7 +1789,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
         var partLabel = PP_FORMAT_PARTS[i][1];
         return {type:"framework", key:"format:" + suffix,
                 label:(suffix === "input" ? partLabel : "输出格式 · " + partLabel),
-                available:true, group:"format", suffix:"默认"};
+                available:true, group:"format", suffix:suffix === "sticker_plus" ? "Sticker Plus" : "默认"};
       }
     }
     return null;
@@ -1549,7 +1800,16 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var suffix = ppFormatPart(module && module.key);
     return suffix === "struct" || suffix === "text" || suffix === "examples" || suffix === "input";
   }
+  function ppAvailableRecommendations(s, forAdd){
+    if(!s.layout || s.layout.mode === "text" || (!forAdd && s.inherited)) return [];
+    var used = new Set((s.layout.modules || []).map(function(m){ return m.id; }));
+    var managed = s.layout.managed_additions || [];
+    return (s.recommendations || []).filter(function(r){
+      return !used.has(r.module.id) && (forAdd || (!r.ignored && managed.indexOf(r.module.id) < 0));
+    });
+  }
   function ppTypeOptions(s, module, forAdd){
+    if(ppInjected(s, module)) return "";
     // 用户 m02159 图3：模块名和下拉必须说的是同一个名字——自写文本这块就用它自己的标题，
     // 下拉第一项写成「什么时候接（自写）」，不会莫名其妙变回「自写文本」。
     var isTextNow = !!module && module.type === "text";
@@ -1600,9 +1860,11 @@ var DM_SPECIAL = { trigger_probability: 1 };
         seen["text\n"] = true;
       }
     }
+    if(!forAdd && module.type === "dynamic") refs.push(ppRef(s, module));
     s.catalog.forEach(function(c){
+      if(module.type === "dynamic" && c.type === "dynamic") return;
       var key = c.type + "\n" + String(c.key || "");
-      if(!ppTypeAllowed(s, c.type) || seen[key]) return;
+      if(!ppTypeAllowed(s, c.type) || seen[key] || ppInjected(s, c)) return;
       if(forAdd && ppAddHidden(c)) return;
       if(!forAdd && ppFixedPicker(c)) return;
       // 用户 m20154 图3：已经锁定的输出格式块（结构 / 文本与引用 / 示例 / 输入消息解析）不再进来源下拉。
@@ -1614,8 +1876,18 @@ var DM_SPECIAL = { trigger_probability: 1 };
       // 选了它等于把整段塞进一块，下次载入又会被拆开，正文会重复注入。
       if(!forAdd && c.type === "framework" && String(c.key || "").split("#")[0] === "format") return;
       // 用户 m09506：判断规则这块的下拉别混进「动态段」模板——动态段有自己的段位，换不到这里来。
-      if(c.type === "dynamic" && module.type !== "dynamic") return;
-      if(c.type === "dynamic_marker" && module.type !== "dynamic") return;
+      // 用户 m13960 图10：可一旦把动态段换成别的来源，它就再也选不回自己了。补一条：
+      // 页面上没有别的动态段时，允许把动态模板选回来（选回来之后别处又选不到，仍只有一段）。
+      var dynTaken = (function(){
+        var list = (s && s.layout && s.layout.modules) || [];
+        for(var di = 0; di < list.length; di++){
+          var dm = list[di] || {};
+          if(dm === module) continue;
+          if(String(dm.type || "") === "dynamic") return true;
+        }
+        return false;
+      })();
+      if((c.type === "dynamic" || c.type === "dynamic_marker") && module.type !== "dynamic" && dynTaken) return;
       // 同名的那条默认模板已经由第一项代表（比如「输出规则」），再列一条就重了。
       if(isTextNow && String(c.label || "") === headName && !(c.type === "text" && String(c.key || "") === "")) return;
       seen[key] = true; refs.push(c);
@@ -1626,8 +1898,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(!forAdd && ppTypeAllowed(s, "framework")){
       PP_FORMAT_PARTS.forEach(function(part){
         var meta = ppFormatPartMeta("format:" + part[0]);
-        if(!meta) return;
-        if(ppFormatLocked(meta)) return;
+        if(!meta || ppFormatLocked(meta) || ppModuleHidden(s, meta) || ppInjected(s, meta)) return;
         var fkey = "framework\n" + meta.key;
         if(seen[fkey]) return;
         seen[fkey] = true;
@@ -1678,6 +1949,12 @@ var DM_SPECIAL = { trigger_probability: 1 };
       var gi = (c.type === "text" && String(c.key || "") === "") ? 0 : (c.type === "framework" ? 2 : 1);
       addGroups[gi][1].push(optionHtml(c));
     });
+    var additions = ppAvailableRecommendations(s, true).map(function(r){
+      var value = JSON.stringify(["recommendation", r.module.id]);
+      return "<option value='" + esc(value) + "' data-pm-region='" + esc(r.region) + "'>" +
+        esc(r.module.label || r.module.id) + "</option>";
+    });
+    if(additions.length) addGroups.push(["新增模块", additions]);
     return addGroups.map(function(g){
       return g[1].length ? "<optgroup label='" + g[0] + "'>" + g[1].join("") + "</optgroup>" : "";
     }).join("");
@@ -1703,11 +1980,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
   }
   function ppButton(s, action, text, index, disabled){
     return "<button type='button' class='dmini' data-pm-kind='" + s.kind + "' data-pm-action='" + action + "'" +
-      (index === undefined ? "" : " data-pm-index='" + index + "'") + (disabled ? " disabled" : "") + ">" + text + "</button>";
-  }
-  function ppIcon(s, action, text, title, index, disabled){
-    return "<button type='button' class='pm-ico' title='" + esc(title) + "' aria-label='" + esc(title) + "'" +
-      " data-pm-kind='" + s.kind + "' data-pm-action='" + action + "'" +
       (index === undefined ? "" : " data-pm-index='" + index + "'") + (disabled ? " disabled" : "") + ">" + text + "</button>";
   }
   function ppSuffixOf(c){
@@ -1762,7 +2034,8 @@ var DM_SPECIAL = { trigger_probability: 1 };
   function ppToolPicked(s){
     var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
     var avail = {};
-    list.forEach(function(t){ avail[String(t.name || "")] = 1; });
+    // 用户 m11792：子代理专用工具不参与「已选」计数，也不允许勾。
+    list.forEach(function(t){ if(!t.subagent_excluded) avail[String(t.name || "")] = 1; });
     return (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String).filter(function(n){ return avail[n]; });
   }
   function ppToolStale(s){
@@ -1774,37 +2047,116 @@ var DM_SPECIAL = { trigger_probability: 1 };
   function ppToolBox(s, module, index){
     var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
     var picked = (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String);
-    if(!list.length) return "<div class='pm-hint'>这个会话没有可用工具，这一段会注入空清单。</div>";
+    // 用户 m17221：按来源分三组——插件注入、Kira 原生、子代理专用；
+    // 插件注入单独成组精简，不跟同名工具或原生工具混在一起。
+    var normal = list.filter(function(t){ return !t.subagent_excluded && !t.subagent_native; });
+    var native = list.filter(function(t){ return !!t.subagent_native && !t.subagent_excluded; });
+    var locked = list.filter(function(t){ return !!t.subagent_excluded; });
+    if(!list.length) return "<div class='pm-tools-panel' hidden><div class='pm-hint'>这个会话没有可用工具，这一段会注入空清单。</div></div>";
+    function row(t, isLocked){
+      var name = String(t.name || "");
+      var on = picked.indexOf(name) >= 0;
+      var desc = String(t.description || "");
+      if(isLocked){
+        return "<div class='pm-tool pm-tool-locked pm-tool-compact' title='" + esc(desc) + "'>" +
+          "<span class='pm-tool-name'>" + esc(name) + "</span>" +
+          "<span class='pm-tool-desc'>" + esc(desc) + "</span></div>";
+      }
+      return "<label class='pm-tool pm-tool-compact" + (on ? " on" : "") + "' title='" + esc(desc) + "'>" +
+        "<input type='checkbox' data-pm-tool='" + esc(name) + "'" + (on ? " checked" : "") + ">" +
+        "<span class='pm-tool-name'>" + esc(name) + "</span>" +
+        "<span class='pm-tool-desc'>" + esc(desc) + "</span></label>";
+    }
+    function group(cls, label, tip, rows){
+      if(!rows.length) return "";
+      return "<div class='pm-tools-group " + cls + "'>" +
+        "<div class='pm-tools-group-head'><span class='pm-tools-group-name'>" + label + "</span>" +
+        "<span class='pm-tools-group-count'>" + rows.length + " 个</span>" +
+        (tip ? "<span class='pm-tools-group-tip'>" + tip + "</span>" : "") + "</div>" +
+        rows.join("") + "</div>";
+    }
     // 用户 m9041 第 4 条：原来的 details / summary 整块撤掉——「工具清单」那行已经搬到标题，
     // 这里只剩面板本体，默认收起；点标题由 app.js 切换 hidden。
     return "<div class='pm-tools-panel' hidden>" +
       "<div class='pm-tools'><div class='pm-tools-head'>" + (s.kind === "reply"
         ? "勾哪个就把哪个写进这一段，回复链也只挂这几个工具（全不勾＝一个都不挂）。新装插件带的工具会自动勾上。"
         : "勾哪个就把哪个写进这一段，决策链也只挂这几个工具（全不勾＝一个都不挂）。新工具要自己勾。") + "</div>" +
-      list.map(function(t){
-        var name = String(t.name || "");
-        var on = picked.indexOf(name) >= 0;
-        return "<label class='pm-tool" + (on ? " on" : "") + "' title='" + esc(name + "：" + String(t.description || "")) + "'><input type='checkbox' data-pm-tool='" + esc(name) + "'" +
-          (on ? " checked" : "") + "><span class='pm-tool-name'>" + esc(name) + "</span>" +
-          "<span class='pm-tool-desc'>" + esc(String(t.description || "")) + "</span></label>";
-      }).join("") + "</div></div>";
+      group("pm-tools-group-plugin", "插件注入", "", normal.map(function(t){ return row(t, false); })) +
+      group("pm-tools-group-native", "Kira 原生", "随子代理可用", native.map(function(t){ return row(t, false); })) +
+      group("pm-tools-group-locked", "子代理专用", "主模型拿不到，也不能勾", locked.map(function(t){ return row(t, true); })) +
+      "</div></div>";
   }
 
   // 用户 m9041 第 4 条：「已选 N / M」搬到标题里；勾选后 lib-2 仍按 .pm-tools-sum 和
   // pp-toolsum-<kind> 就地更新，class 与 id 都没有变。
-  function ppToolSumHtml(s){
-    var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
+  function ppToolSumText(s){
+    var all = Array.isArray(s.toolChoices) ? s.toolChoices : [];
+    var list = all.filter(function(t){ return !t.subagent_excluded; });
     // 用户 m20823：勾选名单里会留下已经不存在的工具（换插件、关插件之后），
     // 「已选」只数这一页真能勾到的，别出现「已选 16 / 9」这种大于总数的读数。
-    var picked = ppToolPicked(s), stale = ppToolStale(s);
+    var picked = ppToolPicked(s);
+    var locked = all.filter(function(t){ return !!t.subagent_excluded; }).length;
+    // 用户 m17221：子代理占用几个工具，标题里直接写「· 子代理 N」。
+    return "已选 " + picked.length + " / " + list.length + (locked ? " · 子代理 " + locked : "");
+  }
+  function ppToolSumHtml(s){
     // 用户 m15486（G46）：只有「已选 N / M」这一小块能点开清单，整行标题不再拦点击。
     // 用户 m18321 第 1 条：已选与箭头合成一块按钮，整块都能点；箭头跟着转，不再只让「已选」那一小块拦点击。
-    var tip = "点击展开/收起工具列表" +
-      (stale.length ? "；另有 " + stale.length + " 个已勾的工具当前不可用：" + stale.join("、") : "");
     return "<button type='button' class='pm-tools-btn' data-pm-tools-toggle='1' id='pp-toolsum-" + s.kind + "'" +
-      " title='" + esc(tip) + "'><span class='pm-tools-sum'>已选 " + picked.length + " / " + list.length + "</span>" +
+      "><span class='pm-tools-sum'>" + ppToolSumText(s) + "</span>" +
       "<span class='pm-tools-caret' aria-hidden='true'>\u25B8</span></button>"
   }
+  // 用户 m11792：子代理清单也做成勾选面板——勾上就注入，取消立即保存。
+  function ppPresetExcluded(s){
+    return (Array.isArray(s.subagentExcluded) ? s.subagentExcluded : []).map(String);
+  }
+  function ppPresetPicked(s){
+    var list = Array.isArray(s.subagentChoices) ? s.subagentChoices : [];
+    var ex = ppPresetExcluded(s);
+    return list.filter(function(p){ return ex.indexOf(String(p.id || "")) < 0; });
+  }
+  // 末轮策略只属于预设，不随会话或决策 / 回复草稿复制。null 表示接口不可用。
+  var ppPresetFinal = {ids:null, pending:new Map(), write:Promise.resolve(), issued:0, accepted:0, error:"", saved:false};
+  function ppPresetFinalView(id){
+    var f = ppPresetFinal, saving = f.pending.has(id);
+    return {checked:!!f.ids && (saving ? f.pending.get(id) : f.ids.has(id)), disabled:!id || !f.ids || saving};
+  }
+  function ppPresetFinalStatus(){
+    var f = ppPresetFinal;
+    if(!f.ids) return "末轮设置暂不可用（只读）。" + f.error;
+    if(f.error) return f.error;
+    if(f.pending.size) return "正在保存末轮设置…";
+    return f.saved ? "末轮设置已保存。" : "改动立即保存。";
+  }
+  function ppPresetBox(s, module, index){
+    var list = Array.isArray(s.subagentChoices) ? s.subagentChoices : [];
+    if(!list.length) return "<div class='pm-tools-panel pm-presets-panel' hidden><div class='pm-hint'>这个会话还没有可用的子代理预设（先在子代理插件里添加并启用）。</div></div>";
+    var ex = ppPresetExcluded(s);
+    return "<div class='pm-tools-panel pm-presets-panel' hidden>" +
+      "<div class='pm-tools'><div class='pm-tools-head'>勾选预设即注入，取消即移除。末轮禁用工具默认关闭，开启后多轮任务的最后一轮只整理答案。所有会话的决策和回复共享此设置。" +
+      "<span class='pm-preset-final-status' role='status'>" + esc(ppPresetFinalStatus()) + "</span></div>" +
+      list.map(function(p){
+        var id = String(p.id || ""), on = ex.indexOf(id) < 0;
+        var final = ppPresetFinalView(id);
+        return "<div class='pm-preset-row'><label class='pm-tool" + (on ? " on" : "") + "'><input type='checkbox' data-pm-preset='" + esc(id) + "'" +
+          (on ? " checked" : "") + "><span><span class='pm-tool-name'>" + esc(String(p.name || "")) + "</span> " +
+          "<span class='pm-tool-desc'>" + esc(String(p.description || "")) +
+          (p.available === false ? "（当前会话不可用）" : "") + "</span></span></label>" +
+          "<label class='pm-preset-final'><input type='checkbox' data-pm-preset-final='" + esc(id).replace(/\r/g, "&#13;") + "'" +
+          " aria-label='末轮禁用工具：" + esc(p.name || id) + "'" + (final.checked ? " checked" : "") +
+          (final.disabled ? " disabled" : "") + ">末轮禁用工具</label></div>";
+      }).join("") + "</div></div>";
+  }
+  function ppPresetSumHtml(s){
+    var list = Array.isArray(s.subagentChoices) ? s.subagentChoices : [];
+    if(!list.length) return "";
+    var picked = ppPresetPicked(s).length;
+    return "<button type='button' class='pm-tools-btn' data-pm-presets-toggle='1' id='pp-presetsum-" + s.kind + "'>" +
+      "<span class='pm-tools-sum'>已注入 " + picked + " / " + list.length + "</span>" +
+      "<span class='pm-tools-caret' aria-hidden='true'>\u25B8</span></button>";
+  }
+
+
   // 用户 m08755 第 6 条：实时窗改成读真正的窗口内容（只读），右边下拉选哪个群组。
   // 只是「看」和「测试用」：不写进提示词，保存的布局也不含这段正文。
   function ppRtSid(s){
@@ -1852,7 +2204,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
       "<span class='pm-modnotice-t'>这一段的默认提示词更新了</span>" +
       "<button type='button' class='dmini pm-modnotice-go' data-pm-action='notice-adopt'" +
       " data-pm-kind='" + s.kind + "' data-pm-index='" + index + "'>换成新版</button>" +
-      "<button type='button' class='pm-modnotice-x' title='知道了，不再提示' aria-label='关闭提示'" +
+      "<button type='button' class='pm-modnotice-x' aria-label='关闭提示'" +
       " data-pm-kind='" + s.kind + "' data-pm-action='notice-off' data-pm-module='" + esc(mid) + "'>✕</button></div>";
   }
   // 用户 m2450：这几段是插件自己填的（身份 / 工具 / 记忆 / 时间），卡片上只显示占位符，
@@ -1866,13 +2218,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
   function ppFormatPart(key){
     var k = String(key || "").split("#")[0];
     return k.indexOf("format:") === 0 ? k.slice(7) : "";
-  }
-  // 用户 m01358（A15）：左栏压成单行后，正文改到右侧预览里编辑。lib-2 用这个判断某一块能不能
-  // 在预览里直接改：只有正文存在布局里的那几种（自写文本、动态模板）。framework / persona /
-  // tools 的正文都是现给的，custom 的正文在模板库，一律只读。
-  var PP_EDITABLE_TYPES = {text:1, dynamic:1};
-  function ppEditableType(type){
-    return !!PP_EDITABLE_TYPES[String(type || "")];
   }
   function ppTokenOf(typ, key){
     // key 可能是「format#2」（同一段被复制过），只认冒号前面那截。
@@ -1891,7 +2236,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
   // message_types 只挂在真从 <msg> 标签清单里拆出来的那几块（文本与引用 / 图片 / 语音 / emoji /
   // 戳一戳 / 文件 / 转发 / 表情包）——结构、示例、输入说明是正文里本来就有的字，不挂徽标。
   // 旧布局里还没拆的整段 format 照旧两个都挂。
-  var PP_MESSAGE_PARTS = {text:1, img:1, voice:1, emoji:1, poke:1, file:1, forward:1, sticker:1};
+  var PP_MESSAGE_PARTS = {text:1, img:1, voice:1, emoji:1, poke:1, file:1, forward:1, sticker:1, sticker_plus:1};
   function ppTagTokens(typ, key){
     if(String(typ || "") !== "framework") return [];
     if(String(key || "").split("#")[0] === "format") return ["message_types", "root_tags"];
@@ -1900,28 +2245,69 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(PP_MESSAGE_PARTS[part]) return ["message_types"];
     return part === "rules" ? ["root_tags"] : [];
   }
-  function ppTokenSpan(name){
-    var raw = "{" + "{" + String(name || "") + "}" + "}";
-    return "<span class='pm-token'>" + raw + "</span>";
-  }
-  function ppTagBodyHtml(text, tokens){
-    var html = esc(String(text || ""));
-    for(var i = 0; i < tokens.length; i++){
-      var raw = "{" + "{" + tokens[i] + "}" + "}";
-      html = html.split(esc(raw)).join("<span class='pm-token'>" + esc(raw) + "</span>");
-    }
-    return html;
-  }
   // 用户 m15020 第 3 条：停用的模块不占编号，启用的模块按列表顺序连续编号。
   // 实时窗口是位置标记，一直不显示编号，也不参与计数。
+  // 用户 m24483：摘要任务模块在摘要关闭时只从页面隐藏，布局里的块仍保留（保存原样带回）。
+  // A cached preview must not bring a hidden hint back while the picker saves.
+  function ppDecisionHintHidden(s){
+    if(!s || s.kind !== "decision") return false;
+    var tools = ((s.layout && s.layout.modules) || []).filter(function(m){ return m.type === "tools"; });
+    if(tools.length && !tools.some(function(m){ return m.enabled !== false; })) return true;
+    if(s.preview && s.preview.decision_hint_available === false) return true;
+    return Array.isArray(s.toolChoices) && Array.isArray(s.toolsSelected) && !ppToolPicked(s).length;
+  }
+  function ppModuleHidden(s, module){
+    if(module && module.type === "final_hint") return ppDecisionHintHidden(s);
+    var key = String((module && module.key) || "");
+    var list = (s && s.hiddenModules) || [];
+    return !!key && list.indexOf(key) >= 0;
+  }
+  function ppPartHidden(s, part){
+    var name = String((part && part.name) || "");
+    if(part && (part.type === "final_hint" || name === "final_hint")) return ppDecisionHintHidden(s);
+    var list = (s && s.hiddenModules) || [];
+    return !!name && list.indexOf(name) >= 0;
+  }
+  // 用户 m25676：右栏默认只看启用块；「预览未启用」打开后连未启用块一起看。
+  // 用户 m28833：摘要总开关关闭时，摘要任务块也算未启用，不再无条件常显。
+  function ppSummaryOff(s, item){
+    // 摘要任务在布局里的标识是 key，预览块用的是 name，两处都要认。
+    var ident = String((item && (item.name || item.key)) || "");
+    return !!(s && s.summary_on === false && ident === "summary_task");
+  }
+  function ppPartVisible(s, part){
+    if(!part || ppPartHidden(s, part)) return false;
+    if(ppSummaryOff(s, part)) return !!(s && s.showInactive);
+    if(!part.inactive) return true;
+    return !!(s && s.showInactive);
+  }
+  function ppTimingTaskManaged(s, module){
+    return s && (s.kind === "reply" || s.kind === "decision") && module && module.key === "summary_task" &&
+      !ppModuleHidden(s, module) && !ppSummaryOff(s, module);
+  }
+  function ppModuleEnabled(s, module){
+    if(ppProviderOff(s, module)) return false;
+    if(s && s.kind === "decision" && module.type === "framework" && ppInjected(s, module)) return module.enabled === true;
+    return ppTimingTaskManaged(s, module) || module.enabled !== false;
+  }
+  // 用户 m16231 图2：取消勾选的几行不再受「启用」状态影响，编号照给，
+  // 否则「最后一轮提醒」因为存着 enabled:false 而成了空号。
+  function ppNoCheckModule(module){
+    var typ = String((module && module.type) || "text");
+    if(typ === "realtime_marker" || typ === "tools" || typ === "persona" || typ === "final_hint") return true;
+    if(typ === "module" && String(module.key || "") === "subagent_presets") return true;
+    return false;
+  }
   function ppModuleNo(s, index){
     var list = (s && s.layout && s.layout.modules) || [];
     var module = list[index];
-    if(!module || String(module.type || "") === "realtime_marker" || module.enabled === false) return "";
+    if(!module || String(module.type || "") === "realtime_marker" || ppModuleHidden(s, module)) return "";
+    if(!ppNoCheckModule(module) && (!ppModuleEnabled(s, module) || ppSummaryOff(s, module))) return "";
     var n = 0;
     for(var i = 0; i < index; i++){
       var prev = list[i] || {};
-      if(String(prev.type || "") === "realtime_marker" || prev.enabled === false) continue;
+      if(String(prev.type || "") === "realtime_marker" || ppModuleHidden(s, prev)) continue;
+      if(!ppNoCheckModule(prev) && (!ppModuleEnabled(s, prev) || ppSummaryOff(s, prev))) continue;
       n += 1;
     }
     return String(n + 1);
@@ -1933,18 +2319,29 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(typ === "dynamic_marker"){ typ = "dynamic"; }
     var ref = ppRef(s, module), custom = typ === "text" || typ === "custom" || typ === "dynamic";
     var isPersona = typ === "persona", isTools = typ === "tools", isIdentity = typ === "identity";
+    // 用户 m11792：子代理清单是注册模块（key=subagent_presets），单独给它一个勾选面板。
+    var isPresets = (typ === "module" && String(module.key || "") === "subagent_presets");
     var isRealtime = typ === "realtime_marker", isDynamic = typ === "dynamic";
     var isSystemMem = typ === "system_memory", isSystemTime = typ === "system_time";
     var isSystemDyn = isSystemMem || isSystemTime || typ === "system_dynamic";
     // 用户 m23028：记忆插件注入的两段（固定说明 / 本轮上下文）现在是布局里的真模块——
     // 正文由插件在请求时现给，卡片只显示 + 只让你挪位置；金色标出来，跟框架自己的段分开。
     var isPluginMem = typ === "plugin_memory", isPluginCtx = typ === "plugin_memory_ctx";
-    // 用户 m02800：模块段——正文由注册进来的模块现给，卡片只显示 + 只让你挪位置。
+    // 用户 m02800：模块行——正文由注册的模块在请求时现给，卡片只显示 + 只让你挪位置。
     var isModule = typ === "module";
+    var isSystemModule = isModule && String(module.location || "") === "system";
+    // 用户 m30515：摘要模式关闭时这一行整行不显示（以前为了让作者观察一直留着）；
+    // 布局里的块仍然保留，保存时原样带回，摘要一开回来就能看见。
+    if((isModule && (ppModuleHidden(s, module) || ppSummaryOff(s, module))) ||
+       ((typ === "final_hint" || typ === "framework") && ppModuleHidden(s, module))) return "";
     // 用户 m20722：别的插件注入的段——自动建卡，只读、可关、位置可挪。
     var isPluginSeg = typ === "plugin_seg";
+    var pluginFormat = typ === "framework" && ppPluginFormat(s, module.key);
+    var injected = ppInjected(s, module), providerOff = ppProviderOff(s, module);
     // 用户 m8xxx：最后一轮提醒——消息层的一段，只能改正文 / 开关，不能删、不能换来源。
     var isFinalHint = typ === "final_hint";
+    // 用户 m27871：摘要功能没开时，摘要任务行不能显示成已启用——它这时不会注入任何正文。
+    var summaryOff = isModule && ppSummaryOff(s, module);
     // 用户 m23037：注入在 user_prompt 里的那批（Alife 的记忆块）也建卡，但它拼在本轮
     // 消息里、不在系统提示词里——位置固定，只能开关。
     var isPluginSegUser = isPluginSeg && String(module.location || "") === "user";
@@ -1957,25 +2354,12 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 用户 m26048：位置也能挪了，只是不能越过实时窗口——它注入的是聊天记录末尾。
     // 用户 m15486（G52）：动态段（强化格式遵守）不再锁定——行尾改回「删除」。
     // 输出格式的示例 / 输入说明两块仍是固定内容，只读、不可删（G49/G50）。
-    var formatLocked = typ === "framework" && ppFormatLocked(module);
+    var formatLocked = typ === "framework" && (ppFormatLocked(module) || !!pluginFormat);
     var locked = isPersona || isIdentity || isRealtime || isTools || isSystemDyn || isPlugin || isModule || isPluginSeg || isFinalHint || formatLocked;
     // 用户 m04343 第 3 条：动态段「不锁定也不固定」，只是位置被钉在实时窗口下面、
     // 系统动态段上面——所以它不留删除键，也不挂锁标，只把 ↑↓ 变灰。
     // 用户 m04617 图3：只有实时窗是「固定」（位置钉死），别的都只是「锁定」（不能随便删）。
     var lockText = isRealtime ? "固定" : "锁定";
-    var lockTip = isPersona ? "人格段是固定的一块，不能删；可以放空，也可以换人格、挪位置。"
-      : isIdentity ? "「你的身份」由框架自动填写，只能看不能改；位置可以挪。"
-      : isTools ? "工具段是固定的一段，不能删；勾选写在这一段下面，位置可以挪。"
-      : isRealtime ? "实时窗口只标位置：永远排在系统模板下面、动态段上面，不能删。"
-      : isDynamic ? "动态段不能删，正文可以改；位置只能在实时窗口下面挪，不能挪到实时窗口上面。"
-      : isSystemMem ? "记忆段是框架自己拼在 system 末尾的动态内容，只标位置，不能删；位置可以挪。"
-      : isSystemTime ? "时间段是框架自己拼在 system 末尾的动态内容，只标位置，不能删；位置可以挪。"
-      : isPluginMem ? "记忆插件注入：正文由记忆插件在请求时现给，这里只决定它放在哪；不能删。"
-      : isPluginSegUser ? "插件注入：这一段拼在本轮消息里（不在系统提示词），位置固定；不能删，只能关。"
-      : isPluginSeg ? "插件注入：正文由别的插件在请求时现给，这里只决定它放在哪；不能删。"
-      : isPluginCtx ? "记忆插件 · 本轮上下文：每轮现算，这里只决定它放在哪；不能删。"
-      : formatLocked ? "这一段是输出格式的固定内容（结构 / 文本与引用 / 示例 / 输入说明），只读，不能删。"
-      : "系统动态段是框架自己拼在 system 末尾的那些动态内容，只标位置，不能删。";
     // 用户 m01358：左栏每行的整行上下移按钮与移动按钮容器整个撤掉，位置不再在左栏提供按键；
     // 锁定 / 复制 / 删除改放进 .pm-end 里的 .pm-acts。
     // 用户 m27528 第 5 条：角色扮演（人格）这一段锁死——只能看，不能在这儿改，
@@ -1994,10 +2378,11 @@ var DM_SPECIAL = { trigger_probability: 1 };
       : isPluginSeg ? ppRenderedPart(s, module.key)
       : isPlugin ? ppRenderedPart(s, typ)
       : (typ === "framework" && ppFormatPart(module.key)) ? ppRenderedPart(s, module.key)
-      : isDynamic ? ppRenderedPart(s, "dynamic") : null;
+      : isDynamic ? ppRenderedPart(s, "dynamic", module.id) : null;
     // 用户 m14457 图1：停用的模块以前照样把整段正文铺在卡上（只是变淡），
     // 看着像「关了右边预览还留着」——那其实是左边卡片。停用就明说，不再铺全文。
-    var off = !!(module.enabled === false);
+    var managedSummary = ppTimingTaskManaged(s, module);
+    var off = !ppModuleEnabled(s, module);
     // 用户 m23323 图1：停用也照实显示正文与字数——卡片是「这一段会收到什么」的展示位，
     // 换成一串「未启用…」的说明字反而看不出内容（系统动态段就是这么被读成空白的）。
     var body = rendered ? String(rendered.text || "")
@@ -2017,20 +2402,21 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var headDesc = isPersona ? (module.key ? ("人格：" + String(module.key))
         : ((s.kind === "reply") ? "空人格 · 用框架原文" : "空人格 · 不注入"))
       // 用户 m9041 第 4 条：工具段标题已经是「工具清单」，原来那句「勾选注入」不再写。
-      : (isTools ? ""
+      : (isTools || isPresets ? ""
         // 用户 m10962 第 1 条：动态段标题右边那句「拼在聊天记录最后」也去掉，位置标签已经说明清楚。
         : (isDynamic ? ""
-          : (isFinalHint ? "消息层"
-            : (isModule ? "模块现给"
+          : (isFinalHint ? "工具轮次"
+            : (isModule ? (isSystemModule ? "系统模块" : "裁切任务")
             : (isPluginSegUser ? "插件注入"
             : (isPluginSeg ? "插件注入"
             : (isPlugin ? (isPluginMem ? "插件注入" : "每轮现算")
               : (typ === "framework" ? "原段" : (typ === "custom" ? "自定义" : "")))))))));
     // 用户 m04343 第 4 条：框架原段（系统模板）也挂「系统段」标签，跟系统动态段一个样。
-    var isSysSeg = isSystemDyn || isIdentity || isTools || typ === "framework" || isPluginMem;
-    // 用户 m9041 第 2 条：实时窗 / 动态段 / 插件段的位置文字标识都撤掉（系统段本来就不显示），
-    // 只有还需要说明的「模块段」保留；字符数、锁定文字、按钮一律不动。
-    var posLabel = isModule ? "模块段" : "";
+    var isSysSeg = isSystemDyn || isIdentity || isTools || isPresets || typ === "framework" || isPluginMem;
+    // 用户 m9041 第 2 条：实时窗 / 动态段 / 插件段的位置文字标识都撤掉（系统段本来就不显示）。
+    // 用户 m27437：摘要任务那一行的位置胶囊也撤掉（说明文字已写成「摘要注入」）；字符数、锁定文字、按钮一律不动。
+    var idxNo = ppModuleNo(s, index);
+    var posLabel = "";
     var posCls = isRealtime ? "pm-pos-rt" : ((isPlugin || isModule || isPluginSeg) ? "pm-pos-plugin" : (isSysSeg ? "pm-pos-sys" : "pm-pos-dyn"));
     var source, note = ref && ref.note ? String(ref.note) : "";
     if(isPersona){
@@ -2042,6 +2428,8 @@ var DM_SPECIAL = { trigger_probability: 1 };
         : "没选人格文件时这一段整段跳过，不注入任何字。";
     }else if(isTools){
       source = "勾选注入：清单写在这一段下面";
+    }else if(isPresets){
+      source = "勾选注入：勾上的子代理才写进这一段";
     }else if(isRealtime){
       source = "位置说明：这一段告诉模型聊天记录放在哪，不注入 system";
     }else if(isSystemMem){
@@ -2060,7 +2448,9 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }else if(isFinalHint){
       source = "只在最后一步发给模型：替换框架自带的收尾提示，不进系统提示词";
     }else if(isModule){
-      source = "模块段：正文由注册的模块现给，这里只决定它放在哪";
+      source = isPresets ? "名称和用途取自当前会话的原生预设，只控制介绍是否注入"
+        : isSystemModule ? "按场景进入主模型的系统提示词"
+        : "智能裁切任务：到裁切线后才注入，模型只判断现在是否适合裁切，不选择保留哪些消息";
     }else if(isDynamic){
       source = "动态段：拼在本轮聊天记录最后，紧贴模型开口的位置";
     }else{
@@ -2070,7 +2460,6 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }
     // 用户 m11500：占位符与「正文 均拆分自占位符」说明都只放在右侧预览块标题行，左栏不再显示。
     // 用户 m01358（A15）：左栏每块只留一行，折叠与正文区整个撤掉——正文改到右侧预览里编辑。
-    var tip = source + (note ? " · " + note : "");
     var foot = "";
     if(isPersona){
       var plist = (s.catalog || []).filter(function(c){ return c.type === "persona"; });
@@ -2081,7 +2470,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 用户 m04617 图8：动态段也要有下拉——它本身就是一段模板，能换成别的写法。
     var hasSelect = !(isIdentity || isTools || isRealtime || isSystemDyn || isPlugin || isModule || isPluginSeg || isFinalHint || formatLocked);
     // 用户 m06935 图2：「原段」不再挤在标题后面，改到整行最右、字数右边。
-    var descAtEnd = (headDesc === "原段" && !hasSelect && !isPlugin && !isPluginSeg);
+    var descAtEnd = (headDesc === "原段" && !hasSelect && !injected);
     // 用户 m28586 第 3 条：右边那个「编辑（存成我的模板）」按钮撤掉。规则就一句话——
     // 直接在下面的正文框里改字，改完自动复制一份存进模板库（名字变成「原名·复制（自写）」），
     // 默认模板一个字都不动。这里只剩「自定义模板」那块去模板库改正文的入口。
@@ -2094,9 +2483,15 @@ var DM_SPECIAL = { trigger_probability: 1 };
         || (isPluginSeg && !rendered
           ? "还没抓到正文：等这个插件下一次发请求时就会显示。" : "")
         || "");
+    // 用户 m35627 图2：停用说明跟标题同一行，不再占第二行。
+    var headNote = "";
+    if(providerOff){ headNote = providerOff + "；恢复后沿用原勾选状态。"; noteText = ""; }
+    else if(pluginFormat && s.kind === "decision" && !off) noteText = pluginFormat.key === "format:sticker_plus"
+      ? "Sticker Plus 可用时，决策可单独直发一张表情包，不再生成普通回复。"
+      : "仅提供格式说明，不授予发送权限。";
     // 用户 m04343 第 4 条：来源下拉搬到标题右边同一行（标题照旧能改名）；下面那行只留说明和按钮。
     var picker = hasSelect
-      ? "<select class='dipt pm-src' aria-label='模块来源' title='换这一段用哪个模板' data-pm-field='type'" +
+      ? "<select class='dipt pm-src' aria-label='模块来源' data-pm-field='type'" +
         " data-pm-index='" + index + "'>" +
         (isPersona ? ppPersonaOptions(s, module) : ppTypeOptions(s, module)) + "</select>"
       : "";
@@ -2110,27 +2505,38 @@ var DM_SPECIAL = { trigger_probability: 1 };
       : "";
     var metaHtml = (noteText || convert)
       ? "<div class='pm-meta'>" +
-        (noteText ? "<span class='pm-src-note' title='" + esc(tip) + "'>" + esc(noteText) + "</span>" : "") +
+        (noteText ? "<span class='pm-src-note'>" + esc(noteText) + "</span>" : "") +
         (convert ? "<span class='pm-convert'>" + convert + "</span>" : "") + "</div>"
       : "";
-    var modNoticeHtml = ppModNoticeHtml(s, module, index);
+    var modNoticeHtml = injected ? "" : ppModNoticeHtml(s, module, index);
+    // 用户 m35627 图3：插件注入段的「锁定」只表示不能改来源，不再固定位置；
+    // 拖动仍被实时窗口挡住，走不出本轮消息的动态段。
+    var fixedPos = isRealtime;
+    var disabledHint = providerOff || (summaryOff ? "智能裁切未开启：先在「窗口设置 → 智能裁切」里开启" : "");
     // 用户 m01358：系统段（isSysSeg）不再渲染「系统段」位置标签，改给整行挂 pm-sys 类。
     return "<section class='pm-module" + (locked ? " pm-locked" : "") + (isPersona ? " pm-persona" : "") + (isRealtime ? " pm-realtime" : "") +
       (isDynamic ? " pm-dynamic-mod" : "") + (isSystemDyn ? " pm-sysdyn" : "") +
       // 用户 m9041 第 5 条：时间段明明是动态段，别跟着系统段涂绿——单独挂 pm-dynseg 交给样式覆盖。
-      (isSystemTime ? " pm-dynseg" : "") +
+      // 用户 m13960 图6/图8：最后一轮提醒与智能裁切任务也按动态段的紫色标出来。
+      ((isSystemTime || isFinalHint || managedSummary) ? " pm-dynseg" : "") +
       // 用户 m9041 第 7 条：用户自己写的正文段挂 pm-custom，跟默认段在颜色上分开。
       ((typ === "text" || typ === "custom") ? " pm-custom" : "") +
-      ((isPlugin || isPluginSeg) ? " pm-plugin" : "") +
+      (injected ? " pm-plugin" : "") +
       (isSysSeg ? " pm-sys" : "") +
+      // 用户 m27871：摘要注入 / 消息层两行把说明贴到行尾，跟「插件注入」同字号、同右边界。
+      ((isModule || isFinalHint) ? " pm-tail-desc" : "") +
       "' data-pm-module='" + index + "'>" +
-      "<div class='pm-module-head'><span class='pm-idx" + (isRealtime ? " pm-idx-static" : "") + "'" + (isRealtime ? "" : " title='按住拖动排序'") + ">" + (isRealtime ? "" : "<span class='pm-grip' aria-hidden='true'>⠿</span>") + "<span class='pm-num'>" + ppModuleNo(s, index) + "</span></span>" +
+      "<div class='pm-module-head'><span class='pm-idx" + (fixedPos ? " pm-idx-static" : "") + "'>" + (fixedPos ? "" : "<span class='pm-grip' aria-hidden='true'>⠿</span>") + "<span class='pm-num'>" + idxNo + "</span></span>" +
         // 用户 m05290 图1/图4：行首 ⠿ + 编号是「按住可拖」的暗示，编号紧挨启用勾选框。
-        // 「启用」两个字撤掉，普通行只留勾选框；实时窗永远开着，勾选框按选中 + 锁定输出，不能改。
-        (isRealtime
-          ? "<label class='pm-rtcheck' title='实时窗口始终启用（锁定）'><input type='checkbox' checked disabled aria-label='实时窗口始终启用（锁定）'></label>"
-          : "<label class='pm-enabled' title='启用这一段'><input type='checkbox' data-pm-field='enabled' data-pm-index='" + index + "'" +
-            (module.enabled !== false ? " checked" : "") + " aria-label='启用这一段'></label>") +
+        // 用户 m13960 图5/图6/图7/图8：实时窗口、最后一轮提醒、工具清单、子代理清单、
+        // 智能裁切任务这五行不再给勾选——要么恒定注入，要么由别处的开关决定。
+        ((isRealtime || managedSummary || isTools || isPresets || isFinalHint)
+          ? "<span class='pm-enabled pm-enabled-ghost' aria-hidden='true'></span>"
+          : "<label class='pm-enabled" + (disabledHint ? " pm-enabled-off" : "") + "'" +
+            (disabledHint ? " title='" + esc(disabledHint) + "'" : "") +
+            "><input type='checkbox' data-pm-field='enabled' data-pm-index='" + index + "'" +
+            (disabledHint ? " disabled" : (!off ? " checked" : "")) +
+            " aria-label='启用这一段'></label>") +
         "<div class='pm-head-main'>" +
         (isTools
           // 用户 m9041 第 4 条：工具段直接用「工具清单」当名字，后面跟 {{tools}} 与「已选 N / M」；
@@ -2138,15 +2544,19 @@ var DM_SPECIAL = { trigger_probability: 1 };
           ? "<span class='pm-title pm-tools-title'>工具清单 " +
             ppTokenHtml("tools") + "</span>" +
             ppToolSumHtml(s)
+          : (isPresets
+            ? "<span class='pm-title pm-tools-title'>" + esc(module.label || "子代理清单") + "</span>" +
+              ppPresetSumHtml(s)
           : (editableTitle
             ? "<input class='pm-label' size='1' aria-label='模块名称' data-pm-field='label' data-pm-index='" + index + "'" +
-              " value='" + esc(module.label || "") + "'><span class='pm-pen' title='这个标题可以改'>🖊</span>"
-            : "<span class='pm-title' title='" + esc(module.label || "") + "'>" + esc(module.label || "") + "</span>" +
+              " value='" + esc(module.label || "") + "'><span class='pm-pen'>🖊</span>"
+            : "<span class='pm-title'>" + esc((pluginFormat && pluginFormat.label) || module.label || "") + "</span>" +
               // 用户 m08763：人格行的「不可修改 · 读取自人设」挪到右侧对应块的标题栏，左栏不再重复。
-              ((headDesc && !hasSelect && !isPlugin && !isPluginSeg && !descAtEnd) ? "<span class='pm-desc' title='" + esc(headDesc) + "'>" + esc(headDesc) + "</span>" : ""))) +
+              ((headDesc && !hasSelect && !injected && !descAtEnd) ? "<span class='pm-desc" + ((isModule || isFinalHint) ? " pm-desc-tail" : "") + "'>" + esc(headDesc) + "</span>" : "")))) +
         // 用户 m15486（G48）：插件注入的字数放在「插件现给」左边，整组靠右；「· 本轮消息」撤掉。
-        ((isPlugin || isPluginSeg)
-          ? "<span class='pm-plugin-meta'><span class='pm-desc pm-plugin-desc'>" + (isPluginCtx ? "每轮现算" : "插件注入") + "</span></span>"
+        (headNote ? "<span class='pm-desc pm-head-note' title='" + esc(headNote) + "' aria-label='" + esc(headNote) + "'>" + esc(headNote) + "</span>" : "") +
+        (injected
+          ? "<span class='pm-plugin-meta'>" + ppPluginBadge(s, module, rendered, true) + "</span>"
           : "") +
         (rtLive ? rtMeta : "") +
         "</div>" +
@@ -2158,24 +2568,24 @@ var DM_SPECIAL = { trigger_probability: 1 };
         "<div class='pm-end'>" +
         // 用户 m01358：系统段不显示位置文字（「系统段」撤掉），靠 section 的 pm-sys 区分；用户 m05290（A52）保留一个空的位置槽，所有行的来源下拉才能对齐。
         (isSysSeg ? "<span class='pm-slot' aria-hidden='true'></span>"
-          : (posLabel ? "<span class='pm-pos " + posCls + "' title='这一段注入在框架钉好的位置上'>" + posLabel + "</span>"
+          : (posLabel ? "<span class='pm-pos " + posCls + "'>" + posLabel + "</span>"
             : "<span class='pm-pos pm-pos-none'>·</span>")) +
-        (descAtEnd ? "<span class='pm-desc pm-desc-end' title='" + esc(headDesc) + "'>" + esc(headDesc) + "</span>" : "") +
+        (descAtEnd ? "<span class='pm-desc pm-desc-end'>" + esc(headDesc) + "</span>" : "") +
         // 用户 m01358：整行上下移按钮与移动按钮容器撤掉；锁定 / 删除收进 .pm-acts。
         // 用户 m05290 图1：未锁定的行不再给 ✕ / ⧉ 图标，只留一个「删除」文字按钮。
         "<span class='pm-acts'>" + (locked
-          ? (lockText ? "<span class='pm-lock' title='" + esc(lockTip) + "'>" + lockText + "</span>" : "")
-          : "<button type='button' class='pm-lock pm-remove' title='删除这一段' data-pm-kind='" + s.kind +
+          ? (lockText ? "<span class='pm-lock'>" + lockText + "</span>" : "")
+          : "<button type='button' class='pm-lock pm-remove' data-pm-kind='" + s.kind +
             "' data-pm-action='remove' data-pm-index='" + index + "'>删除</button>") +
         "</span></div></div>" +
       modNoticeHtml +
       metaHtml +
       // 用户 m01358（A15）：正文区整块搬去右侧预览，左栏每块只剩上面那一行。
       // 工具段下面的勾选清单是控件、不是正文（别处没有勾工具的地方），留着。
-      (isTools ? ppToolBox(s, module, index) : "") +
+      (isTools ? ppToolBox(s, module, index) : (isPresets ? ppPresetBox(s, module, index) : "")) +
       foot +
 
-      (!custom && !isPersona && !isTools && ref && ref.available === false && !body && ref.template ?
+      (!injected && !custom && !isPersona && !isTools && ref && ref.available === false && !body && ref.template ?
         "<details class='pseg pm-reference'><summary><span class='psn'>未渲染的引用模板（只读参考）</span></summary>" +
         "<div class='pm-note'>尚未绑定本轮变量，不是当前生效词；不会自动转为正文。可复制到新建自写模块后自行处理。</div>" +
         "<textarea class='darea pm-reference-text' rows='6' readonly aria-label='未渲染的引用模板（只读）'>\n" +

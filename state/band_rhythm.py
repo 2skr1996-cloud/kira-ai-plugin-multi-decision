@@ -175,28 +175,6 @@ class BandRhythm:
             bucket[key] = rec
         return rec
 
-    def progress(self, sid: str, start, end) -> dict:
-        """给页面 / 日志看：这一段数到第几条了、这一条的概率是多少。"""
-        rec = (self._data.get(str(sid or "")) or {}).get(self._key(start, end)) or {}
-        out = {"n": 0, "need": 0, "p": 0.0, "chance": 0.0, "mult": MULT_MID}
-        try:
-            p = float(rec.get("p") or 0.0)
-            n = int(rec.get("n") or 0)
-        except (TypeError, ValueError):
-            return out
-        out.update({"n": n, "p": p})
-        if p > 0:
-            n_avg = max(1, int(round(100.0 / p)))
-            try:
-                mult = float(rec.get("mult") or MULT_MID)
-            except (TypeError, ValueError):
-                mult = MULT_MID
-            max_wait = max(n_avg, int(round(n_avg * mult)))
-            hs, _alpha = hazard_table(n_avg, max_wait)
-            out["need"] = max_wait
-            out["mult"] = round(mult, 2)
-            out["chance"] = round(hs[min(max_wait, max(1, n))] * 100.0, 1)
-        return out
 
     # ---------------------------------------------------------------- 判定
     def roll(self, sid: str, start, end, p, sigma: float = 0.65,
@@ -302,3 +280,26 @@ class BandRhythm:
         self._data = {}
         self._dirty = True
         self._save(force=True)
+
+    def progress(self, sid: str, start, end) -> dict:
+        """给页面 / 日志看：这一段数到第几条了、这一条的概率是多少。"""
+        rec = (self._data.get(str(sid or "")) or {}).get(self._key(start, end)) or {}
+        out = {"n": 0, "need": 0, "p": 0.0, "chance": 0.0, "mult": MULT_MID}
+        try:
+            p = float(rec.get("p") or 0.0)
+            n = int(rec.get("n") or 0)
+        except (TypeError, ValueError):
+            return out
+        out.update({"n": n, "p": p})
+        if p > 0:
+            n_avg = max(1, int(round(100.0 / p)))
+            try:
+                mult = float(rec.get("mult") or MULT_MID)
+            except (TypeError, ValueError):
+                mult = MULT_MID
+            max_wait = max(n_avg, int(round(n_avg * mult)))
+            hs, _alpha = hazard_table(n_avg, max_wait)
+            out["need"] = max_wait
+            out["mult"] = round(mult, 2)
+            out["chance"] = round(hs[min(max_wait, max(1, n))] * 100.0, 1)
+        return out

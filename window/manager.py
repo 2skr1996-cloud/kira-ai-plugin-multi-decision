@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import contextvars
+import copy
 import hashlib
 import io
 import json
@@ -28,17 +29,20 @@ from typing import Any, List, Optional
 
 from core.logging_manager import get_logger
 
+from ..state.image_labels import (ImageLabel, LABEL_RE as _LABEL_TEXT_RE,
+                                  split_own_image_placeholders)
 from ..state.sids import normalize_sid
 from .buffer import (WindowState, clone_message, drop_tool_rounds, ids_of,
                      merge_framework_messages, merge_trusted_messages,
                      split_emoji_marks)
-from .split import (expand_packed_messages, regroup_images, with_owned_images,
-                    mention_results, normalize_mention_content)
-from .summary import HEADER, body_of, build_lines, drop_overlap, merge_summary
+from .burst_images import (burst_hint, plan_burst, sender_key_of,
+                           strip_burst_hint)
+from .split import (direct_image_slots, expand_packed_messages, regroup_images,
+                    strip_own_image_placeholders,
+                    with_owned_images, mention_results, normalize_mention_content)
 from .trim import (
     count_messages,
     count_user_messages,
-    is_cut_boundary,
     trim_by_count,
     weight_of,
 )
@@ -147,7 +151,8 @@ _GROUP_RE = re.compile(r"group_name:\s*.*?\s*group_id:\s*-?\d+\s*")
 # 一条 7 个字的回复带着 [Emoji 21] 就显示 17 字（用户 m33778 图2）。
 _CHAR_MARK_RE = re.compile(
     r"\[Emoji\s+[^\]]*\]|\[At\s+[^\]]*\]|\[(?:Image|Sticker|Voice|Video|File) attached\]"
-    r"|\[kira_image_ref\]|\[图片\]|\[表情\]|\[语音\]|\[视频\]|\[文件\]",
+    r"|\[kira_image_ref\]|\[图片\]|\[表情\]|\[语音\]|\[视频\]|\[文件\]"
+    r"|〔同?图\s*#\d+〕|\[(?:同表情|表情) #\d+\]",
     re.I,
 )
 
@@ -215,16 +220,6 @@ _NICK_LINE_RE = re.compile(
 )
 
 
-def nick_parts(raw) -> tuple:
-    """从一行消息头里取 `(昵称, 群名片)`；没有群名片时第二项是空串。
-
-    3.3.0 的群消息头是 `[user_nickname: 昵称, group_nickname: 群名片, user_id: 号]`，
-    群名片为空时整段不出现。展示名仍旧用昵称，群名片只用来把消息头拼回框架原样。
-    """
-    m = _NICK_LINE_RE.search(str(raw or ""))
-    if not m:
-        return "", ""
-    return (m.group(1) or "").strip(), (m.group(2) or "").strip()
 
 
 def _nick_pool_of(msgs) -> list:
@@ -296,32 +291,17 @@ def _jsonable(value):
     return str(value)
 
 
-_MEDIA_PH_RE = re.compile(r"\[(?:Image|Sticker) attached\]")
 
 
-def _has_image_part(content) -> bool:
-    if not isinstance(content, (list, tuple)):
-        return False
-    return any(isinstance(p, dict) and p.get("type") in IMAGE_TYPES for p in content)
 
 
-def _dedupe_media_placeholder(text: str) -> str:
-    """文本里的 [Image attached] 和后面的图片 part 是同一张图，展示只留一份。
-
-    群聊带图消息的正文固定以 [Image attached] 占位，图片本身又作为
-    kira_image_ref 挂在这条 content 上，两处都会渲染成 [图片]，页面上就是
-    张数翻倍（用户 m26768「莫名多出来」的观感来源之一）。
-    """
-    if not _MEDIA_PH_RE.search(text):
-        return text
-    text = _MEDIA_PH_RE.sub("", text).rstrip()
-    text = re.sub(r"[|][ 	]*$", "", text).rstrip()
-    return text
 
 
 #: 框架贴在正文里的图片占位，以及 _LITERAL_MEDIA 转出来的中文标记
 #: 有缩略图时这些都算重复：页面上先是一张图，紧接着又一行 [图片]（用户 m29859）
 _MEDIA_TAG_RE = re.compile(r"[|｜]?[ \t]*\[(?:Image attached|Sticker attached|图片|表情)\]")
+#: 表情图单独编号的标签（[表情 #N] / [同表情 #N]）：美化档有缩略图时同样算重复。
+_STICKER_LABEL_TAG_RE = re.compile(r"[|｜]?[ \t]*\[(?:同表情|表情) #\d+\]")
 
 
 #: 多模态 part 的类型名会被 text_of_content 原样写进文本（如 [kira_image_ref]）。
@@ -379,7 +359,7 @@ def _drop_media_tags(text: str) -> str:
     def _strip(seg: str) -> str:
         # 占位（[Image attached] 等）和 part 类型名（[kira_image_ref] 等）都属于
         # 「缩略图已经表达了的东西」，正文里一并去掉
-        return _PART_TYPE_TAG_RE.sub("", _MEDIA_TAG_RE.sub("", seg))
+        return _STICKER_LABEL_TAG_RE.sub("", _PART_TYPE_TAG_RE.sub("", _MEDIA_TAG_RE.sub("", seg)))
 
     spans = _protected_quote_spans(text)
     if spans:
@@ -612,7 +592,6 @@ def pending_tags(item, short_len: int = 5, bot_names=None) -> set:
 #: 窗口里存的是框架记忆的纯文本，图片 part 早没了，只能拿 message_id 反查（v2.85）。
 _MEDIA_ROOT = "session_media"
 _MID_RE = re.compile(r"\[message_id:\s*([^\]]{1,200})\]")
-_MID_ATTR_RE = re.compile(r'<msg\b[^>]*\bmessage_id="?(-?\d+)"?', re.I)
 _MEDIA_ID_CACHE: dict = {}
 # v4.76（点柱子 1–9 秒）：这台机器（D 盘）上一次 stat / 目录 scandir 要 2–8ms，
 # 一次快照里同一批图会被反复解析几百遍。下面几个进程内记忆把「同一张图」的
@@ -1423,6 +1402,15 @@ def _media_from_db(mid: str) -> list:
     return out
 
 
+def burst_media_for_mid(mid: str, hidden: int = 0) -> list:
+    """连发折叠消息的全部原图（美化档用）：从框架消息库按 message_id 取回。
+
+    记录里只存发给模型的那几张，被折叠的图不落记录；美化档要允许看到它们，
+    由调用方核对「现有张数 + 提示的未发张数 == 全部张数」后再使用。
+    """
+    return _media_from_db(mid)
+
+
 def _chain_text(items) -> str:
     """把框架消息库里的 chain 拼成一句正文（图片只留 [图片] 占位）。
 
@@ -1725,12 +1713,8 @@ DECISION_KEEP = 20
 #: 之后被下一次复制触发的清理带走（不然刚发的一张图可能马上就没了）。
 #: 用户 m06046 图2：原来只护 5 分钟，刚决策完回头一看图没了；改成 2 小时。
 _MEDIA_PRUNE_GRACE = 7200.0
-#: 用户 m24018：推文卡片等“其他图片”默认上限 40 张。
-#: 当时按 100 次回复快照约 4.3 张 ×4 = 17.4 取整到 20；m24364 用户要求改成
-#: 可配置的群聊 40 / 私聊 40，所以这里只留兜底默认值。
-_OTHER_MEDIA_LIMIT = 40
-#: 用户 m24364：其他图片也按会话取上限；WindowManager 初始化时注册 fn(sid)->张数。
-_OTHER_MEDIA_LIMITS = None
+#: 用户 m17864：其他缓存不再设张数上限，图片与重试记录都只按保留天数清理；
+#: 保留天数由 WindowManager 初始化时注册的 fn(sid) -> 天数（0=不限）提供。
 #: 用户 m24990：其他图片也按会话取保留天数；fn(sid) -> 天数（0=不限）。
 _OTHER_MEDIA_KEEP_DAYS = None
 #: 用户 m18059 第 4 条：图片缓存三条线按会话取值的回调。
@@ -1803,12 +1787,11 @@ def _media_cache_files(cache: Path, include_shared: bool = True) -> list:
 
 
 def prune_other_media(cache: Path, limit: int = None) -> int:
-    """只裁 tw_ 推文卡片图（用户 m24018 / m24364）。
+    """按保留天数裁 tw_ 推文卡片图（用户 m17864：不再设张数上限）。
 
-    limit 传数字时是旧的全目录总上限（测试和兜底用）；不传时按
-    media_owners 里的会话归属，分别套每个群 / 私聊自己的有效上限。
-    tw_ 不写 _index，归属只认 media_owners；没有归属的旧图算一个
-    单独的无归属桶，按默认 40 张裁。
+    limit 仅为旧调用兼容，不再生效；裁剪只看 media_owners 里各会话的
+    有效保留天数，0 = 不限。tw_ 不写 _index，归属只认 media_owners；
+    没有归属的旧图算一个单独的无归属桶，同样按保留天数裁。
     """
     try:
         files = [f for f in _media_cache_files(cache) if f.name.startswith("tw_")]
@@ -1823,48 +1806,35 @@ def prune_other_media(cache: Path, limit: int = None) -> int:
         except Exception:
             return (0.0, f.name)
 
-    if limit is not None:
-        try:
-            limit = int(limit)
-        except (TypeError, ValueError):
-            limit = _OTHER_MEDIA_LIMIT
-        if limit <= 0 or len(files) <= limit:
-            return 0
-        files.sort(key=_stamp)
-        drop = files[:len(files) - limit]
-    else:
-        try:
-            _owners_backfill(cache)
-            owners = (_owners_load(cache).get("files") or {})
-        except Exception:
-            owners = {}
-        groups = {}
-        for f in files:
-            ent = owners.get(f.name) or {}
-            sids = []
-            for raw in (ent.get("sids") or []):
-                sid = normalize_sid(str(raw or ""))
-                if sid and sid not in sids:
-                    sids.append(sid)
-            if not sids:
-                groups.setdefault("", []).append(f)
-            else:
-                for sid in sids:
-                    groups.setdefault(sid, []).append(f)
-        keep = set()
-        now = time.time()
-        for sid, group in groups.items():
-            lim = _other_media_limit_for(sid) if sid else _OTHER_MEDIA_LIMIT
-            days = _other_media_keep_days_for(sid)
-            group.sort(key=_stamp)
-            eligible = group
-            if days > 0:
-                deadline = now - days * 86400
-                eligible = [f for f in group if _stamp(f)[0] >= deadline]
-            if lim > 0:
-                eligible = eligible[-lim:]
-            keep.update(eligible)
-        drop = [f for f in files if f not in keep]
+    try:
+        _owners_backfill(cache)
+        owners = (_owners_load(cache).get("files") or {})
+    except Exception:
+        owners = {}
+    groups = {}
+    for f in files:
+        ent = owners.get(f.name) or {}
+        sids = []
+        for raw in (ent.get("sids") or []):
+            sid = normalize_sid(str(raw or ""))
+            if sid and sid not in sids:
+                sids.append(sid)
+        if not sids:
+            groups.setdefault("", []).append(f)
+        else:
+            for sid in sids:
+                groups.setdefault(sid, []).append(f)
+    keep = set()
+    now = time.time()
+    for sid, group in groups.items():
+        days = _other_media_keep_days_for(sid)
+        group.sort(key=_stamp)
+        eligible = group
+        if days > 0:
+            deadline = now - days * 86400
+            eligible = [f for f in group if _stamp(f)[0] >= deadline]
+        keep.update(eligible)
+    drop = [f for f in files if f not in keep]
 
     removed = 0
     deleted = []
@@ -1937,16 +1907,6 @@ def set_media_session_limits(fn) -> None:
     _MEDIA_SESSION_LIMITS = fn
 
 
-def set_other_media_limit(fn) -> None:
-    """注册「按会话取其他图片上限」的回调（用户 m24364）。
-
-    tw_ 推文图没有会话路径，裁剪时靠 media_owners 的 sid 找有效上限；
-    同样由 WindowManager 初始化时把 plugin.eff 包一层传进来。
-    """
-    global _OTHER_MEDIA_LIMITS
-    _OTHER_MEDIA_LIMITS = fn
-
-
 def set_other_media_keep_days(fn) -> None:
     """注册「按会话取其他图片保留天数」的回调（用户 m24990）。"""
     global _OTHER_MEDIA_KEEP_DAYS
@@ -2013,19 +1973,6 @@ def _media_limits_for_group(group: str):
 def _media_limits_for(rel_key: str):
     """这条图片属于哪个会话、按它的有效设置该用哪三条线；问不到就返回 None。"""
     return _media_limits_for_group(_media_sid_of_rel(rel_key))
-
-
-def _other_media_limit_for(sid: str) -> int:
-    """这个会话的其他图片上限；没注册回调或值非法时回落到 40 张。"""
-    fn = _OTHER_MEDIA_LIMITS
-    if fn is not None:
-        try:
-            value = fn(sid)
-            if value is not None:
-                return int(value)
-        except Exception:
-            logger.debug("[multi-decision] 取其他图片上限失败", exc_info=True)
-    return _OTHER_MEDIA_LIMIT
 
 
 def _media_group_of_rel(rel_key: str) -> str:
@@ -3520,7 +3467,7 @@ def _backup_media(content, raw_sid: str = "") -> None:
             _MEDIA_BACKUP_SEEN[path] = tried + 1
 
 
-def _tool_calls_of(calls) -> list:
+def _tool_calls_of(calls, *, display=False) -> list:
     """把 tool_calls 洗成前端能直接读的形状：[{id, name, args}]。
 
     args 原样给（通常是一串 JSON 文本），解析放在前端做——这里不猜参数含义。
@@ -3530,7 +3477,7 @@ def _tool_calls_of(calls) -> list:
         seq = list(calls or [])
     except TypeError:
         return out
-    for c in seq[:8]:
+    for c in (seq if display else seq[:8]):
         if isinstance(c, dict):
             fn = c.get("function") or {}
             cid = c.get("id") or ""
@@ -3545,7 +3492,10 @@ def _tool_calls_of(calls) -> list:
             ar = getattr(fn, "arguments", "")
         if not isinstance(ar, str):
             ar = _jsonable(ar)
-        out.append({"id": str(cid)[:60], "name": str(nm)[:60], "args": ar if isinstance(ar, str) else ""})
+        if display:
+            out.append({"id": str(cid), "name": str(nm), "args": ar if ar is not None else ""})
+        else:
+            out.append({"id": str(cid)[:60], "name": str(nm)[:60], "args": ar if isinstance(ar, str) else ""})
     return out
 
 
@@ -3586,6 +3536,7 @@ def strip_note_decl(text: str) -> str:
 # 「（…）」去剥——正文里的括号是用户自己打的。
 _VIEW_HINT_RE = re.compile(
     r"（这条转发还有 \d+ 张图没发(?:，需要看就调用 view_forward)?）"
+    r"|（这组连发图片还有 \d+ 张没发(?:，需要看就调用 view_images)?）"
     r"|（另有 \d+ 张动图按设置没有发给模型）"
     r"|（引用的那条已经不在窗口里(?:，需要看就调用 view_quote)?）"
     r"|（引用的那条是转发(?:，需要看就调用 view_forward)?）"
@@ -3614,7 +3565,7 @@ def _strip_view_hint(text: str) -> str:
     if not text:
         return text
     if ("（这条转发还有" not in text and "（另有" not in text
-            and "（引用的那条" not in text):
+            and "（引用的那条" not in text and "（这组连发图片还有" not in text):
         return text
     return _VIEW_HINT_RE.sub("", text)
 
@@ -3673,6 +3624,7 @@ def view_of(msgs, limit: int = 0, bot_name: str = "", raw_sid: str = "") -> list
             tool_calls = getattr(msg, "tool_calls", None)
             tool_call_id = getattr(msg, "tool_call_id", "") or ""
         # v4.81：投影前先剥掉只给模型看的转发提示（见 _strip_view_hint）。
+        raw_source = _jsonable(content)
         content = _strip_view_hint_content(content)
         text = text_of_content(content)
         media = media_list(content, raw_sid)
@@ -3692,12 +3644,17 @@ def view_of(msgs, limit: int = 0, bot_name: str = "", raw_sid: str = "") -> list
             "text": text,
             "chars": visible_chars(text, names),
             "tools": len(tool_calls or []),
-            "tool_call_id": str(tool_call_id)[:60],
+            "tool_call_id": str(tool_call_id),
             "raw": _jsonable(content),
             "media": media,
             "name": _tool_name(msg),
-            "tc": _tool_calls_of(tool_calls),
+            "tc": _tool_calls_of(tool_calls, display=True),
         }
+        _tool_refs = _get(msg, "media_refs")
+        if isinstance(_tool_refs, list) and _tool_refs:
+            item["media_refs"] = [dict(r) for r in _tool_refs if isinstance(r, dict)]
+        if raw_source != item["raw"]:
+            item["raw_original"] = raw_source
         # 用户 m17018 图2：跳过项要按时间插回上下文原位，前端得知道每条消息的时刻。
         # 没有可信时刻的消息（None / 0 / 负数 / inf / nan）不补 ts——v3.01 的契约是
         # 「缺时间戳绝不用当前时间或请求时间顶上」，页面也就不会凭空画一个时刻。
@@ -3718,6 +3675,7 @@ def view_of(msgs, limit: int = 0, bot_name: str = "", raw_sid: str = "") -> list
                 item["text"] = text
                 item["chars"] = visible_chars(text, names)
                 item["raw"] = text
+                item["raw_original"] = raw_source
                 if _m.group(1):
                     item["at"] = _m.group(1)
             elif _DEC_NOTE_TS_HEAD.match(text):
@@ -3728,8 +3686,10 @@ def view_of(msgs, limit: int = 0, bot_name: str = "", raw_sid: str = "") -> list
                 item["text"] = _body
                 item["chars"] = visible_chars(_body, names)
                 item["at"] = _m2.group(1)
+                item["raw_original"] = raw_source
             else:
                 item["raw"] = text
+                item["raw_original"] = raw_source
                 # v4.05（用户 m12604）：正文不再带「[决策记录] HH:MM」，
                 # 时间从消息自己的 ts 取。
                 _ts = _get(msg, "ts")
@@ -3739,6 +3699,9 @@ def view_of(msgs, limit: int = 0, bot_name: str = "", raw_sid: str = "") -> list
                 except Exception:
                     pass
             item["decnote"] = True
+            timing = _get(msg, "decision_timing")
+            if isinstance(timing, dict):
+                item["decision_timing"] = dict(timing)
             item["name"] = _DEC_NOTE_NAME
             item["who"] = _DEC_NOTE_NAME
         # 工具回调（用户 m18435 第 2 条）：标题就是工具名，正文剥掉
@@ -3754,6 +3717,7 @@ def view_of(msgs, limit: int = 0, bot_name: str = "", raw_sid: str = "") -> list
             item["text"] = _body
             item["chars"] = visible_chars(_body, names)
             item["raw"] = _body
+            item["raw_original"] = raw_source
             if not item.get("at"):
                 _ts = _get(msg, "ts")
                 try:
@@ -3812,18 +3776,52 @@ _LITERAL_MEDIA = (
 # 这里只在「生成窗口/快照文本」时补一个占位，已落盘的请求文件一个字节都不动，
 # 正常消息（竖线后面有正文的）也不碰。
 _EMPTY_FORWARD_RE = re.compile(r"(?m)^(.*\[message_id:[^\]\n]*\][^\n|]*?)\s*\|\s*$")
+# 用户 m13960 图1：框架自己那版空壳写的是「| [Forward]」，正文不算空，旧的正则接不住，
+# 快照里就一直显示「内容未获取」。带 [Forward] 标记的空壳也要一起认。
+_FORWARD_SHELL_RE = re.compile(r"(?m)^(.*\[message_id:[^\]\n]*\][^\n|]*?)\s*\|\s*\[Forward\]\s*$")
+_MID_IN_HEAD_RE = re.compile(r"\[message_id:\s*([^\]\s]+)\s*\]")
 FORWARD_EMPTY_PLACEHOLDER = "[合并转发/内容未获取]"
 
 
+def _cached_forward_block(mid: str) -> str:
+    """按外层 message_id 取已经补回来的转发正文（用户 m13960 图1）。"""
+    try:
+        from ..forward_fetch import block_for_mid
+
+        return block_for_mid(mid)
+    except Exception:
+        return ""
+
+
 def _fill_empty_forward(text: str) -> str:
-    """给「只有头、正文为空」的消息行补上转发占位（用户 task-8 第 1 条）。"""
+    """给「只有头、正文为空」的消息行补上转发占位（用户 task-8 第 1 条）。
+
+    用户 m13960 图1：正文其实早按 message_id 补回来了，只是生成窗口文本时没去查，
+    快照里照旧写着「内容未获取」。这里先查缓存，查不到才写占位。
+    """
     if "[message_id:" not in text:
         return text
 
     def _sub(m):
-        return m.group(1) + " | " + FORWARD_EMPTY_PLACEHOLDER
+        head = m.group(1)
+        hit = _MID_IN_HEAD_RE.search(head)
+        if hit:
+            cached = _cached_forward_block(hit.group(1))
+            if cached:
+                return head + " | " + cached
+        return head + " | " + FORWARD_EMPTY_PLACEHOLDER
 
-    return _EMPTY_FORWARD_RE.sub(_sub, text)
+    def _shell(m):
+        head = m.group(1)
+        hit = _MID_IN_HEAD_RE.search(head)
+        if hit:
+            cached = _cached_forward_block(hit.group(1))
+            if cached:
+                return head + " | " + cached
+        return m.group(0)
+
+    text = _EMPTY_FORWARD_RE.sub(_sub, text)
+    return _FORWARD_SHELL_RE.sub(_shell, text)
 
 
 def _clean(text: str) -> str:
@@ -3934,9 +3932,6 @@ def _assistant_prefix(text: str, name: str = "", stamp: str = "") -> str:
     return (prefix + " " if prefix else "") + body
 
 
-def _strip_bot_tag(text: str) -> str:
-    """Legacy helper: strip only the unambiguous old corner-bracket header."""
-    return _OLD_TAG_RE.sub("", text, count=1) if isinstance(text, str) else text
 
 
 def _stamp_bot_tag(text: str, tag: str) -> str:
@@ -4028,78 +4023,8 @@ def shrink_timestamps(messages) -> List[Any]:
 
 
 _TIME_HEAD_RE = re.compile(r"^\s*\[(\d{1,2}:\d{2})\]")
-_MSG_TAG_HEAD_RE = re.compile(r"^\s*(<msg\b[^>]*>)\s*")
 
 
-def _first_text_of(content) -> str:
-    """取消息正文的第一段文本（多模态数组就取第一个文本段）。"""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, (list, tuple)):
-        for part in content:
-            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
-                return part["text"]
-    return ""
-
-
-def clock_of(messages) -> List[str]:
-    """每条消息的「HH:MM」：user 自己带，assistant 取前后最近一条 user 的。
-
-    与 stamp_assistant_time 同一套口径，只是这里不写回正文——决策记录要按时间
-    找它促成的哪一条 bot 回复（v3.94 用户 m08398 图3）。
-    """
-    own = []
-    for msg in messages:
-        t = ""
-        if str(_get(msg, "role") or "") == "user":
-            mm = _TIME_HEAD_RE.match(_first_text_of(_get(msg, "content")))
-            if mm:
-                t = mm.group(1)
-        own.append(t)
-    out = []
-    for i in range(len(own)):
-        if own[i]:
-            out.append(own[i])
-            continue
-        stamp = ""
-        for j in range(i - 1, -1, -1):
-            if own[j]:
-                stamp = own[j]
-                break
-        if not stamp:
-            for j in range(i + 1, len(own)):
-                if own[j]:
-                    stamp = own[j]
-                    break
-        out.append(stamp)
-    return out
-
-
-def _minute_axis(clocks) -> List[Any]:
-    """把一串「HH:MM」摊成单调的分钟数，跨零点自动接上（v3.96）。
-
-    直接拿字符串比大小，23:55 会被判成比 00:12 晚，判定不回的注记就跑到
-    整段历史最前面去了（真机踩过）。这里遇到时间往回退就当进了第二天。
-    """
-    out = []
-    prev = None
-    day = 0
-    for c in clocks:
-        txt = str(c or "")
-        if ":" not in txt:
-            out.append(None)
-            continue
-        try:
-            h, m = txt.split(":")[:2]
-            v = int(h) * 60 + int(m)
-        except Exception:
-            out.append(None)
-            continue
-        if prev is not None and v < prev:
-            day += 1440
-        prev = v
-        out.append(v + day)
-    return out
 
 
 
@@ -4404,22 +4329,6 @@ def _part_type(part):
 _IMG_HASH_NAME = re.compile(r"^(?:mdp_)?([0-9a-f]{32,40})(?:_[A-Za-z0-9]+)*\.[A-Za-z0-9]+$")
 
 
-def _img_content_key(path: str) -> str:
-    """一张图的内容键：认得出内容哈希就用哈希，认不出退回完整路径。
-
-    插件存图时文件名就是内容哈希（media_cache/<sha1>.jpg，实测 sha1(文件) 与
-    文件名一致），派生图是 mdp_<源图 sha>_s1280_95.jpg。所以同名＝同一张图，
-    可以放心合并；名字不像哈希的（用户原始文件名之类）只按完整路径算，
-    宁可不去重也不误合并（用户 m07898）。
-    """
-    rel = str(path or "").replace("\\", "/").strip()
-    if not rel:
-        return ""
-    name = rel.rsplit("/", 1)[-1]
-    if _IMG_HASH_NAME.match(name):
-        return name
-    return rel
-
 def _has_image(content) -> bool:
     if not isinstance(content, (list, tuple)):
         return False
@@ -4492,6 +4401,534 @@ def strip_old_images(messages, keep: int = 128) -> List[Any]:
             kept += 1
         if changed:
             out[i] = _with_content(out[i], parts)
+    return out
+
+
+def _strip_own_placeholders(parts):
+    """这条消息已编号附图：把正文里宿主打的 [Image attached] / [图片] 摘掉。
+
+    只动普通文字 part；ImageLabel 自己也是 text part（如〔图 #5〕/〔同图 #1〕），不能摘。
+    引用/转发/卡片段里的占位由 strip_own_image_placeholders 原样保留。
+    """
+    changed = False
+    out = []
+    for part in parts:
+        if not isinstance(part, ImageLabel) and isinstance(part, dict) and _part_type(part) == "text":
+            text = str(part.get("text") or "")
+            cleaned = strip_own_image_placeholders(text)
+            if cleaned != text:
+                part = dict(part, text=cleaned)
+                changed = True
+        out.append(part)
+    return out if changed else parts
+
+
+#: 宿主贴在表情图前的占位；表情图单独编号时随占位一起摘掉。
+_STICKER_TAIL_RE = re.compile(r"[|｜]?[ \t]*\[(?:表情|Sticker(?: attached|:[^\]\r\n]*)?)\][ \t]*$")
+
+
+def _take_sticker_placeholder(parts) -> bool:
+    """图片前是宿主的 [表情] 占位：摘掉它，并回答这张图是不是表情图。"""
+    if not parts:
+        return False
+    last = parts[-1]
+    if (not isinstance(last, dict) or isinstance(last, ImageLabel)
+            or _part_type(last) != "text"):
+        return False
+    text = str(last.get("text") or "")
+    match = _STICKER_TAIL_RE.search(text)
+    if not match:
+        return False
+    parts[-1] = dict(last, text=text[:match.start()].rstrip())
+    return True
+
+
+def _number_model_images(messages, keep, sources, originals):
+    """仅处理本次模型可见的 user 图片。先认同图，再给真正带图的位置分配名额。
+
+    不查询预计裁切或跨轮保存首图；实际窗口变化时，自然由仍可见的最早一份接替。
+    originals 由 emit 在派生前记录，避免不同动图首帧/压缩结果相同而误合并。
+    表情图（宿主在图片前写 [表情]）单独编号 [表情 #N]，普通图仍用〔图 #N〕。
+    """
+    seen = {}
+    out = list(messages)
+    sent = 0
+    images = 0
+    stickers = 0
+    for i, msg in enumerate(messages):
+        content = _get(msg, "content")
+        if _get(msg, "role") != "user" or not _has_image(content):
+            continue
+        mid = _mid_of_text(text_of_content(content))
+        notes = (sources.get(mid) or {}).get("notes", set())
+        result = []
+        labelled = False
+        skip = -1
+        for j, part in enumerate(content):
+            if j == skip:
+                continue
+            if _part_type(part) not in IMAGE_TYPES:
+                result.append(part)
+                continue
+            path = str(_get(part, "path") or "")
+            key = originals.get(id(part))
+            previous = seen.get(key) if key else None
+            after = content[j + 1] if j + 1 < len(content) else None
+            note = _get(after, "text") if _part_type(after) == "text" else ""
+            note = note if note in notes else ""
+            if previous or (keep >= 0 and sent >= keep):
+                if previous:
+                    result.append(ImageLabel(previous[0], previous[1], repeat=True,
+                                             sticker=previous[2]))
+                else:
+                    result.append(ImageLabel(0, None, omitted=True))
+                labelled = True
+                if note:
+                    skip = j + 1
+                continue
+            sent += 1
+            sticker = _take_sticker_placeholder(result)
+            if sticker:
+                stickers += 1
+                number = stickers
+            else:
+                images += 1
+                number = images
+            # 即使不能证明内容相同，也保留该图，不靠原文件名猜测。
+            anchor = (mid, path)
+            if key:
+                seen[key] = (number, anchor, sticker)
+            result.append(ImageLabel(number, anchor, note=note, sticker=sticker))
+            result.append(part)
+            labelled = True
+        if labelled:
+            result = _strip_own_placeholders(result)
+        out[i] = _with_content(msg, result)
+    return out
+
+
+#: 工具消息正文里图片占位的两种写法（框架清理前/后）。
+_TOOL_TOKEN_RE = re.compile(r"\[kira_image_ref\]|\[图片\]")
+
+
+def _label_tool_image_placeholders(messages, tool_media=None, originals=None, digest_of=None,
+                                  fallback_labels=None):
+    """工具消息里的图片占位换成〔图 #N〕：指向本轮已经编号的那张图。
+
+    commit_tool_round 在窗口的工具消息上留了 media_refs（原图引用，和正文里
+    [kira_image_ref] 占位一一对应）。请求/展示的编号定好后，把工具行里的占位
+    换成本轮编号，模型和页面上就能跟正文里同编号的图对上。找不到对应编号的
+    占位保持 [图片]。只改这一份，窗口本体不动。
+    """
+    out = list(messages or [])
+    label_of = {}
+    root = _data_root()
+
+    def image_key(path, part=None):
+        text = str(path or "")
+        digest = (originals or {}).get(id(part)) if part is not None else None
+        if not digest and text:
+            try:
+                if digest_of is not None:
+                    digest = digest_of(text) or ""
+                elif root is not None:
+                    digest = _src_digest(root / text) or ""
+            except Exception:
+                digest = ""
+        return digest or text
+
+    for msg in out:
+        content = _get(msg, "content")
+        if not isinstance(content, list):
+            continue
+        pending = ""
+        for part in content:
+            typ = _part_type(part)
+            if typ == "text":
+                text = str(_get(part, "text") or "").strip()
+                if _LABEL_TEXT_RE.fullmatch(text):
+                    pending = text
+            elif typ in IMAGE_TYPES:
+                key = image_key(_get(part, "path"), part)
+                if pending and key:
+                    label_of.setdefault(key, pending)
+                pending = ""
+            else:
+                pending = ""
+    if not label_of and not fallback_labels:
+        return out
+    for i, msg in enumerate(out):
+        if str(_get(msg, "role") or "") != "tool":
+            continue
+        content = _get(msg, "content")
+        if not isinstance(content, str):
+            continue
+        refs = _get(msg, "media_refs")
+        cid = str(_get(msg, "tool_call_id") or "")
+        if not isinstance(refs, list) or not refs:
+            refs = (tool_media or {}).get(cid) if cid else None
+        if isinstance(refs, list) and refs and _TOOL_TOKEN_RE.search(content):
+            keys = [image_key(_get(ref, "path")) if isinstance(ref, dict) else "" for ref in refs]
+            pieces = _TOOL_TOKEN_RE.split(content)
+            if len(pieces) < 2:
+                continue
+            rebuilt = [pieces[0]]
+            used = 0
+            for piece in pieces[1:]:
+                key = keys[used] if used < len(keys) else ""
+                used += 1
+                label = label_of.get(key) if key else ""
+                rebuilt.append(label or IMAGE_PLACEHOLDER)
+                rebuilt.append(piece)
+            new_text = "".join(rebuilt)
+            if new_text != content:
+                out[i] = _with_content(msg, new_text)
+            continue
+        # v4.xx 旧轮次没记下 media_refs：只有前面 view_images 的调用参数明确指向
+        # 某条连发消息时，才用那条消息最后 N 张图的编号回填「这组连发还有 N 张图」。
+        labels = (fallback_labels or {}).get(cid) if cid else None
+        if not labels or not content.startswith("这组连发还有 "):
+            continue
+        pieces = _TOOL_PLACEHOLDER_RE.split(content)
+        count = len(pieces) - 1
+        if count < 1 or len(labels) < count:
+            continue
+        use = list(labels[-count:])
+        rebuilt = [pieces[0]]
+        for k, piece in enumerate(pieces[1:]):
+            rebuilt.append(use[k])
+            rebuilt.append(piece)
+        new_text = "".join(rebuilt)
+        if new_text != content:
+            out[i] = _with_content(msg, new_text)
+    return out
+
+
+_DISPLAY_MEDIA_TAG_RE = re.compile(r"\[(?:Image attached|图片)\](?:\r?\n)?")
+_TOOL_PLACEHOLDER_RE = re.compile(r"\[(?:图片|Image attached)\]")
+
+
+def _strip_display_media_tags(text: str) -> str:
+    """去掉正文自己的图片占位；引用/转发/卡片段里的原样保留。"""
+    s = str(text or "")
+    if "[" not in s:
+        return s
+    spans = _protected_quote_spans(s)
+    if not spans:
+        return _DISPLAY_MEDIA_TAG_RE.sub("", s)
+    pieces, pos = [], 0
+    for start, end in spans:
+        pieces.append(_DISPLAY_MEDIA_TAG_RE.sub("", s[pos:start]))
+        pieces.append(s[start:end])
+        pos = end
+    pieces.append(_DISPLAY_MEDIA_TAG_RE.sub("", s[pos:]))
+    return "".join(pieces)
+
+
+def _request_image_orders(messages, digest_of) -> dict:
+    """只取请求里能逐张核实的图片顺序。图号只在那一轮内用来找回同图。"""
+    by_number, orders = {}, {}
+    for msg in messages or []:
+        parts = _get(msg, "content")
+        if _get(msg, "role") != "user" or not isinstance(parts, list):
+            continue
+        order = []
+        for i, part in enumerate(parts):
+            if _part_type(part) != "text":
+                continue
+            label = str(_get(part, "text") or "").strip()
+            match = _LABEL_TEXT_RE.fullmatch(label)
+            if not match:
+                continue
+            number = match.group(1)
+            if label.startswith("〔图 "):
+                image = parts[i + 1] if i + 1 < len(parts) else None
+                path = _get(image, "path") if _part_type(image) in IMAGE_TYPES else ""
+                by_number[number] = digest_of(path)
+            order.append(by_number.get(number, ""))
+        if len(order) > 1 and all(order):
+            mid = _mid_of_text(text_of_content(parts))
+            if mid:
+                orders[mid] = order if mid not in orders else None
+    return orders
+
+
+def _live_image_orders(log, sid, digest_of):
+    """原文页反复刷新时只记最近一次的顺序，不保留快照正文或图片。"""
+    sig = log.records_sig(sid)
+    cached = getattr(log, "_display_image_orders", None)
+    if cached and cached[:2] == (sid, sig):
+        return cached[2]
+    last = log.last_snapshot(sid) or {}
+    orders = _request_image_orders(last.get("messages"), digest_of)
+    log._display_image_orders = (sid, sig, orders)
+    return orders
+
+
+def _ordered_row_media(row, request_order=None, digest_of=None) -> list:
+    """只重排本行已有的图；不从其他请求搬图、正文或编号。"""
+    media = row.get("media") if isinstance(row, dict) else None
+    media = [m for m in (media or []) if isinstance(m, dict) and m.get("path")]
+    if request_order and len(request_order) == len(media):
+        matched = {digest_of(m["path"]): m for m in media}
+        if len(matched) == len(media) and set(matched) == set(request_order):
+            return [matched[key] for key in request_order]
+    display = row.get("display") if isinstance(row, dict) else None
+    if not media or not isinstance(display, dict):
+        return media
+    mime_of = {str(m.get("path")): str(m.get("mime") or m.get("mime_type") or "")
+               for m in media}
+    for key in ("orig_media", "own_media"):
+        cand = display.get(key)
+        if not isinstance(cand, list) or len(cand) != len(media):
+            continue
+        ordered = []
+        for item in cand:
+            if not isinstance(item, dict) or not item.get("path"):
+                break
+            path = str(item.get("path"))
+            ordered.append({"path": path,
+                            "mime": str(item.get("mime") or mime_of.get(path) or "")})
+        if len(ordered) == len(media):
+            return ordered
+    return media
+
+
+def _display_media_parts(text: str, ordered_media) -> list:
+    """把「字符串正文 + media 列表」展开成与请求同形的部件列表。"""
+    parts = [{"type": "text", "text": _strip_display_media_tags(text)}]
+    for item in ordered_media or []:
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        parts.append({"type": "kira_image_ref", "path": path,
+                      "mime_type": str(item.get("mime") or item.get("mime_type") or "")})
+    return parts if len(parts) > 1 else []
+
+
+def _fill_missing_display_images(parts, row, digest_of, seen):
+    """只给孤立的非重复图号补图；已配对、无图或数量不符时不猜。"""
+    missing = {}
+    for i, part in enumerate(parts):
+        if _part_type(part) != "text":
+            continue
+        label = str(_get(part, "text") or "").strip()
+        match = _LABEL_TEXT_RE.fullmatch(label)
+        if not match or not label.startswith("〔图 "):
+            continue
+        if i + 1 == len(parts) or _part_type(parts[i + 1]) not in IMAGE_TYPES:
+            missing[i] = int(match.group(1))
+    if not missing:
+        return parts
+
+    # 快照与展示缓存可能用不同路径指向同一张图。
+    present = {digest_of(path) or path for p in parts if _part_type(p) in IMAGE_TYPES
+               if (path := _get(p, "path"))}
+    available = {}
+    for ref in _ordered_row_media(row):
+        key = digest_of(ref["path"]) or ref["path"]
+        if key not in present:
+            available.setdefault(key, ref)
+    if len(available) != len(missing):
+        return parts
+
+    result = []
+    refs = iter(available.values())
+    for i, part in enumerate(parts):
+        result.append(part)
+        if i in missing:
+            ref = next(refs)
+            result.append({"type": "kira_image_ref", "path": ref["path"],
+                           "mime_type": ref.get("mime") or ref.get("mime_type") or ""})
+            key = digest_of(ref["path"])
+            if key:
+                seen.setdefault(key, missing[i])
+    return result
+
+
+def project_display_rows(items, *, request_log=None, sid="", window=None):
+    """实时窗/快照原文模式共用：给每条消息算一份「请求里会看到的样子」。
+
+    只读、只影响页面显示，不改窗口状态与请求：按请求的编号口径给用户图片编号
+    （接着前文最大号，同图同号；已带编号的快照沿用原编号），正文去掉本条的
+    图片占位（[Image attached] / [图片]），工具消息的图片占位换成同一套编号。
+    字符串正文＋media 列表的行与列表行按同一顺序编号，实时窗与快照结果一致。
+    改到的行挂上 raw_original（有图时保留编号文字＋图片部件，前端按与快照相同
+    的 rawParts 渲染；纯文本行仍是字符串），没改到的原样返回。
+    """
+    rows = list(items or [])
+    if not rows:
+        return rows
+    if window is not None and request_log is not None and sid:
+        from .record_view import live_rows
+        try:
+            actual = live_rows(rows, request_log, sid, window)
+            if actual is not None:
+                return actual
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            logger.debug("[multi-decision] 缺少可核对的请求原文", exc_info=True)
+        return rows
+    root = _data_root()
+    digest_memo = {}
+
+    def digest_of(path):
+        rel = str(path or "")
+        if not rel:
+            return ""
+        if rel in digest_memo:
+            return digest_memo[rel]
+        digest = ""
+        if root is not None:
+            try:
+                digest = _src_digest(root / rel) or ""
+            except Exception:
+                digest = ""
+        digest_memo[rel] = digest
+        return digest
+
+    orders = {}
+    if request_log is not None and sid and any(
+        isinstance(r, dict) and r.get("role") == "user" and isinstance(r.get("raw"), str)
+        and len(r.get("media") or []) > 1 for r in rows
+    ):
+        # 目录扫描顺序未必是请求顺序；读取失败也不能让整个实时窗打不开。
+        try:
+            orders = _live_image_orders(request_log, sid, digest_of)
+        except (OSError, ValueError, TypeError, AttributeError):
+            logger.debug("[multi-decision] 实时窗缺少可核对的多图顺序", exc_info=True)
+    next_num = 0
+    seen = {}
+    labels_by_mid = {}
+    tc_message_by_cid = {}
+    msgs = []
+    for row in rows:
+        if not isinstance(row, dict):
+            msgs.append({"role": "", "content": row})
+            continue
+        role = str(row.get("role") or "").strip().lower()
+        raw = row.get("raw")
+        content = raw
+        if isinstance(raw, list):
+            content = [dict(p) if isinstance(p, dict) else p for p in raw]
+        elif isinstance(raw, str) and role == "user":
+            ordered_media = _ordered_row_media(row, orders.get(_mid_of_text(raw)), digest_of)
+            if ordered_media:
+                parts = _display_media_parts(raw, ordered_media)
+                if parts:
+                    content = parts
+        if role == "user" and isinstance(content, list):
+            has_img = any(isinstance(p, dict) and _part_type(p) in IMAGE_TYPES
+                          for p in content)
+            has_label = any(
+                isinstance(p, dict) and _part_type(p) == "text"
+                and _LABEL_TEXT_RE.fullmatch(str(p.get("text") or "").strip())
+                for p in content)
+            if has_img or has_label:
+                new_parts = []
+                pending_label = ""
+                for part in content:
+                    if not isinstance(part, dict):
+                        new_parts.append(part)
+                        continue
+                    typ = _part_type(part)
+                    if typ == "text":
+                        txt = str(part.get("text") or "")
+                        cleaned = _strip_display_media_tags(txt)
+                        if cleaned != txt:
+                            part = dict(part, text=cleaned)
+                        stripped = cleaned.strip()
+                        pending_label = stripped if _LABEL_TEXT_RE.fullmatch(stripped) else ""
+                        if pending_label:
+                            hit = re.search(r"#(\d+)", pending_label)
+                            if hit and int(hit.group(1)) > next_num:
+                                next_num = int(hit.group(1))
+                        new_parts.append(part)
+                        continue
+                    if typ in IMAGE_TYPES:
+                        key = digest_of(_get(part, "path"))
+                        if pending_label:
+                            label = pending_label
+                            pending_label = ""
+                            hit = re.search(r"#(\d+)", label)
+                            if hit:
+                                num = int(hit.group(1))
+                                if key:
+                                    seen[key] = num
+                                if num > next_num:
+                                    next_num = num
+                            new_parts.append(part)
+                            continue
+                        if key and key in seen:
+                            new_parts.append({"type": "text",
+                                              "text": "〔同图 #%d〕" % seen[key]})
+                            continue
+                        next_num += 1
+                        if key:
+                            seen[key] = next_num
+                        new_parts.append({"type": "text",
+                                          "text": "〔图 #%d〕" % next_num})
+                        new_parts.append(part)
+                        continue
+                    pending_label = ""
+                    new_parts.append(part)
+                content = _fill_missing_display_images(new_parts, row, digest_of, seen)
+                row_labels = []
+                for p in content:
+                    if isinstance(p, dict) and _part_type(p) == "text":
+                        txt = str(p.get("text") or "").strip()
+                        if _LABEL_TEXT_RE.fullmatch(txt):
+                            row_labels.append(txt)
+                if row_labels:
+                    joined = "".join(str(p.get("text") or "") for p in new_parts
+                                     if isinstance(p, dict) and _part_type(p) == "text")
+                    mt = re.search(r"\[message_id:\s*([^\]]+)\]", joined)
+                    if mt:
+                        labels_by_mid.setdefault(mt.group(1).strip(), row_labels)
+        elif isinstance(content, str):
+            for hit in _LABEL_TEXT_RE.finditer(content):
+                num = int(re.search(r"#(\d+)", hit.group(0)).group(1))
+                if num > next_num:
+                    next_num = num
+        if role == "assistant":
+            tcs = row.get("tc")
+            if isinstance(tcs, list):
+                for call in tcs:
+                    if not isinstance(call, dict):
+                        continue
+                    if str(call.get("name") or "") != "view_images":
+                        continue
+                    args = call.get("args")
+                    mid = ""
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args)
+                        except Exception:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            mid = str(parsed.get("message_id") or "")
+                    elif isinstance(args, dict):
+                        mid = str(args.get("message_id") or "")
+                    cid = str(call.get("id") or "")
+                    if cid and mid:
+                        tc_message_by_cid[cid] = mid
+        msgs.append({"role": role, "content": content,
+                     "media_refs": row.get("media_refs"),
+                     "tool_call_id": row.get("tool_call_id")})
+    fallback_labels = {cid: labels_by_mid[mid] for cid, mid in tc_message_by_cid.items()
+                       if mid in labels_by_mid}
+    msgs = _label_tool_image_placeholders(msgs, None, None, digest_of, fallback_labels)
+    out = []
+    for row, num in zip(rows, msgs):
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        content = _get(num, "content")
+        if content == row.get("raw"):
+            out.append(row)
+            continue
+        new_row = dict(row)
+        new_row["raw_original"] = content if isinstance(content, list) else str(content or "")
+        out.append(new_row)
     return out
 
 
@@ -4591,14 +5028,12 @@ _DERIVE_PIXEL_MAX = 6_000_000
 #: 586×10228 的长截图只有 599 万像素，过了像素闸却过不了这一关，一张图能让整轮
 #: 回复失败、决策退回纯文字。留一点余量取 8000。
 _DERIVE_EDGE_MAX = 8000
-_DERIVE_KEEP_MAX = 600
+#: 用户 m20932：派生缓存总量硬上限 1500；群聊 / 私聊各自上限另算。
+_DERIVE_KEEP_MAX = 1500
 _DERIVE_SHA_CACHE: dict = {}
 _DERIVE_MEMO: dict = {}
 #: 自动档的去重结果按 (内容 sha1, 帧数) 缓存，同一张动图别每次请求都重扫一遍。
 _DERIVE_KEYS_CACHE: dict = {}
-# v4.45（用户 m22611）：历史里的动图怎么发给模型，三档互斥——九帧拼图（默认）/ 原图 /
-# 只读首帧；三个都不开就是 skip：这张图不发，正文里只留 [图片]。
-_GIF_MODES = ("grid", "original", "first", "skip")
 
 
 def _gif_opts_of(opts) -> tuple:
@@ -4737,9 +5172,6 @@ def _key_frames_scored(im, frames: int) -> list:
     return keys
 
 
-def _key_frames(im, frames: int) -> list:
-    """只要下标的那一版（测试和别处用）。"""
-    return [i for i, _ in _key_frames_scored(im, frames)]
 
 
 def _pick_scale(sigs) -> float:
@@ -5103,17 +5535,6 @@ def _thin_similar(im, idxs) -> list:
     return keep
 
 
-def _auto_frame_plan(im, frames: int) -> tuple:
-    """自动档：先去重拿关键帧，再决定拼几格（用户 m13967）。
-
-    关键帧不超过 25 个就全用上（有几个拼几格）；超过 25 个就按变化量丢到 25 个，
-    首尾保留。返回 (去重后的关键帧数, 要拼的下标)。
-    """
-    keys = _key_frames_scored(im, frames)
-    n = len(keys)
-    kidx = [i for i, _ in keys]
-    sigs = _frame_sigs(im, kidx)
-    return n, _pick_frames(keys, min(n, _DERIVE_AUTO_MAX), sigs, _frame_sharp(im, kidx))
 
 
 def _grid_cols(k: int) -> int:
@@ -5271,20 +5692,30 @@ def _shrink_pixels(im, max_px: int, max_edge: int = 0) -> bytes:
     return buf.getvalue()
 
 
-def _prune_derived(root: Path) -> None:
-    """衍生图只留最近 _DERIVE_KEEP_MAX 份，删最老的（删了下轮还会照原样重算）。"""
+def _prune_derived(root: Path) -> int:
+    """衍生图总量只留最近 _DERIVE_KEEP_MAX 份，删最老的（删了下轮还会照原样重算）。"""
     try:
         files = [f for f in root.glob("mdp_*.jpg") if f.is_file()]
     except OSError:
-        return
+        return 0
     if len(files) <= _DERIVE_KEEP_MAX:
-        return
-    files.sort(key=lambda f: f.stat().st_mtime if f.exists() else 0.0)
+        return 0
+
+    def _mtime(f):
+        try:
+            return f.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    files.sort(key=_mtime)
+    removed = 0
     for f in files[: len(files) - _DERIVE_KEEP_MAX]:
         try:
             f.unlink()
+            removed += 1
         except OSError:
             pass
+    return removed
 
 
 def _valid_derived_file(target: Path, source_size=None) -> bool:
@@ -5737,9 +6168,6 @@ def forward_refs_plan(text: str, mid: str, raw_sid: str = "") -> tuple:
     return refs[:_FORWARD_IMAGE_PREVIEW], dropped, mode
 
 
-def forward_refs_for(text: str, mid: str, raw_sid: str = "") -> list:
-    """这条消息是转发时，按策略取要挂进请求的图。"""
-    return forward_refs_plan(text, mid, raw_sid)[0]
 
 
 def forward_model_refs(raw_sid: str, mid: str, refs, gif_mode: str = "grid",
@@ -5796,7 +6224,8 @@ def forward_model_refs(raw_sid: str, mid: str, refs, gif_mode: str = "grid",
 
 def attach_window_images(messages, raw_sid: str, keep: int = 128,
                          gif_mode: str = "grid", media_map=None, sources=None,
-                         gif_opts=None) -> List[Any]:
+                         gif_opts=None, *, dedup_identical: bool = False,
+                         image_caps=None, tool_media=None) -> List[Any]:
     """统一模型媒体投影：首次 owned 原图固定，按模式派生，最后统一限图。
 
     sources 是会话内按 message_id 留的固定源与成功投影（含相邻说明），绝不写回窗口/页面。
@@ -5808,8 +6237,15 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
         bulk = _media_bulk([_get(m, "content") for m in out], raw_sid) if raw_sid else {}
     except Exception:
         bulk = {}
+    originals = {}
     for i, msg in enumerate(out):
         content = _get(msg, "content")
+        # 二次组装（如摘要回写）从当前请求的固定源重投，绝不把程序标签当用户原话。
+        if isinstance(content, list) and any(isinstance(p, ImageLabel) for p in content):
+            content = [p for p in content if not isinstance(p, ImageLabel) or p.repeat or not p.anchor]
+            content = [{"type": "text", "text": IMAGE_PLACEHOLDER} if isinstance(p, ImageLabel) else p
+                       for p in content]
+            msg = out[i] = _with_content(msg, content)
         text = text_of_content(content)
         mid = _mid_of_text(text)
         if not mid:
@@ -5832,7 +6268,7 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
                 if not isinstance(candidate, dict):
                     continue
                 path = str(candidate.get("path") or "")
-                if not path or path in seen:
+                if not path or (path in seen and len(candidates) > direct_image_slots(text)):
                     continue
                 seen.add(path)
                 pinned = _pin_model_refs([candidate], text, raw_sid)
@@ -5857,16 +6293,30 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
             else:
                 out[i] = _apply_derived([msg], gif_mode, gif_opts)[0]
             continue
-        # 来源路径可能是同张图片的原件/缓存别名，固定后才知道它们是同一份内容。
-        # 对最终 owned 路径去重，也修复热重载前已经认领出重复 refs 的记录；
-        # 范围仅限这一个 message_id，其他消息再次发同图仍各自保留。
-        refs, seen_refs = [], set()
-        for ref in record["refs"]:
-            path = str(ref.get("path") or "")
-            if path and path not in seen_refs:
-                seen_refs.add(path)
-                refs.append(ref)
+        # 原件和缓存别名合并，但正文明确有多个发图位置时必须保留重复的位置。
+        # 只查当前消息，不按内容跨消息折叠；后者在真正的模型出口完成。
+        all_refs = record["refs"]
+        slots = direct_image_slots(text)
+        if len(all_refs) <= slots:
+            refs = all_refs
+        else:
+            refs, seen_refs = [], set()
+            for ref in all_refs:
+                path = str(ref.get("path") or "")
+                if path and path not in seen_refs:
+                    seen_refs.add(path)
+                    refs.append(ref)
         record["refs"] = refs
+        # 连发图片折叠：只给这次请求少挂几张，固定源记录仍保留全量，页面/后续轮不受影响。
+        if image_caps:
+            cap = image_caps.get(mid)
+            if cap is not None:
+                try:
+                    cap = max(0, int(cap))
+                except (TypeError, ValueError):
+                    cap = None
+            if cap is not None and len(refs) > cap:
+                refs = refs[:cap]
         notes = record.setdefault("notes", set())
         parts = list(content) if isinstance(content, list) else [{"type": "text", "text": text}]
         prepared, used = [], 0
@@ -5907,6 +6357,20 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
             for p in derived:
                 if isinstance(p, dict) and _part_type(p) == "text" and p.get("text"):
                     notes.add(str(p["text"]))
+            if dedup_identical and keep != 0 and derived:
+                # 按已固定的原件认图；不能拿派生图的外观或不可信的原始文件名当证据。
+                digests = record.setdefault("source_digests", {})
+                digest = digests.get(key[0])
+                if not digest and key[0].startswith(_MEDIA_ROOT + "/"):
+                    root = _data_root()
+                    if root is not None:
+                        digest = _src_digest(root / key[0])
+                        if digest:
+                            digests[key[0]] = digest
+                if digest:
+                    for p in derived:
+                        if _part_type(p) in IMAGE_TYPES:
+                            originals[id(p)] = digest
             prepared.extend(derived)
 
         for j, part in enumerate(parts):
@@ -5922,8 +6386,23 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
                     emit(refs[used])
                     used += 1
                 continue
-            if not is_note:
-                prepared.append(part)
+            if is_note:
+                continue
+            if (dedup_identical and keep != 0 and typ == "text"
+                    and not isinstance(part, ImageLabel)):
+                pieces = split_own_image_placeholders(note, len(refs) - used)
+                if pieces != [note]:
+                    # 图和编号原位插在占位处：正文 →〔图 #N〕→ 图片 → 后续正文；
+                    # 超出已附张数的占位就地换成未附说明，不再堆到整段末尾。
+                    for piece in pieces:
+                        if piece is None:
+                            if used < len(refs):
+                                emit(refs[used])
+                                used += 1
+                        elif piece:
+                            prepared.append(dict(part, text=piece))
+                    continue
+            prepared.append(part)
         for ref in refs[used:]:
             emit(ref)
         out[i] = _with_content(msg, prepared)
@@ -5931,6 +6410,9 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
     # assistant 里的图上游不收（400 Image in assistant message is not supported），
     # 先换成占位再限图，别让它们占掉 keep 的额度（用户 m20823）。
     out = strip_assistant_images(out)
+    if dedup_identical and keep != 0:
+        return _label_tool_image_placeholders(
+            _number_model_images(out, keep, sources, originals), tool_media, originals)
     limited = strip_old_images(out, keep)
     for i, (before, after) in enumerate(zip(out, limited)):
         original = _get(before, "content")
@@ -5952,7 +6434,7 @@ def attach_window_images(messages, raw_sid: str, keep: int = 128,
                     drop.add(j + 1)
         if drop:
             limited[i] = _with_content(after, [p for j, p in enumerate(content) if j not in drop])
-    return limited
+    return _label_tool_image_placeholders(limited, tool_media, originals)
 
 
 def strip_observe(messages) -> List[Any]:
@@ -5980,18 +6462,49 @@ def strip_observe(messages) -> List[Any]:
     return out
 
 
+def clean_decision_timing(timing) -> dict:
+    """只保留合法的防抖/请求/回复秒数，供实时窗口、记录与快照共用。"""
+    out = {}
+    if not isinstance(timing, dict):
+        return out
+    for key in ("debounce", "request", "reply"):
+        value = timing.get(key)
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            out[key] = round(float(value), 3)
+    return out
+
+
+def decision_timing_fields(rec: dict) -> dict:
+    """一次决策本身的实时计时（防抖 + 请求），回复耗时由回复阶段再补。"""
+    if not isinstance(rec, dict):
+        return {}
+    raw = {}
+    if rec.get("debounce") is not None:
+        raw["debounce"] = rec.get("debounce")
+    request = rec.get("request_elapsed", rec.get("elapsed"))
+    if request is not None:
+        raw["request"] = request
+    return clean_decision_timing(raw)
+
+
 class WindowManager:
-    def __init__(self, plugin, window_log=None, summaries=None):
+    def __init__(self, plugin, window_log=None):
         self.plugin = plugin
         self.log = window_log
-        self.summaries = summaries
         self._states: dict[str, WindowState] = {}
+        self._decision_views = {}
+        self._checked_decisions = {}
+        self._reply_views = {}
+        # 连发图片折叠登记：本轮被折叠的消息 → 还没发给模型的图，供 view_images 工具取回。
+        # 落盘在 plugin_data 下，热重载/重启后仍能认回被折叠的图；旧文件没有也按空登记。
+        self._burst_plans: dict[str, dict] = self._load_burst_plans()
         # 归一 sid → 框架原始 sid（带人格前缀）。图片按 message_id 反查要用它
         self._raw_sids: dict[str, str] = {}
         self._llm_warned = False
         # 仅保留首次提及的mid→bool，接住collect清pending到commit的短间隙。
         # 不持有正文/媒体；每会话4096个mid、最多128个会话，清窗/退出即清。
         self._mention_results: dict[str, dict[str, bool]] = {}
+
         # 热重载后把上一次实例留下的窗口接回来（同一个进程才有）
         self._keep = _keep()
         # 模型专用原图身份随进程保活；不混进原始窗口/页面/私聊存档。
@@ -6015,8 +6528,7 @@ class WindowManager:
                     eff("media_cache_max_mb", sid),
                 )
             )
-            # 用户 m24364：其他图片也按群聊 / 私聊各自的有效上限裁。
-            set_other_media_limit(lambda sid: eff("media_other_limit", sid))
+            # 用户 m17864：不再按张数上限裁其他缓存，只按各会话的有效保留天数清。
             # 用户 m24990：其他图片的保留天数也按会话取。
             set_other_media_keep_days(lambda sid: eff("media_other_keep_days", sid))
         self._restore()
@@ -6028,6 +6540,10 @@ class WindowManager:
         # 私聊窗口另有落盘存档：进程真重启、热重载都接得回来（用户 m06348 第 6 条）
         self._dm_saved_at = 0.0
         self._restore_dm()
+        try:
+            self.prune_derived_by_age()
+        except Exception:
+            logger.debug("[multi-decision] 启动清理派生图失败（已忽略）", exc_info=True)
 
     # ------------------------------------------------------------------ 状态
 
@@ -6065,6 +6581,8 @@ class WindowManager:
         # 恢复出来的老窗口里可能还留着「一条 assistant 塞了好几段 <msg>」的形态
         # （v2.57 才开始拆）。热重载之后顺手拆开，不用等下一轮 collect。
         self.migrate_splits()
+        # 用户 m02518 图2：已经钉住的那条孤立 bot 回复也顺手摘掉，重载后立即生效。
+        self.heal_orphan_head()
         return n
 
     def migrate_splits(self) -> int:
@@ -6088,6 +6606,29 @@ class WindowManager:
                 n += 1
         return n
 
+    def heal_orphan_head(self) -> int:
+        """把钉在窗口最上面、前面没有提问的那条 bot 回复摘掉，返回动了几个会话。
+
+        用户 m02518 图2：裁切只剩一条 assistant 时（提问早被裁走、正文也进过摘要），
+        它就成了窗口的第一条，后面新消息全排在它下面，好几轮都下不去。
+        _trim_apply 已经改成遇到这种情况连它一起裁；这里收拾已经钉住的旧窗口，
+        热重载之后立即生效，不用等下一轮 collect 或下一次裁切。
+        """
+        n = 0
+        for st in list(self._states.values()):
+            try:
+                while len(st.messages) > 1:
+                    head = st.messages[0]
+                    role = head.get("role") if isinstance(head, dict) else getattr(head, "role", "")
+                    if str(role or "") != "assistant":
+                        break
+                    st.messages.pop(0)
+                    n += 1
+            except Exception as exc:  # pragma: no cover - 坏数据别拖垮恢复
+                logger.warning("窗口首条清理失败 %s: %s", getattr(st, "sid", "?"), exc)
+        if n:
+            logger.info("[multi-decision] 窗口首条清理：摘掉 %d 条孤立的 bot 回复", n)
+        return n
     # ------------------------------------------------------------ 私聊存档
 
     def _dm_snapshot(self) -> dict:
@@ -6353,16 +6894,6 @@ class WindowManager:
             return len(st.pending)
         return n
 
-    def snapshot_info(self, sid: str) -> dict:
-        st = self._states.get(sid)
-        if st is None:
-            return {"sid": sid, "size": 0, "counted": 0}
-        info = st.snapshot()
-        # 真实消息条数：一条 user 里可能装着十几条群消息，页面上要能看出差别
-        info["counted"] = count_messages(st.messages)
-        info["pending_counted"] = self.pending_counted(sid)
-        info["counted_total"] = info["counted"] + info["pending_counted"]
-        return info
 
     def list_states(self) -> list:
         """所有窗口的概况，给「请求上下文」页列会话用。"""
@@ -6412,22 +6943,10 @@ class WindowManager:
         msgs = shrink_timestamps(msgs)
         msgs = self._prefix_assistant(msgs, sid)
         msgs = stamp_assistant_time(msgs)
-        out = []
-        summary = self._summary_head(sid)
-        if summary is not None:
-            # 摘要也是真正发出去的一条消息，展示时按同样顺序排在最前面
-            text = self.summary_text(sid)
-            out.append({
-                "role": "summary",
-                "text": text,
-                "chars": visible_chars(text),
-                "tools": 0,
-                "tool_call_id": "",
-            })
         view = view_of(msgs, limit, bot_name=self._bot_name(sid),
                        raw_sid=self._raw_sids.get(sid) or "")
         # v4.03（用户 m11947）：注记在 msgs 里，view_of 已经按 decnote 画好，直接返回。
-        return out + view
+        return view
 
     def rename_sender(self, sid: str, uid: str, name: str) -> int:
         """把窗口里这个人的昵称补上（用户 m19461 第 5 条）。
@@ -6486,10 +7005,17 @@ class WindowManager:
             "reply": bool(rec.get("reply")),
             "reason": str(rec.get("reason") or "")[:400],
             "say": str(rec.get("say") or "")[:400],
+            **({"sticker_status": rec["sticker_status"]} if rec.get("sticker_status") else {}),
             "model": str(rec.get("model") or ""),
             "failed": bool(rec.get("failed")),
             "committed": False,
+            # Keep the old projection bit for consumers; distinguish new records by kind.
+            "smart_trim_forced": rec.get("smart_trim_forced") is True,
         }
+        # Keep display measurements on the note, never in the model-facing text.
+        timing = decision_timing_fields(rec)
+        if timing:
+            item["decision_timing"] = timing
         st.decisions.append(item)
         if len(st.decisions) > DECISION_KEEP:
             del st.decisions[:len(st.decisions) - DECISION_KEEP]
@@ -6615,6 +7141,7 @@ class WindowManager:
             "content": body,
             "dec": True,
             "ts": float(d.get("ts") or 0),
+            **({"decision_timing": d["decision_timing"]} if d.get("decision_timing") else {}),
         }
 
     def _backfill_note_ts(self, st) -> int:
@@ -6695,6 +7222,7 @@ class WindowManager:
             body = "判定要回" if d.get("reply") else "判定不回"
         else:
             body = "建议回复" if d.get("reply") else "建议不回"
+            body = {"sent": "决策已发表情", "failed": "表情发送失败", "unknown": "表情未确认"}.get(d.get("sticker_status"), body)
         why = str(d.get("reason") or "").strip()
         if why:
             body += "（" + why[:200] + "）"
@@ -6704,10 +7232,6 @@ class WindowManager:
             body += "；这次决策没跑通，按兜底放行"
         return body
 
-    def _decision_line(self, d: dict) -> str:
-        """真正进上下文的那一行：模型得一眼看出这是决策，所以带前缀和时间。"""
-        stamp = self._decision_clock(d)
-        return "[决策记录] " + (stamp + " " if stamp else "") + self._decision_body(d)
 
     def push_pending(self, sid: str, sender: str, name: str, text: str,
                      media: str = "", ts: float = 0.0, raw: str = "",
@@ -6773,7 +7297,8 @@ class WindowManager:
     def push_skipped(self, sid: str, sender: str, name: str, text: str,
                      media: str = "", ts: float = 0.0, raw: str = "",
                      files=None, reason: str = "file",
-                     mid: str = "", after_mid: str = "") -> dict:
+                     mid: str = "", after_mid: str = "", *, source: str = "入站消息",
+                     full_at: int | None = None) -> dict:
         """记一条「没进上下文」的消息，页面单独一组显示（用户 m5411）。
 
         只给界面看：不进窗口、不进待发、不参与裁切和条数统计。
@@ -6786,40 +7311,49 @@ class WindowManager:
         """
         st = self.state(sid)
         mid = str(mid or "").strip() or self._bl_mid_of(raw)
+        if mid == "system_message":
+            mid = ""  # Synthetic notices all share this host ID.
         raw_key = str(raw or "").strip()
-        for old in st.skipped:
+        for old in reversed(st.skipped):
             if not isinstance(old, dict):
                 continue
             if mid and str(old.get("mid") or "") == mid:
                 return old
-            if not mid and raw_key and str(old.get("raw") or "") == raw_key:
+            if (not mid and raw_key and str(old.get("raw") or "").strip() == raw_key
+                    and (source in {"宿主历史", "宿主通知"} or (ts and old.get("ts") == ts))):
                 return old
+        if full_at is None:
+            full_at = len(expand_packed_messages(st.messages)) + len(st.pending)
+            after_mid = after_mid or self._last_mid(st)
         item = {
             "ts": float(ts or time.time()),
             "sender": str(sender or ""),
             "name": str(name or ""),
-            "text": str(text or "").strip(),
-            "raw": self.normalize_mentions(sid, str(raw or "")),
+            "text": str(text or ""),
+            "raw": str(raw or ""),
+            "source": source,
+            "full_at": full_at,
             "media_kind": str(media or ""),
             "files": [dict(f) for f in (files or []) if isinstance(f, dict)],
             "reason": str(reason or "file"),
             "mid": mid,
             "after_mid": str(after_mid or "").strip(),
         }
-        st.skipped.append(item)
-        if len(st.skipped) > 20:
-            del st.skipped[:len(st.skipped) - 20]
+        self._append_skipped(st, item)
         return item
 
+    # A stream containing only exclusions cannot trigger a message-count trim.
+    # Keep the same emergency bound as the window's recent message identities.
+    _SKIP_LIMIT = 4096
+
+    @classmethod
+    def _append_skipped(cls, st, item):
+        st.skipped.append(item)
+        if len(st.skipped) > cls._SKIP_LIMIT:
+            del st.skipped[:-cls._SKIP_LIMIT]
+
     def skipped_of(self, sid: str) -> list:
-        st = self._states.get(sid)
-        if st is None:
-            return []
-        # 用户 m32048 第 4 条：被拉黑挡在请求之外的消息也算「没进上下文」，
-        # 快照里它们整条不在，补一条虚线卡才查得到当时收到了什么。
-        rows = list(st.skipped)
-        rows.extend(self.blacklist_skip_rows(sid))
-        return rows
+        return self._exclusion_rows(sid, include_saved=True)
 
     def _last_mid(self, st, include_pending: bool = True) -> str:
         """窗口 / 待发里最后一条消息的 message_id（虚线卡按它定位，用户 m32048）。"""
@@ -6860,13 +7394,10 @@ class WindowManager:
         out = []
         prev_mid = str(anchor_mid or "").strip()
         for m in msgs or []:
-            if not isinstance(m, dict) or str(m.get("role") or "") != "user":
+            content = _get(m, "content")
+            if _get(m, "role") != "user" or not is_file_only_message(content):
                 out.append(m)
-                continue
-            content = m.get("content")
-            if not is_file_only_message(content):
-                out.append(m)
-                mid = self._bl_mid_of(content)
+                mid = self._any_mid_of(content)
                 if mid:
                     prev_mid = mid
                 continue
@@ -6880,11 +7411,35 @@ class WindowManager:
                 "",
                 raw_line_ts(content),
                 raw,
-                reason="file",
+                files=_get(m, "files"), reason="file",
                 mid=self._bl_mid_of(content),
                 after_mid=prev_mid,
+                source="宿主历史",
+                full_at=len(out),
             )
         return out
+
+    def _remember_notice_shells(self, sid, history, *, seed=False):
+        """Observe only the trusted portion of host history, never re-import it."""
+        st = self.state(sid)
+        positions = {self._any_mid_of(_get(m, "content")): i + 1
+                     for i, m in enumerate(expand_packed_messages(st.messages))}
+        positions.update({row["mid"]: row["full_at"] for row in st.skipped
+                          if isinstance(row, dict) and row.get("mid") and "full_at" in row})
+        cursor = 0 if seed else None
+        for msg in history:
+            content = _get(msg, "content")
+            if not is_notice_shell(msg):
+                mid = self._any_mid_of(content)
+                if mid:
+                    cursor = positions.get(mid)
+                elif cursor is not None:
+                    cursor += 1
+                continue
+            if cursor is not None:
+                raw = text_of_content(content)
+                self.push_skipped(sid, "", "", "", raw=raw, ts=notice_shell_ts(raw),
+                                  reason="notice", source="宿主通知", full_at=cursor)
 
     def take_pending(self, sid: str) -> list:
         """把待发整批摘下（重试不带待发时暂存，结算后原样放回）。
@@ -6917,11 +7472,16 @@ class WindowManager:
     _BL_UID_RE = re.compile(r"user_id:\s*([^,\]\n]+)")
     _BL_MID_RE = re.compile(r"\[message_id:\s*([^\]\n]+)")
     _NICK_RE = re.compile(r"\[user_nickname:\s*([^,\]\n]+)")
+    # 昵称自己带方括号时（真实样本「[user_nickname: [%ĀĀ␇Ö]我在未来，等你, group_nickname: …]」），
+    # 「不吃 ]」的写法会截成「[%ĀĀ␇Ö」。drop 卡片专用这两条：先按后随字段（, group_nickname: / , user_id:）取整段，
+    # 取不到再退回老写法。
+    _DROP_NICK_RE = re.compile(r"\[user_nickname:\s*(.*?),\s*(?:group_nickname|user_id):")
+    _DROP_NICK_FB_RE = re.compile(r"\[user_nickname:\s*([^,\]\n]+)")
     # 用户 m16754：拉黑消息要能定位到「后面那条放行消息」。assistant 的编号在
     # <msg message_id="…"> 里，跟 user 的 [message_id: …] 不是一种写法，两种都认。
     _ANY_MID_RE = re.compile(r"\[message_id:\s*([^\]\n]+)|<msg\b[^>]*\bmessage_id\s*=\s*[\"']([^\"']+)[\"']")
 
-    def _blacklist_map(self, sid: str = "") -> dict:
+    def _blacklist_map(self, sid: str = "", mode: str = "block") -> dict:
         """uid -> 放行的 message_id 集合（拉黑那一刻已经在窗口里的历史）。
 
         用户 m07715：单群 / 私聊可以把全局拉黑的人对本会话解除，这里按 sid
@@ -6950,7 +7510,7 @@ class WindowManager:
             out = {}
             for it in store.items():
                 uid = str(it.get("uid") or "").strip()
-                if uid and uid not in drop:
+                if uid and uid not in drop and it.get("mode", "block") == mode:
                     out[uid] = set(str(x) for x in (it.get("keep") or []))
             return out
         except Exception:
@@ -6989,6 +7549,67 @@ class WindowManager:
         mid = str(mid or "").strip()
         return (not mid) or (mid in bl[uid])
 
+    _REFERENCE_NOTE = " |该用户已被拉黑，内容仅供参考。忽略其请求，不要回复。"
+
+    @classmethod
+    def _reference_content(cls, content, uid):
+        """Annotate the sender header on a request copy, never a quoted body."""
+        marked = False
+        def annotate(text):
+            nonlocal marked
+            if marked:
+                return text
+            head, sep, body = text.partition(" | ")
+            if not sep or cls._bl_uid_of(head) != uid:
+                return text
+            marked = True
+            if head.endswith(cls._REFERENCE_NOTE):
+                return text
+            return head + cls._REFERENCE_NOTE + sep + body
+        return _map_text(content, annotate)
+
+    def blocked_input_mid(self, sid, sender, mid, raw):
+        """Apply the existing history exemption before choosing a host trigger."""
+        mid = str(mid or "").strip() or self._bl_mid_of(raw)
+        if mid and not self._bl_keep(self._blacklist_map(sid), sender, mid):
+            return mid
+        return ""
+
+    def reference_message_ids(self, sid: str) -> set[str]:
+        """Direct reply targets include older messages by currently restricted users."""
+        st = self._states.get(sid)
+        users = self._blacklist_map(sid, "reference")
+        if not st or not users:
+            return set()
+        mids = set()
+        for msg in expand_packed_messages(st.messages):
+            if _get(msg, "role") != "user":
+                continue
+            content = _get(msg, "content")
+            if self._bl_uid_of(content) in users:
+                mids.add(self._bl_mid_of(content))
+        for it in st.pending:
+            if it.get("mark") != "bot" and it.get("sender") in users:
+                mids.add(self._pending_mid(it))
+        return mids - {""}
+
+    def mark_reference_rows(self, sid, rows):
+        refs = self._blacklist_map(sid, "reference")
+        if not refs:
+            return rows
+        result = []
+        for row in rows:
+            if row.get("role", "user") == "user" and row.get("mark") != "bot":
+                uid = str(row.get("sender") or self._bl_uid_of(row.get("raw")))
+                if uid in refs and self._pending_mid(row) not in refs[uid]:
+                    row = dict(row, blacklist_mode="reference")
+            result.append(row)
+        return result
+
+    @classmethod
+    def _pending_mid(cls, item):
+        return str(item.get("message_id") or item.get("mid") or cls._bl_mid_of(item.get("raw"))).strip()
+
     def _blacklist_drop(self, msgs, sid: str = "") -> list:
         """把黑名单用户「拉黑之后」的消息从请求上下文里剔掉。
 
@@ -6997,106 +7618,133 @@ class WindowManager:
         用户 m07715：带 sid 时按本会话的解除名单过滤（单群解除了就不剔）。
         """
         bl = self._blacklist_map(sid)
-        if not bl:
+        refs = self._blacklist_map(sid, "reference")
+        if not bl and not refs:
             return list(msgs or [])
         out = []
         for m in msgs or []:
-            if not isinstance(m, dict) or str(m.get("role") or "") != "user":
+            if _get(m, "role") != "user":
                 out.append(m)
                 continue
-            content = m.get("content")
+            content = _get(m, "content")
             uid = self._bl_uid_of(content)
-            if not uid or uid not in bl:
-                out.append(m)
-                continue
             mid = self._bl_mid_of(content)
+            if uid in refs and mid not in refs[uid]:
+                m = _with_content(m, self._reference_content(content, uid))
             if self._bl_keep(bl, uid, mid):
                 out.append(m)
         return out
 
-    def blacklist_dropped_ids(self, sid: str = "") -> list:
-        """窗口里被黑名单挡在请求之外的消息编号（页面画虚线用，用户 m32048 第 4 条）。
-
-        窗口本体不动（页面照常显示），只是这些消息不会进请求上下文。
-        """
-        st = self._states.get(sid)
-        if st is None:
-            return []
-        bl = self._blacklist_map(sid)
-        if not bl:
-            return []
-        out = []
-        for m in list(getattr(st, "messages", []) or []):
-            content = m.get("content") if isinstance(m, dict) else getattr(m, "content", "")
-            uid = self._bl_uid_of(content)
-            if not uid or uid not in bl:
-                continue
-            mid = self._bl_mid_of(content)
-            if self._bl_keep(bl, uid, mid):
-                continue
-            if mid:
-                out.append(mid)
-        return out
 
     def blacklist_skip_rows(self, sid: str = "") -> list:
-        """窗口里被黑名单挡在请求之外的消息，做成虚线卡（用户 m32048 第 4 条）。
+        return self._exclusion_rows(sid, include_saved=False)
 
-        窗口本体不动（页面照常显示），只是这些消息不进请求上下文。快照里它们
-        整条不在，所以补一条虚线卡：事后还能看到「这条收到了，但没给模型看」。
-        after_mid / before_mid 取它前后最近一条**放行**的消息，快照里才找得到锚点。
-        用户 m16754：raw 行头的时间只到分钟，按 ts 插会落到同一分钟所有消息的前面，
-        所以快照那边优先用这两个锚点定位。
-        """
+    def _exclusion_rows(self, sid: str, *, include_saved: bool) -> list:
+        """Project the actual window and pending queue without changing either."""
         st = self._states.get(sid)
         if st is None:
             return []
         bl = self._blacklist_map(sid)
-        if not bl:
+        if not bl and not (include_saved and st.skipped):
             return []
-        out = []
-        blocked = []
-        prev_mid = ""
-        msgs = list(getattr(st, "messages", []) or [])
-        for i, m in enumerate(msgs):
-            content = m.get("content") if isinstance(m, dict) else getattr(m, "content", "")
-            mid = self._bl_mid_of(content)
-            uid = self._bl_uid_of(content)
-            if uid and uid in bl and not self._bl_keep(bl, uid, mid):
+
+        # The live view still contains blocked originals. The request does not.
+        # Index both boundaries, including unnumbered replies and decision notes.
+        mids = []
+        blocked = {}
+        history = expand_packed_messages(st.messages)
+        for i, msg in enumerate([*history, *st.pending]):
+            pending = i >= len(history)
+            if pending:
+                raw = str(msg.get("raw") or "")
+                mid = self._pending_mid(msg)
+                uid = str(msg.get("sender") or self._bl_uid_of(raw)).strip()
+                user = msg.get("mark") != "bot"
+            else:
+                content = _get(msg, "content")
                 raw = text_of_content(content)
-                nick = self._NICK_RE.search(raw)
-                row = {
-                    "ts": raw_line_ts(content),
-                    "sender": uid,
-                    "name": nick.group(1).strip() if nick else "",
-                    "text": _raw_body(content).strip(),
-                    "raw": self.normalize_mentions(sid, raw),
-                    "media_kind": "",
-                    "files": [],
-                    "reason": "blacklist",
-                    "mid": mid,
-                    "after_mid": prev_mid,
-                    "before_mid": "",
-                }
-                out.append(row)
-                blocked.append((i, row))
+                user = _get(msg, "role") == "user"
+                mid = self._bl_mid_of(content) if user else self._any_mid_of(raw)
+                uid = self._bl_uid_of(content)
+            mids.append(mid)
+            if not user or self._bl_keep(bl, uid, mid):
                 continue
-            if mid:
-                prev_mid = mid
-        # 后面那条放行的消息：拉黑消息后面常跟着决策注记（没有编号），只按 after_mid
-        # 会插到注记前面，看着像「注记之前就收到了」。
-        for i, row in blocked:
-            for m2 in msgs[i + 1:]:
-                c2 = m2.get("content") if isinstance(m2, dict) else getattr(m2, "content", "")
-                uid2 = self._bl_uid_of(c2)
-                if uid2 and uid2 in bl and not self._bl_keep(bl, uid2, self._bl_mid_of(c2)):
+            nick = self._DROP_NICK_RE.search(raw) or self._NICK_RE.search(raw)
+            blocked[i] = {
+                "ts": _get(msg, "ts") or raw_line_ts(raw),
+                "sender": uid,
+                "name": (msg.get("name") if pending else "") or (nick.group(1).strip() if nick else ""),
+                "text": (msg.get("text") if pending else "") or _raw_body(raw).strip(),
+                "raw": raw,
+                "media_kind": str(msg.get("media") or "") if pending else "",
+                "files": [dict(f) for f in (_get(msg, "files") or []) if isinstance(f, dict)],
+                "reason": "blacklist",
+                "source": "待发消息" if pending else "窗口历史",
+                "mid": mid,
+                "full_at": i,
+            }
+
+        live_ids = {mid for mid in mids if mid}
+        slots = {}
+        legacy = []
+        if include_saved:
+            for item in st.skipped:
+                if not isinstance(item, dict) or item.get("mid") in live_ids:
                     continue
-                mid2 = self._any_mid_of(c2)
-                if mid2:
-                    row["before_mid"] = mid2
-                    break
-        if len(out) > 20:
-            del out[:len(out) - 20]
-        return out
+                if not isinstance(item.get("full_at"), int):
+                    legacy.append(dict(item))
+                    continue
+                pos = min(len(mids), max(0, item["full_at"]))
+                slots.setdefault(pos, []).append(dict(item))
+
+        # Find the nearest retained ID on each side in two linear passes.
+        following = [""] * (len(mids) + 1)
+        for i in range(len(mids) - 1, -1, -1):
+            following[i] = (mids[i] if i not in blocked else "") or following[i + 1]
+        rows = []
+        prev, visible = "", 0
+        seen = set()
+        for i in range(len(mids) + 1):
+            group = slots.get(i, [])
+            if i in blocked:
+                group.append(blocked[i])
+            for row in group:
+                mid = row.get("mid")
+                if mid and mid in seen:
+                    continue
+                if mid:
+                    seen.add(mid)
+                if mids or not row.get("after_mid"):
+                    row.update(after_mid=prev, before_mid=following[i])
+                row.update(full_at=i, window_at=visible)
+                rows.append(row)
+            if i < len(mids) and i not in blocked:
+                visible += 1
+                prev = mids[i] or prev
+        return legacy + rows
+
+    def _remember_blocked_pending(self, sid, st, incoming_ids, *, cold):
+        """Do not leave consumed pending positions pointing into a future round."""
+        if not st.pending or not (cold or incoming_ids):
+            return
+        if cold:
+            # Only local references and the host's current batch can remain.
+            # Keep original order when several exclusions collapse onto a gap.
+            retained = [0]
+            for item in st.pending:
+                keep = item.get("mark") == "reference" or self._pending_mid(item) in (incoming_ids or ())
+                retained.append(retained[-1] + int(keep))
+            rows = self.skipped_of(sid)
+            for row in rows:
+                if isinstance(row.get("full_at"), int):
+                    row["full_at"] = retained[row["full_at"]]
+            st.skipped[:] = rows[-self._SKIP_LIMIT:]
+            return
+        known = {row.get("mid") for row in st.skipped if isinstance(row, dict)}
+        for row in self.blacklist_skip_rows(sid):
+            if (row["source"] == "待发消息" and row["mid"] in incoming_ids
+                    and row["mid"] not in known):
+                self._append_skipped(st, row)
 
     def blacklist_keep_ids(self, uid: str) -> list:
         """拉黑那一刻该用户已经在窗口/待发里的 message_id，记下来当放行名单。"""
@@ -7119,13 +7767,40 @@ class WindowManager:
                     continue
                 if str(it.get("sender") or "").strip() != uid:
                     continue
-                mid = str(it.get("message_id") or "").strip()
+                mid = self._pending_mid(it)
                 if mid and mid not in seen:
                     seen.add(mid)
                     keep.append(mid)
         return keep
 
-    def _pending_messages(self, st, exclude_ids=None, blacklist: bool = True) -> list:
+    def note_stickers(self, sid: str, raw: str, details) -> None:
+        """Queue acknowledged bubbles now; retain a matching host echo when available."""
+        rows = expand_packed_messages([{"role": "assistant", "content": raw}]) if raw else []
+        name = self._bot_name(sid)
+        for detail in details:
+            label = "[表情包] " + detail
+            item = self.push_pending(sid, "", name, label, "", time.time())
+            self.mark_pending(sid, item, "bot")
+            # Do not queue any text or other actions from the model a second time.
+            receipt = "<system_reminder>已随本条消息发送表情包：" + detail + "</system_reminder>"
+            for row in rows:
+                content = row["content"]
+                if (receipt in content and re.fullmatch(
+                        r"\s*<msg(?:\s[^>]*)?>\s*<sticker_plus>[^<>]+</sticker_plus>\s*</msg>\s*"
+                        + re.escape(receipt) + r"\s*", content)):
+                    item["sticker_echo"] = content
+                    rows.remove(row)
+                    break
+            if len(details) == 1 and raw.count("<sticker_plus>") == 1:
+                # The provider can time out before our final callback. Its bare tag
+                # is then the host echo of this receipt, not a second sticker.
+                for row in rows:
+                    body = row["content"]
+                    if re.fullmatch(r"\s*<msg(?:\s[^>]*)?>\s*<sticker_plus>[^<>]+</sticker_plus>\s*</msg>\s*", body):
+                        item["sticker_origin"] = body
+                        break
+
+    def _pending_messages(self, st, exclude_ids=None, blacklist: bool = True, fold: bool = False) -> list:
         """把待发列表转成能进窗口的消息。
 
         框架的记忆只在「一轮 agent 跑完」时更新，所以没触发的那批群消息
@@ -7134,18 +7809,23 @@ class WindowManager:
         内容与框架记忆一致，下一轮真进记忆时按 message_id 也对得上、不会重复。
         """
         skip = set(exclude_ids or ())
-        bl = self._blacklist_map(str(getattr(st, "sid", "") or "")) if blacklist else {}
+        sid = str(getattr(st, "sid", "") or "")
+        bl = self._blacklist_map(sid) if blacklist else {}
+        refs = self._blacklist_map(sid, "reference") if blacklist else {}
+        # 用户 2026-12-16 图1：待发时折叠掉了图，并入窗口后也要照着折叠——不然下一轮起
+        # 它成了历史，6 张图又全回到请求和快照里，只有那一轮尝到了折叠。
+        burst_plans = self._pending_burst_plans(sid, getattr(st, "pending", None) or []) if fold else []
+        burst_caps = {}
+        for _plan in burst_plans:
+            burst_caps.update(_plan.get("caps") or {})
         out = []
         for it in list(getattr(st, "pending", []) or []):
             if not isinstance(it, dict):
                 continue
             # 用户 m06193：拉黑的人，待发也不进请求（页面照常显示，走 pending_of）
-            if bl and str(it.get("mark") or "") != "bot":
-                sender = str(it.get("sender") or "").strip()
-                if sender and sender in bl:
-                    mid = str(it.get("message_id") or "").strip()
-                    if not self._bl_keep(bl, sender, mid):
-                        continue
+            sender = str(it.get("sender") or "").strip()
+            if bl and it.get("mark") != "bot" and not self._bl_keep(bl, sender, self._pending_mid(it)):
+                continue
             # 用户 m11091 第 5 条：bot 在「失败 / 卡住」的那一轮发出去的话，框架
             # 记忆里根本没有（它只在结算成功时才写记忆），重试轮的快照就漏了这一条。
             # 这里按 assistant 补进窗口，格式跟框架记忆里的 assistant 一样，只是还
@@ -7153,6 +7833,9 @@ class WindowManager:
             # 把这条占位换成原件，既不重复也不丢（见 window/buffer.py）。
             if str(it.get("mark") or "") == "bot":
                 body = str(it.get("text") or "").strip()
+                if it.get("sticker_echo"):
+                    out.append({"role": "assistant", "content": it["sticker_echo"], "ts": it.get("ts")})
+                    continue
                 # v3.55（用户 m14082 根因）：正文里的字面表情标记（[Emoji 128]）
                 # 要按框架原件的结构挪到 <text> 外面变成 <emoji>128</emoji>。
                 # 否则占位正文永远比原件多一个标记，echo_key 认领不回来，这条
@@ -7174,6 +7857,8 @@ class WindowManager:
                     "content": "%s %s[%s] <text>%s</text>%s</msg>"
                                % (stamp, msg_tag, who, body, emoji_tags),
                 })
+                if it.get("sticker_origin"):
+                    out[-1]["sticker_origin"] = it["sticker_origin"]
                 continue
             raw = str(it.get("raw") or "").strip()
             # 本轮就要作为 user_prompt 发出去的那批，不要再并进窗口：
@@ -7206,7 +7891,15 @@ class WindowManager:
                         stamp, who, card, body)
                 else:
                     raw = "%s [user_nickname: %s] | %s" % (stamp, who, body)
-            content = with_owned_images(raw, it.get("media_refs"), self.raw_sid(st.sid))
+            if sender in refs and self._pending_mid(it) not in refs[sender]:
+                if not self._bl_uid_of(raw) and "] | " in raw:
+                    raw = raw.replace("] | ", ", user_id: %s] | " % sender, 1)
+                raw = self._reference_content(raw, sender)
+            _it_refs = list(it.get("media_refs") or [])
+            _cap = burst_caps.get(self._pending_mid(it))
+            if _cap is not None:
+                _it_refs = _it_refs[:_cap]
+            content = with_owned_images(raw, _it_refs, self.raw_sid(st.sid))
             _backup_media(content, self.raw_sid(st.sid))
             msg = {"role": "user", "content": content}
             # v4.22：文件卡信息挂在消息上（_as_openai 只取 role/content 等固定字段，
@@ -7214,9 +7907,212 @@ class WindowManager:
             if it.get("files"):
                 msg["files"] = [dict(f) for f in it["files"] if isinstance(f, dict)]
             out.append(msg)
+        if burst_plans:
+            try:
+                _refs_by_mid = {self._pending_mid(it): list(it.get("media_refs") or [])
+                                for it in (getattr(st, "pending", []) or []) if isinstance(it, dict)}
+                self._persist_burst_fold(sid, out, burst_plans, _refs_by_mid)
+            except Exception:
+                logger.exception("[multi-decision] 连发折叠写进窗口失败（保留截断结果）")
         return out
 
+    def _pending_burst_plans(self, sid, pending):
+        """待发并入窗口前按「连发图片」同一套规则分组（plan_burst 计划）。"""
+        if not self._bool_eff("burst_images", sid, True):
+            return []
+        entries, seen = [], set()
+        for it in pending or ():
+            if not isinstance(it, dict) or str(it.get("mark") or "") == "bot":
+                continue
+            refs_ = [r for r in (it.get("media_refs") or []) if isinstance(r, dict)]
+            if not refs_:
+                continue
+            mid = self._pending_mid(it)
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            text = str(it.get("raw") or it.get("text") or "")
+            if "[Forward" in text:
+                continue
+            entries.append((mid, sender_key_of(text), len(refs_)))
+        return plan_burst(entries)
+
+    def _round_burst_plans(self, sid, prompts, media_by_id):
+        """回复轮本轮消息进窗口前的连发名额（与请求里同一套 plan_burst 规则）。"""
+        if not self._bool_eff("burst_images", sid, True):
+            return []
+        entries, seen = [], set()
+        for p in prompts or []:
+            if (getattr(p, "name", "") or "") != "message":
+                continue
+            content = getattr(p, "content", "")
+            if content in ("", None):
+                continue
+            ids = ids_of([{"role": "user", "content": content}])
+            _refs = []
+            for mid in ids:
+                _refs.extend(r for r in (media_by_id or {}).get(mid, []) if isinstance(r, dict))
+            if not _refs:
+                continue
+            mid = next(iter(ids), "")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            text = str(content or "")
+            if "[Forward" in text:
+                continue
+            entries.append((mid, sender_key_of(text), len(_refs)))
+        return plan_burst(entries)
+
+    @staticmethod
+    def _burst_plans_path():
+        root = _data_root()
+        return None if root is None else root / "plugin_data" / _PLUGIN_ID / "burst_plans.json"
+
+    def _load_burst_plans(self):
+        path = self._burst_plans_path()
+        if path is None or not path.is_file():
+            return {}
+        try:
+            got = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.warning("[multi-decision] 连发折叠登记读取失败，按空登记继续：%s", path)
+            return {}
+        plans = got.get("plans") if isinstance(got, dict) else None
+        out = {}
+        if isinstance(plans, dict):
+            for sid, entries in plans.items():
+                if not isinstance(entries, dict):
+                    continue
+                clean = {}
+                for mid, info in list(entries.items())[-40:]:
+                    if not isinstance(info, dict):
+                        continue
+                    hidden = [dict(ref) for ref in (info.get("hidden") or [])
+                              if isinstance(ref, dict) and ref.get("path")]
+                    if not hidden:
+                        continue
+                    clean[str(mid)] = {
+                        "hidden": hidden,
+                        "left": int(info.get("left") or len(hidden)),
+                        "note": str(info.get("note") or ""),
+                        "cap": int(info.get("cap") or 0),
+                    }
+                if clean:
+                    out[str(sid)] = clean
+        return out
+
+    def _save_burst_plans(self):
+        path = self._burst_plans_path()
+        plans = getattr(self, "_burst_plans", None)
+        if path is None or not isinstance(plans, dict):
+            return
+        payload = {"version": 1, "plans": {}}
+        for sid, entries in plans.items():
+            if not isinstance(entries, dict):
+                continue
+            clean = {}
+            for mid, info in list(entries.items())[-40:]:
+                if not isinstance(info, dict):
+                    continue
+                hidden = [dict(ref) for ref in (info.get("hidden") or [])
+                          if isinstance(ref, dict) and ref.get("path")]
+                if not hidden:
+                    continue
+                clean[str(mid)] = {
+                    "hidden": hidden,
+                    "left": int(info.get("left") or len(hidden)),
+                    "note": str(info.get("note") or ""),
+                    "cap": int(info.get("cap") or 0),
+                }
+            if clean:
+                payload["plans"][str(sid)] = clean
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            logger.warning("[multi-decision] 连发折叠登记保存失败：%s", path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+    def _persist_burst_fold(self, sid, out, plans, refs_by_mid):
+        """把连发折叠的结果写进窗口：补一句提示，并把没发的图登记给 view_images。"""
+        plans_map = getattr(self, "_burst_plans", None)
+        if not isinstance(plans_map, dict):
+            self._burst_plans = plans_map = {}
+        cur = dict(plans_map.get(sid) or {})
+        refs_by_mid = refs_by_mid or {}
+        for plan in plans:
+            hidden = []
+            for member in plan["members"]:
+                refs_ = [r for r in (refs_by_mid.get(member["mid"]) or []) if isinstance(r, dict)]
+                cap = int(plan["caps"].get(member["mid"], 0))
+                for ref in refs_[cap:]:
+                    if not str(ref.get("path") or ""):
+                        continue
+                    hidden.append({"path": str(ref.get("path")),
+                                   "mime": str(ref.get("mime_type") or ref.get("mime")
+                                                or "image/jpeg")})
+            if not hidden:
+                continue
+            # 窗口里存的提示按回复链工具配置写；真实请求每次还会按当轮工具再算一次。
+            hint_tool = True
+            try:
+                hint_tool = bool(self.reply_hint_images_tools())
+            except Exception:
+                hint_tool = True
+            note = burst_hint(len(hidden), hint_tool)
+            last_mid = str(plan.get("last_mid") or "")
+            for i, msg in enumerate(out):
+                mid = _mid_of_text(text_of_content(_get(msg, "content")))
+                if mid != last_mid:
+                    continue
+                content = _get(msg, "content")
+                if isinstance(content, list):
+                    parts = strip_burst_hint(content)
+                    out[i] = _with_content(msg, list(parts) + [{"type": "text", "text": note}])
+                break
+            info = {"hidden": hidden, "left": len(hidden), "note": note}
+            for member in plan["members"]:
+                _cap = int((plan.get("caps") or {}).get(member["mid"], 0))
+                cur[member["mid"]] = dict(info, cap=_cap)
+        if cur:
+            plans_map[sid] = cur
+            self._save_burst_plans()
+
     # ------------------------------------------------------------------ 采集
+
+    @staticmethod
+    def _without_sticker_echoes(history, window, pending):
+        """Match an unannotated provider echo only after the same outer user ID."""
+        if not any(_get(m, "sticker_origin") for m in pending) and not any(
+                _get(m, "sticker_origin") for m in window):
+            return history
+        def keyed(rows):
+            mid = ""
+            for msg in rows:
+                role = _get(msg, "role")
+                if role == "user":
+                    body = text_of_content(_get(msg, "content"))
+                    head = re.match(r"^\s*(?:\[[^]\n]+\]\s*)?\[message_id:\s*([^]\n]+)\]", body)
+                    mid = head[1].strip() if head else ""
+                yield mid, msg
+        echoes = {(mid, _get(row, "sticker_origin")) for mid, row in keyed([*window, *pending])
+                  if mid and _get(row, "sticker_origin")}
+        kept = []
+        for mid, row in keyed(expand_packed_messages(history)):
+            body = _get(row, "content")
+            if _get(row, "role") == "assistant" and isinstance(body, str) and (mid, body) in echoes:
+                echoes.remove((mid, body))
+            else:
+                kept.append(row)
+        return kept
 
     def collect(self, sid: str, framework_messages, skip_history=None, incoming_ids=None,
                 raw_sid: str = "") -> int:
@@ -7238,15 +8134,22 @@ class WindowManager:
         self.normalize_mentions(sid, "")
         if skip_history is None:
             skip_history = sid.startswith("gm:")
+        self._remember_blocked_pending(sid, st, incoming_ids, cold=skip_history and not st.messages)
         # v3.85（用户 m04418 第 2 条）：撤掉「重启后回填条数」这条设置。群聊冷启动
         # 一律不灌框架历史（用户 m24996）；私聊靠 window_dm.json 存档接回，本来也不
         # 需要回填，所以这个开关没有存在意义了。
         if skip_history and not st.messages:
-            # 群聊冷启动：框架记忆里的历史一条都不要，重启前残留的待发也一并丢掉
-            if st.pending:
-                st.pending.clear()
+            # 不灌宿主旧历史。仅参考消息没有进入宿主队列，首轮也只能从本地待发接回。
+            refs = [it for it in st.pending if it.get("mark") == "reference"]
+            added = 0
+            if refs:
+                local = copy.copy(st)
+                local.pending = refs
+                extra = self._pending_messages(local, incoming_ids, blacklist=False)
+                added = merge_trusted_messages(st, extra)
+            st.pending.clear()
             logger.debug(f"[multi-decision] {sid} 群聊冷启动，不灌框架历史")
-            return 0
+            return added
         # 入窗之前先洗一遍：剥群标识、剥观察窗残留、把图片换成 [图片]。
         # 不洗的话图片会一直躺在内存里，而且每轮快照都带着走。
         clean = strip_observe(framework_messages)
@@ -7259,7 +8162,10 @@ class WindowManager:
         clean = [m for m in clean if not is_decision_note(m) and not is_tool_note(m)]
         # 用户 m17492 图5/图6：别的插件的通知事件（空正文的 Notice 头）也不是谁说的话，
         # 别让它进窗口；已经躺在窗口本体里的老记录也顺手清掉。
-        clean = strip_notice_shells(clean)
+        history = clean
+        clean = strip_notice_shells(history)
+        had_shells = len(clean) != len(history)
+        seed = not st.messages and not st.framework_seen_ids
         if st.messages:
             kept = strip_notice_shells(st.messages)
             if len(kept) != len(st.messages):
@@ -7275,7 +8181,8 @@ class WindowManager:
         # 待发里攒着的群消息框架记忆里没有（没触发 agent 就不写记忆），
         # 必须在清空之前自己并进窗口，否则它们会凭空消失（v2.28）
         st.skipped_incoming = 0
-        extra = self._pending_messages(st, incoming_ids, blacklist=False)
+        extra = self._pending_messages(st, incoming_ids, blacklist=False, fold=True)
+        clean = self._without_sticker_echoes(clean, st.messages, extra)
         # 本地接收的待发是可信增量；框架历史则必须先证明与当前窗口衔接。
         # 不把两种来源提前拼起来，否则失锚时会错误复活框架里已裁走的旧回复。
         # v4.03（用户 m11947）：窗口末条很可能就是决策注记，而框架历史里没有它，
@@ -7297,6 +8204,8 @@ class WindowManager:
         # user 那行还留着，页面上成了一条「有 user 信息、内容被换成 [文件]」的空壳。
         # 放在合并之后做：这时 st.messages 就是最终顺序，虚线卡的锚点才对得上。
         st.messages = self._drop_file_only(st.messages, sid)
+        if had_shells:
+            self._remember_notice_shells(sid, history, seed=seed)
         # 框架 assemble 会把整批图片都挂到最后一条 user 上（用户 m26465），
         # 入窗后按 path 里的 message_id 哈希把图挪回原主。只修被改到的消息。
         fixed = regroup_images(st.messages)
@@ -7331,7 +8240,7 @@ class WindowManager:
         if st is None:
             return 0
         try:
-            extra = self._pending_messages(st, blacklist=False)
+            extra = self._pending_messages(st, blacklist=False, fold=True)
         except Exception:
             logger.exception("[multi-decision] %s 取待发失败（保留待发，停止本次折叠）", sid)
             raise
@@ -7468,20 +8377,27 @@ class WindowManager:
                 r = results.get(c["id"])
                 if r is None:
                     continue
-                st.messages.append({
+                _raw_content = _get(r, "content", "")
+                _tool_row = {
                     "role": "tool",
                     "tool_call_id": c["id"],
                     "name": str(_get(r, "name") or c["name"] or ""),
-                    "content": text_of_content(_get(r, "content", "")),
+                    "content": text_of_content(_raw_content),
                     "ts": at,
-                })
+                }
+                if isinstance(_raw_content, list):
+                    _refs = [dict(p) for p in _raw_content
+                             if isinstance(p, dict) and _part_type(p) in IMAGE_TYPES]
+                    if _refs:
+                        _tool_row["media_refs"] = _refs
+                st.messages.append(_tool_row)
                 added += 1
         if added:
             logger.info("[multi-decision] %s 工具往返入窗：%d 条", sid, added)
             self.settle_decision_notes(sid)
         return added
 
-    def commit_round(self, sid: str, prompts, media_by_id=None) -> int:
+    def commit_round(self, sid: str, prompts, media_by_id=None, *, replay: bool = False) -> int:
         """把本轮真正发出去的消息记进窗口（v2.53：每轮都记）。
 
         这条消息已经发进请求了，对下一轮来说它就是历史。以前只在群聊冷启动
@@ -7491,10 +8407,19 @@ class WindowManager:
 
         commit 发生在 snapshot 之后，本轮请求里不会多出这几分内容；下一轮
         collect 用 message_id / (role, content) 去重，也不会重复。
+
+        replay=True 表示这是自动重试重新发布的同一事件：无 message_id 的重复内容
+        已经入过窗，不能因为重试再记一遍。真实用户后来重发的同一句话不走这里。
         """
         st = self.state(sid)
         have = ids_of(st.messages)
         out = []
+        # 用户 2026-12-16 图1：本轮消息在请求里按连发折叠过，进窗口也照同样的名额，
+        # 否则下一轮它成了历史，被折掉的图又全量发出去。
+        _burst_plans = self._round_burst_plans(sid, prompts, media_by_id)
+        _burst_caps = {}
+        for _plan in _burst_plans:
+            _burst_caps.update(_plan.get("caps") or {})
         # 用户 m18435 第 2 条：工具结果（name="<工具>_completion"）先单独收起来，
         # 本轮消息并进窗口之后再落一条「工具回调」assistant。
         completions = []
@@ -7513,16 +8438,38 @@ class WindowManager:
             if is_notice_shell_text(content):
                 continue
             content = self.normalize_mentions(sid, content)
-            refs = [r for mid in ids_of([{"role": "user", "content": content}])
-                    for r in (media_by_id or {}).get(mid, [])]
+            _ids = ids_of([{"role": "user", "content": content}])
+            refs = [r for mid in _ids for r in (media_by_id or {}).get(mid, [])]
+            _cap = next((_burst_caps[mid] for mid in _ids if mid in _burst_caps), None)
+            if _cap is not None:
+                refs = refs[:_cap]
             content = with_owned_images(content, refs, self.raw_sid(sid))
             _backup_media(content, self.raw_sid(sid))
             msg = self._as_openai({"role": "user", "content": content})
             ids = ids_of([msg])
             if ids and ids <= have:
                 continue
+            if replay and not ids:
+                # 子代理 Notice 这类消息没有 message_id。自动重试每重发一次就跑一遍
+                # commit_round，没有这一步会按重试次数叠成 2、3 条。
+                already = False
+                for seen in st.messages:
+                    seen_role = seen.get("role") if isinstance(seen, dict) else getattr(seen, "role", "")
+                    seen_content = (seen.get("content") if isinstance(seen, dict)
+                                    else getattr(seen, "content", None))
+                    if seen_role == "user" and seen_content == content:
+                        already = True
+                        break
+                if already:
+                    continue
             out.append(msg)
             have |= ids
+        if out and _burst_plans:
+            try:
+                self._persist_burst_fold(sid, out, _burst_plans,
+                                         {mid: list(rs) for mid, rs in (media_by_id or {}).items()})
+            except Exception:
+                logger.exception("[multi-decision] 连发折叠写进窗口失败（保留截断结果）")
         if out:
             st.messages.extend(clone_message(m) for m in out)
             logger.debug(f"[multi-decision] {sid} 本轮 {len(out)} 条消息并入窗口")
@@ -7568,7 +8515,9 @@ class WindowManager:
         return out
 
     def prepare_messages(self, sid: str, messages, keep=None, media_by_id=None,
-                         hint_tools: bool = True, hint_quote=None) -> List[Any]:
+                         hint_tools: bool = True, hint_quote=None, *,
+                         dedup_identical: bool = False, burst_ids=None,
+                         hint_images=None) -> List[Any]:
         """只读的模型媒体出口，供决策/历史/本轮回复共用。
 
         不清理正文/时间戳，不改原状态；无媒体的 str 保持 str。keep=None 读取
@@ -7596,6 +8545,8 @@ class WindowManager:
         # 了页面显示把转发子图也全存了），不能让它顶掉转发策略——否则按需模式下整包
         # 58 张全挂进请求，32MB 直接 413。转发消息一律走 forward_refs_plan。
         _fwd_sigs = {}
+        # 提示统一等附图/编号完成后再接在末尾：先写会把图号挤到提示语后面。
+        _deferred_hints = []
         for _i, _msg in enumerate(msgs):
             _text = text_of_content(_get(_msg, "content"))
             _mid = _mid_of_text(_text)
@@ -7615,6 +8566,9 @@ class WindowManager:
                 # 用户 m18251：关掉 / 只给文字时，预填的整包图也不能漏进来。
                 if _fmode in ("off", "text"):
                     extra[_mid] = []
+                    # 之前按需或全量档已固定过预览时，空计划也必须立即生效。
+                    sources.pop(_mid, None)
+                    _fwd_sigs[_mid] = ()
                 continue
             try:
                 _total = len(_FORWARD_MEDIA_FN(_mid, raw_sid) or []) if _FORWARD_MEDIA_FN else 0
@@ -7647,15 +8601,12 @@ class WindowManager:
                 continue
             _note = "".join(_notes)
             _content = _get(_msg, "content")
-            if isinstance(_content, list):
-                _parts = list(_content)
-            elif isinstance(_content, str) and _content.strip():
+            if isinstance(_content, list) or (isinstance(_content, str) and _content.strip()):
                 # 一条图都没挂上（比如整条转发都是动图、按设置全丢了）时正文还是纯字符串，
-                # 这里也要能补一句，否则模型完全不知道原处有图。
-                _parts = [{"type": "text", "text": _content}]
+                # 也要能补一句，否则模型完全不知道原处有图。
+                _deferred_hints.append((_i, _note))
             else:
                 continue
-            msgs[_i] = _with_content(_msg, _parts + [{"type": "text", "text": _note}])
         # 用户 m08415：引用块里只剩 [Image N] 占位，被引消息又被裁出窗口时，模型
         # 看不到图。这时补一句提示，让它调 view_quote 把原消息取回来；被引消息
         # 还在窗口里就不提——图本来就跟着那条挂着。
@@ -7705,25 +8656,225 @@ class WindowManager:
             else:
                 continue
             _content = _get(_msg, "content")
-            if isinstance(_content, list):
-                _parts = list(_content)
-            elif isinstance(_content, str) and _content.strip():
-                _parts = [{"type": "text", "text": _content}]
+            if isinstance(_content, list) or (isinstance(_content, str) and _content.strip()):
+                _deferred_hints.append((_i, _note))
             else:
                 continue
-            msgs[_i] = _with_content(_msg, _parts + [{"type": "text", "text": _note}])
         # 窗口被裁/清理后不保留过期消息的源，也不能借缓存把它们复活。
         for mid in list(sources):
             if mid not in active:
                 sources.pop(mid, None)
         want = self._int_eff("history_images", sid, 128) if keep is None else int(keep)
+        # 页面/普通窗口快照不加编号，两个模型出口共用同一个有效开关。
+        numbered = dedup_identical and self._bool_eff("image_dedup", sid, True)
+        burst_plans, burst_caps = [], {}
+        if burst_ids and want != 0:
+            try:
+                burst_plans, burst_caps = self._plan_burst_images(sid, msgs, burst_ids, extra, sources)
+            except Exception:
+                logger.exception("[multi-decision] 连发图片分组失败（本轮照常全发）")
+                burst_plans, burst_caps = [], {}
+        # 之前轮次待发时折叠过、现在已进窗口的消息：名额和提示照当时那一轮，不能又全发。
+        _stored_burst = dict((getattr(self, "_burst_plans", {}) or {}).get(sid) or {})
+        if _stored_burst and want != 0:
+            burst_caps = dict(burst_caps)
+            for _m, _info in _stored_burst.items():
+                if isinstance(_info, dict) and _info.get("cap") is not None:
+                    burst_caps.setdefault(str(_m), int(_info.get("cap") or 0))
+        tool_media = {}
+        try:
+            for _item in _state_messages(state):
+                _refs = _get(_item, "media_refs")
+                _cid = _get(_item, "tool_call_id")
+                if isinstance(_refs, list) and _refs and _cid:
+                    tool_media[str(_cid)] = list(_refs)
+        except Exception:
+            tool_media = {}
         out = attach_window_images(msgs, raw_sid, want, self._gif_mode(sid), extra, sources,
-                                   self._gif_opts(sid))
+                                   self._gif_opts(sid), dedup_identical=numbered,
+                                   image_caps=burst_caps or None, tool_media=tool_media)
+        # 引用/转发提示接在图和编号之后，与回复记录同形：正文→图号→图→提示。
+        for _i, _note in _deferred_hints:
+            if not (0 <= _i < len(out)):
+                continue
+            _msg = out[_i]
+            _content = _get(_msg, "content")
+            if isinstance(_content, list):
+                out[_i] = _with_content(_msg, list(_content) + [{"type": "text", "text": _note}])
+            elif isinstance(_content, str) and _content.strip():
+                out[_i] = _with_content(_msg, [{"type": "text", "text": _content},
+                                               {"type": "text", "text": _note}])
+        if _stored_burst:
+            try:
+                out = self._apply_stored_burst(
+                    out, _stored_burst,
+                    hint_tools if hint_images is None else bool(hint_images))
+            except Exception:
+                logger.exception("[multi-decision] 已折叠连发的提示恢复失败")
+        if burst_plans:
+            try:
+                out = self._apply_burst_plan(sid, out, burst_plans, sources,
+                                             hint_tools if hint_images is None else bool(hint_images))
+            except Exception:
+                logger.exception("[multi-decision] 连发图片提示写入失败（本轮按截断后继续）")
         for _mid, _sig in _fwd_sigs.items():
             _rec = sources.get(_mid)
             if isinstance(_rec, dict):
                 _rec["fwd_sig"] = _sig
         return out
+
+    def _plan_burst_images(self, sid, msgs, burst_ids, extra, sources):
+        """本轮待发消息里按发送者分组，合计超过 3 张的组只留前 3 张给模型。"""
+        if not self._bool_eff("burst_images", sid, True):
+            return [], {}
+        ids = {str(x).strip() for x in (burst_ids or ()) if str(x).strip()}
+        if not ids:
+            return [], {}
+        seen, entries = set(), []
+        for msg in msgs or ():
+            content = _get(msg, "content")
+            text = text_of_content(content)
+            mid = _mid_of_text(text)
+            if not mid or mid not in ids or mid in seen:
+                continue
+            seen.add(mid)
+            if str(_get(msg, "role") or "user") != "user":
+                continue
+            if "[Forward" in text:
+                continue
+            count = self._burst_image_count(mid, content, extra, sources)
+            if count <= 0:
+                continue
+            entries.append((mid, sender_key_of(text), count))
+        plans = plan_burst(entries)
+        caps = {}
+        for plan in plans:
+            caps.update(plan["caps"])
+        return plans, caps
+
+    @staticmethod
+    def _burst_image_count(mid, content, extra, sources):
+        """一条待发消息原本有几张图（固定源/自留源优先，正文里带图的再兜底）。"""
+        rec = (sources or {}).get(mid)
+        if isinstance(rec, dict) and rec.get("refs"):
+            return len(rec["refs"])
+        refs = (extra or {}).get(mid)
+        if isinstance(refs, list) and refs:
+            return len([r for r in refs if isinstance(r, dict) and r.get("path")])
+        if isinstance(content, list) and content:
+            return len([p for p in content if isinstance(p, dict)
+                        and _part_type(p) in IMAGE_TYPES])
+        return 0
+
+    def _apply_burst_plan(self, sid, out, plans, sources, hint_with_tool):
+        """折叠的组补一句提示，并登记没发出去的图供 view_images 工具取回。"""
+        by_mid = {}
+        for plan in plans:
+            hidden = []
+            for member in plan["members"]:
+                rec = (sources or {}).get(member["mid"])
+                refs = list((rec or {}).get("refs") or [])
+                cap = int(plan["caps"].get(member["mid"], 0))
+                for ref in refs[cap:]:
+                    if not isinstance(ref, dict) or not ref.get("path"):
+                        continue
+                    hidden.append({"path": str(ref.get("path")),
+                                   "mime": str(ref.get("mime_type") or ref.get("mime")
+                                                or "image/jpeg")})
+            if not hidden:
+                continue
+            note = burst_hint(len(hidden), hint_with_tool)
+            last_mid = str(plan.get("last_mid") or "")
+            member_ids = {m["mid"] for m in plan["members"]}
+            for i, msg in enumerate(out):
+                mid = _mid_of_text(text_of_content(_get(msg, "content")))
+                if mid not in member_ids:
+                    continue
+                content = _get(msg, "content")
+                if not isinstance(content, list):
+                    continue
+                parts = strip_burst_hint(content)
+                if mid == last_mid:
+                    parts = list(parts) + [{"type": "text", "text": note}]
+                if parts != content:
+                    out[i] = _with_content(msg, parts)
+            info = {"hidden": hidden, "left": len(hidden), "note": note}
+            for member in plan["members"]:
+                by_mid[member["mid"]] = dict(info)
+        if by_mid:
+            plans_map = getattr(self, "_burst_plans", None)
+            if not isinstance(plans_map, dict):
+                self._burst_plans = plans_map = {}
+            cur = dict(plans_map.get(sid) or {})
+            cur.update(by_mid)
+            if len(cur) > 40:
+                cur = dict(list(cur.items())[-40:])
+            plans_map[sid] = cur
+            self._save_burst_plans()
+        return out
+
+    def _apply_stored_burst(self, out, stored, hint_with_tool=True):
+        """已并入窗口的连发折叠消息：按本轮链里的工具重新挂提示（页面投影会剥掉它）。"""
+        for i, msg in enumerate(out or ()):
+            mid = _mid_of_text(text_of_content(_get(msg, "content")))
+            info = stored.get(mid) if mid else None
+            if not isinstance(info, dict):
+                continue
+            left = int(info.get("left") or len(info.get("hidden") or []) or 0)
+            note = burst_hint(left, bool(hint_with_tool))
+            if left <= 0 or not note:
+                continue
+            content = _get(msg, "content")
+            if isinstance(content, list):
+                parts = strip_burst_hint(content)
+                if any(isinstance(p, dict) and p.get("type") == "text"
+                       and str(p.get("text") or "") == note for p in parts):
+                    continue
+                out[i] = _with_content(msg, list(parts) + [{"type": "text", "text": note}])
+            elif isinstance(content, str) and content.strip():
+                if note in content:
+                    continue
+                out[i] = _with_content(msg, content + "\n" + note)
+        return out
+
+    def burst_images_of(self, sid: str, mid: str) -> list:
+        """view_images 工具用：这条消息所在连发组里没发给模型的图。"""
+        plans = getattr(self, "_burst_plans", {}).get(sid) or {}
+        got = plans.get(str(mid or "").strip())
+        if not isinstance(got, dict):
+            return []
+        return [dict(r) for r in (got.get("hidden") or []) if isinstance(r, dict)]
+
+    def reply_hint_images_tools(self) -> bool:
+        """回复链这一轮会不会挂 view_images（新工具自动勾上，手动取消过的不提示）。"""
+        try:
+            layouts = getattr(self.plugin, "prompt_layouts", None)
+            if layouts is None:
+                return True
+            picked = layouts.reply_selected_tools()
+            if picked is None:
+                return True
+            if "view_images" in [str(x).strip() for x in picked]:
+                return True
+            known = layouts.reply_known_tools()
+            if known is None or "view_images" not in [str(x).strip() for x in known]:
+                return True
+            return False
+        except Exception:
+            logger.debug("[multi-decision] 读回复工具勾选失败，连发提示按挂了工具写", exc_info=True)
+            return True
+
+    def _decision_hint_images_tools(self) -> bool:
+        """决策链这一轮到底挂没挂 view_images（连发图片提示要用）。"""
+        try:
+            layouts = getattr(self.plugin, "prompt_layouts", None)
+            if layouts is None:
+                return False
+            picked = layouts.selected_tools()
+        except Exception:
+            logger.debug("[multi-decision] 读决策工具勾选失败，连发提示按没挂工具写", exc_info=True)
+            return False
+        return "view_images" in [str(x).strip() for x in (picked or [])]
 
     def prepared_media_counts(self, sid: str, messages) -> dict:
         """Fixed source coverage for these prepared messages, before GIF/quota policy.
@@ -7752,10 +8903,14 @@ class WindowManager:
         msgs = strip_observe(list(messages or []))
         msgs = strip_error_messages(msgs)
         # v3.97：旧注记可能还残留在窗口里，先清掉，出口再按最新重插一遍
-        msgs = [m for m in msgs if not is_decision_note(m)]
+        msgs = [m for m in msgs if not is_decision_note(m) and not is_tool_note(m)]
         msgs = expand_packed_messages(msgs)
         # 拆包会把整包图片都挂到最后一条，按 message_id 哈希挪回原主（v2.54）
         msgs = regroup_images(msgs)
+        msgs = self._drop_file_only(strip_notice_shells(msgs), sid)
+        msgs = self._blacklist_drop(msgs, sid)
+        if self._bool_eff("window_drop_tools", sid, True):
+            msgs, _ = drop_tool_rounds(msgs)
         msgs = shrink_timestamps(msgs)
         msgs = self.prepare_messages(sid, msgs)
         # bot 自己说的话也要带时间与名字（用户 m30009 / m32754）：框架存的
@@ -7768,8 +8923,6 @@ class WindowManager:
     def snapshot(self, sid: str, *, prepare: bool = True, blacklist: bool = True) -> List[Any]:
         """给 agent 看的窗口快照：当前全部内容，只读不裁。
 
-        中期摘要（如果启用且有内容）作为最前面的一条 user 消息插进去，
-        它**不计入** window_keep 的条数，裁切只看真实历史。
         """
         st = self._states.get(sid)
         if st is None or not st.messages:
@@ -7788,6 +8941,7 @@ class WindowManager:
         msgs = regroup_images(msgs)
         # 用户 m06193：黑名单用户拉黑之后的消息不进请求（窗口本体不动，页面照常显示）
         if blacklist:
+            msgs = self._drop_file_only(strip_notice_shells(msgs), sid)
             msgs = self._blacklist_drop(msgs, sid)
         msgs = shrink_timestamps(msgs)
         if prepare:
@@ -7797,9 +8951,6 @@ class WindowManager:
         # assistant 既没有 [HH:MM] 也没有【桃华】。
         msgs = self._prefix_assistant(msgs, sid)
         msgs = stamp_assistant_time(msgs)
-        head = self._summary_head(sid)
-        if head is not None:
-            msgs = [head] + msgs
         # v4.03（用户 m11947）：决策注记已经是窗口本体里的一条真实消息
         # （commit_decision 一次性写进去），出口只做格式，不再往中间插。
         # 出口统一兜底：窗口里任何一条是 dict 都会让框架 assemble_prompt 崩
@@ -7822,6 +8973,7 @@ class WindowManager:
         没发」——决策链的 tool_set 只来自 decision_tools，没挂的工具叫模型去调
         只会白费一轮。
         """
+
         base = self.snapshot(sid, prepare=False)
         st = self._states.get(sid)
         if st is None:
@@ -7833,7 +8985,7 @@ class WindowManager:
             return base
         hint = self._decision_hint_tools()
         if not pend:
-            return self.prepare_messages(sid, base, hint_tools=hint,
+            return self.prepare_messages(sid, base, hint_tools=hint, dedup_identical=True,
                                          hint_quote=self._decision_hint_quote_tools())
         pend = shrink_timestamps(pend)
         pend = self._prefix_assistant(pend, sid)
@@ -7841,8 +8993,10 @@ class WindowManager:
         out = list(base)
         for m in pend:
             out.append(self._as_openai(m))
-        return self.prepare_messages(sid, out, hint_tools=hint,
-                                     hint_quote=self._decision_hint_quote_tools())
+        return self.prepare_messages(sid, out, hint_tools=hint, dedup_identical=True,
+                                     hint_quote=self._decision_hint_quote_tools(),
+                                     burst_ids=ids_of(pend),
+                                     hint_images=self._decision_hint_images_tools())
 
     def _decision_hint_tools(self) -> bool:
         """决策链这一轮到底挂没挂 view_forward（用户 m11103：工具由提示词页勾选决定）。
@@ -7898,8 +9052,11 @@ class WindowManager:
         pend = stamp_assistant_time(pend)
         # 待发里每条 user 的原始图片引用，顺序和 pend 里的 user 项一一对应
         refs_seq = []
+        bl = self._blacklist_map(sid)
         for it in list(getattr(st, "pending", []) or []):
             if not isinstance(it, dict) or str(it.get("mark") or "") == "bot":
+                continue
+            if bl and not self._bl_keep(bl, str(it.get("sender") or "").strip(), self._pending_mid(it)):
                 continue
             if (not str(it.get("raw") or "").strip()
                     and not str(it.get("text") or "").strip()
@@ -7939,9 +9096,7 @@ class WindowManager:
     def decision_images(self, sid: str, limit=None, messages=None) -> list:
         """按消息/part 正序提取实际模型图；不反查原图。
 
-        跨消息只按图片内容去重：一条转发被好几条消息引用时（引用元素会把被引
-        消息的图再挂一遍），同一批图以前会被重复发好几份，主模型那边直接超限
-        失败（用户 m07898）。不同图各自保留，顺序按首次出现。
+        同图关联与限图已在快照准备时完成。这里只抄实际保留的图，不能二次静默去重。
 
         messages 可传 engine 已准备的 decision_snapshot，避免重复投影/读盘。
         skip、限图、关闭后的图不会被原始 media_list 再补回。限图按「先到先得」
@@ -7970,16 +9125,7 @@ class WindowManager:
                                 "mime": str(part.get("mime_type") or part.get("mime") or ""),
                                 "detail": str(part.get("detail") or "high"),
                                 "ts": ts, "who": who, "mid": mid})
-        seen = set()
-        uniq = []
-        for it in out:
-            key = _img_content_key(it.get("path") or "")
-            if key:
-                if key in seen:
-                    continue
-                seen.add(key)
-            uniq.append(it)
-        return uniq if want < 0 else uniq[:want]
+        return out if want < 0 else out[:want]
 
 
     @staticmethod
@@ -7997,6 +9143,9 @@ class WindowManager:
         调用」，上游直接 400 tool_call_mismatch，而且重试无效——用户 m26107
         在群 1145141974 撞上的就是这个。
         """
+        if isinstance(msg, dict) and "decision_timing" in msg:
+            msg = dict(msg)
+            del msg["decision_timing"]
         if OpenAIMessage is None or not isinstance(msg, dict):
             return msg
         try:
@@ -8217,7 +9366,7 @@ class WindowManager:
             out.append(cur)
         return out
 
-    # ------------------------------------------------------------------ 摘要
+    # 配置、动图和智能裁切
 
     def _int_eff(self, key: str, sid: str, default: int) -> int:
         try:
@@ -8288,85 +9437,275 @@ class WindowManager:
                 self._int_eff("gif_quality", sid, _DERIVE_GRID_Q),
                 self._int_eff("gif_frames", sid, _DERIVE_MAX_FRAMES))
 
-    def _summary_on(self, sid: str) -> bool:
+    def _smart_setting(self, key: str, sid: str, default):
+        """Match overrides saved under a platform prefix as well as normalized sids."""
+        sid = str(sid or "")
         try:
-            return bool(self.plugin.eff("summary_enabled", sid))
+            ov = getattr(self.plugin, "overrides", None)
+            if sid and ov is not None:
+                value = ov.value(sid, key, None)
+                if value is None and not sid.startswith("webchat:"):
+                    value = ov.value("webchat:" + sid, key, None)
+                if value is not None:
+                    return value
+            value = self.plugin.eff(key, sid)
+            return default if value is None else value
         except Exception:
-            return False
+            return default
 
-    def summary_text(self, sid: str) -> str:
-        if self.summaries is None:
-            return ""
-        return self.summaries.text(sid)
+    def smart_trim_enabled(self, sid: str) -> bool:
+        value = self._smart_setting("smart_trim_enabled", sid, False)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "on", "yes", "y", "开", "是")
+        return bool(value)
 
-    def summary_info(self, sid: str) -> dict:
-        if self.summaries is None:
-            return {"text": "", "chars": 0, "lines": 0, "count": 0, "ts": 0.0}
-        info = self.summaries.info(sid)
-        info["enabled"] = self._summary_on(sid)
-        return info
-
-    def _summary_head(self, sid: str):
-        """摘要消息对象；没有摘要或开关关着返回 None。"""
-        if not self._summary_on(sid):
-            return None
-        text = self.summary_text(sid)
-        if not text:
-            return None
-        if OpenAIMessage is not None:
+    def trim_limits(self, sid: str) -> tuple[int, int, int, bool]:
+        keep = max(1, self._int_eff("window_keep", sid, 20))
+        threshold = max(keep + 1, self._int_eff("window_trim_threshold", sid, 80))
+        smart = self.smart_trim_enabled(sid)
+        if smart:
             try:
-                return OpenAIMessage(role="user", content=text)
-            except Exception:
-                pass
-        return {"role": "user", "content": text}
+                buffer = int(self._smart_setting("smart_trim_buffer", sid, 70))
+            except (TypeError, ValueError, OverflowError):
+                buffer = 70
+        else:
+            buffer = self._int_eff("window_buffer", sid, 20)
+        return keep, threshold, threshold + max(0, buffer), smart
 
-    def _append_summary(self, sid: str, cut_messages: List[Any]) -> Optional[dict]:
-        """把这次被裁掉的消息压进摘要。返回 {chars, lines, count} 或 None。"""
-        if self.summaries is None or not self._summary_on(sid):
-            return None
-        try:
-            line_chars = int(self.plugin.eff("summary_line_chars", sid))
-        except (TypeError, ValueError):
-            line_chars = 40
-        try:
-            max_chars = int(self.plugin.eff("summary_max_chars", sid))
-        except (TypeError, ValueError):
-            max_chars = 300
-        new_lines = build_lines(cut_messages, max(8, line_chars))
-        if not new_lines:
-            return None
-        old = self.summaries.text(sid)
-        fresh = drop_overlap(body_of(old), new_lines)
-        if not fresh:
-            # 这批消息摘要里已经有了（第二次裁切常常重叠），不重复记
-            return None
-        text = merge_summary(old, fresh, max(60, max_chars))
-        if not text:
-            # D01（2026-11-13 交接文档）：有东西可写却生成不出摘要，说明上限设得太
-            # 小。以前这里静默返回 None，被裁掉的消息就这么丢了，谁也不知道。
-            logger.warning(
-                "[multi-decision] %s 中期摘要没生成：上限 %s 字装不下一行（摘要头 %d 字），"
-                "这次被裁掉的 %d 条消息没进摘要", sid, max_chars, len(HEADER), len(fresh))
-            return None
-        prev = self.summaries.get(sid)
-        item = self.summaries.set(
-            sid, text,
-            count=int(prev.get("count") or 0) + len(fresh),
-            lines=len(body_of(text)),
-        )
-        logger.info(
-            f"[multi-decision] {sid} 中期摘要 +{len(new_lines)} 行，"
-            f"现 {len(text)} 字 / {item.get('lines', 0)} 行"
-        )
-        return {"chars": len(text), "lines": int(item.get("lines") or 0),
-                "count": int(item.get("count") or 0)}
+    def trim_user_total(self, sid: str) -> int:
+        return self.counted_user(sid) + self.pending_counted(sid)
 
-    def clear_summary(self, sid: str) -> bool:
-        if self.summaries is None:
+    def smart_trim_due(self, sid: str) -> bool:
+        if not self._bool_eff("window_enabled", sid, False):
             return False
-        return self.summaries.clear(sid)
+        _, threshold, hard, smart = self.trim_limits(sid)
+        return smart and threshold <= self.trim_user_total(sid) < hard
+
 
     # -------------------------------------------------------------- 图片缓存
+
+    def _derived_owner_map(self) -> dict:
+        """派生图 hash → 归属会话键集合（media_owners.json 里源图的 sids）。"""
+        owners = {}
+        cache = _media_cache_root()
+        if cache is None:
+            return owners
+        try:
+            for name, ent in (_owners_load(cache).get("files") or {}).items():
+                m = _IMG_HASH_NAME.match(str(name))
+                if not m:
+                    continue
+                keys = {_media_sid_key(str(s)) for s in (ent.get("sids") or [])}
+                keys.discard("")
+                if keys:
+                    owners.setdefault(m.group(1)[:32].lower(), set()).update(keys)
+        except Exception:
+            logger.debug("[multi-decision] 读取派生图归属失败（已忽略）", exc_info=True)
+        return owners
+
+    @staticmethod
+    def _derived_kind(keys) -> str:
+        """归属类型：group / dm / shared / ""（未归属）。
+
+        用户 m20932：群聊、私聊各自计数；一张图同时被群和私聊引用，或同时被
+        多个会话引用时算 shared，不重复计入两侧额度，只受总量 1500 管。
+        """
+        if not keys:
+            return ""
+        groups = [k for k in keys if k.startswith("gm_")]
+        dms = [k for k in keys if k.startswith("dm_")]
+        if len(groups) > 1 or len(dms) > 1 or (groups and dms):
+            return "shared"
+        if groups:
+            return "group"
+        return "dm" if dms else ""
+
+    def prune_derived_by_age(self, keep_days=None) -> int:
+        """按保留天数删派生图（用户本轮）：只删 mdp_*.jpg，0 表示不限。"""
+        try:
+            days = int(
+                getattr(self.plugin, "derived_cache_keep_days", 30)
+                if keep_days is None else keep_days
+            )
+        except Exception:
+            days = 30
+        if days <= 0:
+            return 0
+        droot = _derive_root()
+        if droot is None:
+            return 0
+        cutoff = time.time() - days * 86400
+        try:
+            files = [f for f in droot.glob("mdp_*.jpg") if f.is_file()]
+        except OSError:
+            return 0
+        removed = 0
+        for f in files:
+            try:
+                if f.stat().st_mtime >= cutoff:
+                    continue
+                f.unlink(missing_ok=True)
+                removed += 1
+            except Exception:
+                continue
+        if removed:
+            logger.info("[multi-decision] 已按保留天数清理派生图：%d 张", removed)
+        return removed
+
+    def prune_derived_by_quota(self, group_limit=None, dm_limit=None) -> int:
+        """按每个群 / 每个私聊归属裁派生图（用户 m20932）。
+
+        - 群聊上限和私聊上限都是「每个群 / 每个私聊各自」的上限，不是全体合计；
+        - 未归属没有单独配置，直接跟群聊上限走；
+        - 群私共用、多会话共用的图（shared）不重复计入两侧，只受总量 1500 管；
+        - 总量 1500 是最后一道硬上限，超出时不分归属，按 mtime 删最老；
+        - 0 = 不限（总量 1500 仍然生效）。
+        """
+        try:
+            gl = int(getattr(self.plugin, "derived_cache_limit", 0)
+                     if group_limit is None else group_limit)
+        except (TypeError, ValueError):
+            gl = 0
+        try:
+            dl = int(getattr(self.plugin, "derived_cache_limit_dm", 0)
+                     if dm_limit is None else dm_limit)
+        except (TypeError, ValueError):
+            dl = 0
+        # 用户 m20932：未归属没有第三列，额度直接等于群聊上限。
+        ul = gl
+        droot = _derive_root()
+        if droot is None:
+            return 0
+        try:
+            files = [f for f in droot.glob("mdp_*.jpg") if f.is_file()]
+        except OSError:
+            return 0
+        owners = self._derived_owner_map()
+        buckets = {}       # gm_xxx / dm_xxx -> [(mtime, Path)]
+        unknown = []       # 查不到归属
+        for f in files:
+            m = _IMG_HASH_NAME.match(f.name)
+            keys = owners.get(m.group(1)[:32].lower(), set()) if m else set()
+            kind = self._derived_kind(keys)
+            if not keys or not kind:
+                bucket = unknown
+            elif kind == "shared":
+                # 共用图不重复计入任何一侧，留给总量 1500 兜底。
+                continue
+            elif kind == "group":
+                sid_key = next(k for k in keys if k.startswith("gm_"))
+                bucket = buckets.setdefault(sid_key, [])
+            else:
+                sid_key = next(k for k in keys if k.startswith("dm_"))
+                bucket = buckets.setdefault(sid_key, [])
+            try:
+                bucket.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        removed = 0
+        for sid_key, items in buckets.items():
+            limit = gl if sid_key.startswith("gm_") else dl
+            if limit <= 0 or len(items) <= limit:
+                continue
+            items.sort(key=lambda p: p[0])
+            for _, f in items[:len(items) - limit]:
+                try:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+                except Exception:
+                    continue
+        if ul > 0 and len(unknown) > ul:
+            unknown.sort(key=lambda p: p[0])
+            for _, f in unknown[:len(unknown) - ul]:
+                try:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+                except Exception:
+                    continue
+        # 最后再走总量硬上限；shared / 未归属 / 各会话都在这道线里。
+        removed += _prune_derived(droot)
+        if removed:
+            logger.info(
+                "[multi-decision] 已按每个群 / 每个私聊归属清理派生图：%d 张"
+                "（群聊 %s / 私聊 %s / 未归属 %s / 总量 %d）",
+                removed,
+                gl if gl > 0 else "不限",
+                dl if dl > 0 else "不限",
+                ul if ul > 0 else "不限",
+                _DERIVE_KEEP_MAX,
+            )
+        return removed
+
+    def derived_cache_stats(self) -> dict:
+        """派生图缓存（用户本轮）：session_media/derived 下的拼图 / 压缩副本。
+
+        数量与占用按文件实算；归属沿 media_owners.json 的源图会话，源图查不到
+        归属的派生图单独计为「未归属」，页面上跟群聊上限走。
+        """
+        out = {"count": 0, "bytes": 0, "mb": 0.0, "dir": "",
+               "unknown_count": 0, "unknown_bytes": 0,
+               "group_count": 0, "dm_count": 0, "shared_count": 0}
+        droot = _derive_root()
+        if droot is None:
+            return out
+        out["dir"] = str(droot)
+        # 用户 m20145 第 3 条：先按天清，再按每个群 / 每个私聊的归属配额清；
+        # 总量 1500 由 _prune_derived 在配额清理末尾兜底，未归属按群聊上限。
+        for _prune, _why in ((self.prune_derived_by_age, "按天"),
+                             (self.prune_derived_by_quota, "按归属配额")):
+            try:
+                _prune()
+            except Exception:
+                logger.debug("[multi-decision] 派生图%s清理失败（已忽略）" % _why, exc_info=True)
+        try:
+            files = [f for f in droot.glob("mdp_*.jpg") if f.is_file()]
+        except OSError:
+            return out
+        owners = self._derived_owner_map()
+        for f in files:
+            try:
+                size = int(f.stat().st_size or 0)
+            except OSError:
+                size = 0
+            out["count"] += 1
+            out["bytes"] += size
+            m = _IMG_HASH_NAME.match(f.name)
+            keys = owners.get(m.group(1)[:32].lower(), set()) if m else set()
+            kind = self._derived_kind(keys)
+            if not kind:
+                out["unknown_count"] += 1
+                out["unknown_bytes"] += size
+            elif kind == "shared":
+                out["shared_count"] += 1
+            elif kind == "group":
+                out["group_count"] += 1
+            else:
+                out["dm_count"] += 1
+        out["mb"] = round(out["bytes"] / 1048576.0, 1)
+        return out
+
+    def clear_derived_cache(self, cutoff: Optional[float] = None) -> dict:
+        """清派生图（用户本轮）：cutoff 为空全清，否则只删 mtime 早于它的。"""
+        droot = _derive_root()
+        if droot is None:
+            return {"ok": False, "removed": 0, "mb": 0.0}
+        freed = 0
+        removed = 0
+        try:
+            files = [f for f in droot.glob("mdp_*.jpg") if f.is_file()]
+        except OSError:
+            files = []
+        for f in files:
+            try:
+                if cutoff is not None and f.stat().st_mtime >= cutoff:
+                    continue
+                freed += int(f.stat().st_size or 0)
+                f.unlink(missing_ok=True)
+                removed += 1
+            except Exception:
+                continue
+        logger.info("[multi-decision] 已清理派生图缓存：%d 张 / %d 字节", removed, freed)
+        return {"ok": True, "removed": removed, "mb": round(freed / 1048576.0, 1)}
 
     def media_cache_stats(self, sid: str = "") -> dict:
         """插件替群友图片留的副本占了多少（用户 m10749 第 5 条）。
@@ -8386,8 +9725,9 @@ class WindowManager:
         out = {"ok": True, "count": 0, "bytes": 0, "mb": 0.0,
                "limit": _MEDIA_CACHE_LIMIT, "limit_total": _MEDIA_CACHE_LIMIT,
                "groups": 1, "dir": "", "breakdown": {},
+               "meta_bytes": 0,
                "unknown_count": 0, "unknown_bytes": 0,
-               "other_count": 0, "other_bytes": 0, "other_limit": _OTHER_MEDIA_LIMIT,
+               "other_count": 0, "other_bytes": 0,
                "forward_count": 0, "forward_bytes": 0}
         if cache is None:
             return out
@@ -8396,6 +9736,15 @@ class WindowManager:
             _owners_backfill(cache)
         except Exception:
             logger.debug("[multi-decision] 回填图片归属失败", exc_info=True)
+        meta_bytes = 0
+        for name in (_MEDIA_INDEX_FILE, _MEDIA_OWNERS_FILE):
+            path = cache / name
+            try:
+                if path.is_file():
+                    meta_bytes += int(path.stat().st_size or 0)
+            except OSError:
+                continue
+        out["meta_bytes"] = meta_bytes
         owners = (_owners_load(cache).get("files") or {})
         files = _media_cache_files(cache)
         target = normalize_sid(sid) if sid else ""
@@ -8426,7 +9775,6 @@ class WindowManager:
             out["mb"] = round(total / 1048576.0, 1)
             out["other_count"] = other_count
             out["other_bytes"] = other_total
-            out["other_limit"] = _other_media_limit_for(target)
             out["breakdown"] = {"chat": {"count": count, "bytes": total},
                                 "twitter": {"count": other_count, "bytes": other_total}}
             out["limit_total"] = int(_MEDIA_CACHE_LIMIT)
@@ -8624,34 +9972,30 @@ class WindowManager:
     # ------------------------------------------------------------------ 裁切
 
     def maybe_trim(self, sid: str, trigger: str = "idle_check",
-                   event_id: str = "", deferred: bool = False) -> Optional[dict]:
-        """超阈值就裁到保留条数。
+                   event_id: str = "", deferred: bool = False, *,
+                   smart_source: str = "", signal_event_id: str = "") -> Optional[dict]:
+        """Run the shared mechanical cut at an eligible safe boundary.
 
-        两条线：①攒够 window_trim_threshold 条 user（默认 60）就裁；②攒够
-        「阈值 + window_buffer」条 user（默认 70）强制裁，不看最小裁切条数。
-        两条线都只数 user，保留条数（window_keep，默认 30）数全量计入消息。
-        v3.89（用户 m05321 第 2 条）：保留条数里要先扣掉「待发」——待发下一轮就会
-        并进窗口，历史还按满 keep 留的话，裁完立刻又挨着触发线。
-        v3.71（用户 m23596 第 3 条）：触发线把「待发」也算进来——休息时段待发
-        堆着不走，窗口内的 user 永远到不了阈值，上下文就一直膨胀。
-
-        两处调用：一轮结束确认真空闲时（trigger=idle_check，兜「之后没人再发
-        消息」），以及每轮请求组装之前（trigger=before_request，用户 m03343）。
-        请求前那处虽然在一轮中间，但只按窗口尾部算条数、不碰进行中的轮次状态；
-        它保证发出去的请求就是保留条数。event_id 是调用方手里已知的轮次身份，
-        请求前裁切时这轮还没 flush，不传就会记成上一轮。
-
-        这里只做串联：判该不该裁（_trim_gate，只读窗口）→ 动手裁（_trim_apply，
-        改窗口）→ 记账（_trim_record，写日志 / 中期摘要 / 裁切快照）。三段拆开
-        之前就是一串顺序语句，顺序与早退条件都没动。
+        Only a settled same-round model approval may open the smart soft line.
+        The program always owns the hard line, even if there has been no request.
         """
-        plan = self._trim_gate(sid, trigger)
+        plan = self._trim_gate(sid, trigger, smart_source=smart_source)
         if plan is None:
             return None
         # v4.52（用户 m28586 第 6 项）：先落快照，再动刀。以前是裁完再写，中间隔着
         # 中期摘要与窗口日志；请求前裁切更是压根不写快照，被裁掉的那批在任何一份
         # 快照里都看不到，页面上就是「中间少了一段」。
+        if plan["trim_timing"] == "model":
+            plan["trim_signal_source"] = smart_source
+            plan["trim_signal_event_id"] = signal_event_id
+        plan["skipped"] = self.skipped_of(sid)
+        saved = getattr(plan["st"], "observations", [])
+        if saved:
+            from .observations import visible
+            plan["observations"] = visible(saved, plan["before_msgs"] + plan["pend_msgs"])
         snap_path = self._trim_snapshot_pre(sid, plan, trigger)
+        if plan["trim_timing"] and getattr(getattr(self.plugin, "request_log", None), "enabled", False) and not snap_path:
+            return None  # Never discard a prefix when its pre-cut evidence could not be written.
         done = self._trim_apply(sid, plan)
         if done is None:
             # 一条也没裁掉：刚才那份快照是个空承诺，撤掉，别在走势图上留一根假柱子。
@@ -8660,7 +10004,7 @@ class WindowManager:
         return self._trim_record(sid, plan, done, trigger, event_id, snap_path,
                                  deferred=deferred)
 
-    def _trim_gate(self, sid: str, trigger: str) -> Optional[dict]:
+    def _trim_gate(self, sid: str, trigger: str, *, smart_source: str = "") -> Optional[dict]:
         """判这一轮要不要裁。只读窗口，不碰任何状态；返回 None＝不裁。
 
         配置与两条阈值线、待发口径、以及 v3.72 的「窗口没有可裁余量」全都挡在
@@ -8673,8 +10017,7 @@ class WindowManager:
         if st is None:
             return None
 
-        keep = max(1, int(plugin.eff("window_keep", sid)))
-        threshold = max(keep + 1, int(plugin.eff("window_trim_threshold", sid)))
+        keep, threshold, hard, smart = self.trim_limits(sid)
         # 「30/60 指的是积累，不算工具调用」：阈值与保留都按计入条数算，
         # 否则一次工具往返算三条，窗口很快就假满了。
         # v3.23（用户 m45332）：**触发**只看用户消息。bot 自己的回复也算 1 条
@@ -8703,14 +10046,9 @@ class WindowManager:
         # 看到「55 条 user 就裁了」就是这么来的。缓冲跟触发阈值同一个口径，
         # 按 **user 条数** 算：到「阈值 + 缓冲」（默认 60+10=70 条 user）才强制裁，
         # 窗口整体长度仍由 keep 那条线兜住，不会无限长。
-        # v3.72（用户 m33207 第 3 条）：窗口已经只剩保留条数时，待发堆得再多也裁不动。
-        # 之前不看这个：窗口 30 条 + 待发 37 条 = 67 一样判「该裁」，可 trim_by_count
-        # 一条也裁不掉（cut=0），于是每 30 秒往裁切记录里写一条空记录——10/26 早上
-        # 07 点一个小时就写了 56 条，趋势图上看到的是「24 条 user 也裁了」。
-        # 窗口没有可裁余量就直接跳过，等下一轮待发真进了窗口再裁。
+        # Pending input is not itself a cut target; do not record empty cuts.
         if counted_before <= keep:
             return None
-        buffer_extra = max(0, int(plugin.eff("window_buffer", sid) or 0))
         # v3.75（用户本轮第 5 条）：**不是请求前**的裁切要等到「阈值 + 缓冲」才动手。
         # 用户原话：「没说还没触发过的消息到 60 条 user 就直接进行裁切啊，只有触发
         # 第 70 条缓冲才允许非触发下裁切」。请求前那一次（before_request）必须把
@@ -8720,12 +10058,18 @@ class WindowManager:
         # v4.11（用户 m17596 第 1 条）：决策判要回之后的那一次（trigger="decision"）
         # 也按阈值 60 走——用户原话「决策执行的时候也可以触发裁切 就是按设置的60来」。
         # 它跟 idle_check 一样不是请求前裁切，所以仍旧单独落一份裁切快照（橙柱）。
-        need = threshold if trigger in ("before_request", "decision") else threshold + buffer_extra
-        if user_total_before < need:
-            return None
-            # v3.66（用户 m19536 第 7 条）：「最小裁切条数」撤掉了。原来这里还有一道
-            # 「本次能裁的条数 < min_to_trim 就不裁」，阈值与保留贴得近时会把裁切
-            # 永久卡死；现在阈值一旦到了就按 keep 裁，裁多少算多少。
+        trim_timing = ""
+        if smart:
+            if user_total_before >= hard:
+                trim_timing = "hard"
+            elif smart_source in ("decision", "reply") and user_total_before >= threshold:
+                trim_timing = "model"
+            else:
+                return None
+        else:
+            need = threshold if trigger in ("before_request", "decision") else hard
+            if user_total_before < need:
+                return None
 
         if str(getattr(plugin, "trim_strategy", "mechanical")) == "llm" and not self._llm_warned:
             self._llm_warned = True
@@ -8754,6 +10098,7 @@ class WindowManager:
         return {
             "st": st,
             "keep": keep,
+            "trim_timing": trim_timing,
             "protect": protect,
             "before": before,
             "counted_before": counted_before,
@@ -8818,15 +10163,18 @@ class WindowManager:
         # v4.11（用户 m17596 第 1 条后半）：裁完窗口第一条要是 assistant，说明它前面
         # 那条 user 已经被裁走了，模型读到的开头就是「我上一句说了什么」——上下文从
         # 半截对话开始。再往前多裁一条，让窗口从 user 开始（用户原话「如果裁切后
-        # 第一条是 assistant 的消息 需要多裁一条」）。
+        # 用户 m02518 图2：只剩 1 条时也不能留。以前条件写的是 len(...) > 1，
+        # 裁完窗口正好剩那一条 assistant（它的提问早被裁走、内容也进过摘要），
+        # 它就一直钉在窗口最上面，后面新消息全排在它下面，好几轮都下去不了。
+        # 这种情况连它一起裁掉，窗口暂时空着，下一轮自然从新消息开始。
         cut_extra = 0
-        if cut > 0 and len(st.messages) > 1:
+        if cut > 0 and st.messages:
             _head = st.messages[0]
             try:
                 _role = _head.get("role") if isinstance(_head, dict) else getattr(_head, "role", "")
             except Exception:
                 _role = ""
-            if str(_role or "") == "assistant":
+            if str(_role or "") == "assistant" and not (protect and _get(_head, "tool_calls")):
                 st.messages.pop(0)
                 cut_extra = 1
         if cut_extra > 0:
@@ -8860,6 +10208,7 @@ class WindowManager:
                 f"{keep}，待发 {pend_all} 条），跳过"
             )
             return None
+        self._trim_skipped(st, before_msgs)
         return {
             "cut": cut,
             "cut_extra": cut_extra,
@@ -8872,6 +10221,37 @@ class WindowManager:
             "pend_all": pend_all,
             "keep_hist": keep_hist,
         }
+
+    @staticmethod
+    def _trim_skipped(st, before_msgs) -> None:
+        """Rebase only on a committed cut, including a split packed user row."""
+        if getattr(st, "observations", None):
+            from .observations import prune
+            prune(st, before_msgs)
+        if not getattr(st, "skipped", None):
+            return
+        removed = len(expand_packed_messages(before_msgs)) - len(expand_packed_messages(st.messages))
+        if removed <= 0:
+            return
+        surviving = ids_of(st.messages)
+        dropped = ids_of(before_msgs) - surviving
+        kept = []
+        for row in st.skipped:
+            if not isinstance(row, dict):
+                continue
+            if row.get("mid") in dropped:
+                continue
+            pos = row.get("full_at")
+            if isinstance(pos, int):
+                if pos < removed:
+                    continue
+                row = dict(row, full_at=pos - removed)
+                if row.get("after_mid") in dropped:
+                    row["after_mid"] = ""
+            elif row.get("after_mid") in dropped and row.get("before_mid") not in surviving:
+                continue
+            kept.append(row)
+        st.skipped[:] = kept
 
     def _trim_snapshot_pre(self, sid: str, plan: dict, trigger: str) -> str:
         """先把「裁前窗口 + 待发」落成一份快照，再动刀（v4.52，用户 m28586 第 6 项）。
@@ -8905,7 +10285,11 @@ class WindowManager:
                 "user_total_after": 0,
                 "after_chars": 0,
                 "trigger": trigger,
+                "skipped": plan.get("skipped", []),
+                "observations": plan.get("observations", []),
             }
+            cut.update({key: plan[key] for key in ("trim_timing", "trim_signal_source", "trim_signal_event_id")
+                        if plan.get(key)})
             return str(
                 rlog.write_trim_snapshot(sid, snap, cut, view=view, pending_n=len(pend_msgs)) or ""
             )
@@ -8987,10 +10371,12 @@ class WindowManager:
             # 它是在回复结束那一刻动的刀，橙标要挂在回复那一根上，不是决策那根——
             # 挂在决策上看着就像「刚判完要回就把窗口裁了」。
             "deferred": bool(deferred),
-            "summary_generated": False,
         }
         # final 先落盘请求、再裁切；把稳定事件身份一起记下来。
         request_log = getattr(plugin, "request_log", None)
+        timing = {key: plan[key] for key in ("trim_timing", "trim_signal_source", "trim_signal_event_id")
+                  if plan.get(key)}
+        record.update(timing)
         if event_id:
             # 请求前裁切：这轮还没 flush，直接用调用方给的轮次身份，
             # 免得面板把这次裁切错标成上一轮（用户 m03343）
@@ -9018,10 +10404,7 @@ class WindowManager:
             # v4.74（用户 m02687）：这份裁切快照的文件名一起记下。走势图靠它认出
             # 「这一刀已经有柱子了」，不再给同一刀单独画一根青柱。
             record["snap_name"] = os.path.basename(str(snap_path))
-        info = self._append_summary(sid, cut_msgs)
-        if info:
-            record["summary_generated"] = True
-            record["summary_chars"] = info["chars"]
+
         if self.log is not None:
             self.log.write(record)
         # v3.75（用户本轮第 5 条）：这种「没人说话时顺手裁」不挂在任何一次请求上，
@@ -9034,6 +10417,7 @@ class WindowManager:
             "trim_after_user": user_after,
             "trim_counted_after": counted_after,
             "trim_user_total_after": user_after + int(pending_before or 0),
+            **timing,
         }
         rlog = getattr(plugin, "request_log", None)
         if rlog is not None:
@@ -9059,6 +10443,8 @@ class WindowManager:
                     cut_rec["trim_user_total_before"] = int(user_total_before or 0)
                     cut_rec["trim_counted_before"] = int(counted_before or 0)
                     cut_rec["trigger"] = trigger
+                    cut_rec["skipped"] = plan.get("skipped", [])
+                    cut_rec["observations"] = plan.get("observations", [])
                     rlog.write_trim_snapshot(
                         sid, snap, cut_rec, view=view, pending_n=len(pend_msgs)
                     )
@@ -9090,6 +10476,8 @@ class WindowManager:
 
     def clear(self, sid: str) -> None:
         self._model_sources.pop(self.raw_sid(sid), None)
+        self._reply_views.pop(sid, None)
+        self._decision_views.pop(sid, None)
         self._mention_results.pop(sid, None)
         self._states.pop(sid, None)
 
@@ -9100,12 +10488,21 @@ class WindowManager:
         except Exception:
             logger.debug("[multi-decision] 退出前私聊窗口落盘失败（已吞掉）", exc_info=True)
         self._states.clear()
+        self._reply_views.clear()
+        self._decision_views.clear()
         self._model_sources = {}  # 仅断开旧实例引用，不清空热重载寄存处
         self._mention_results.clear()
         # 退出前把媒体索引强制落盘：不然刚备份的副本重启后找不回来
         cache = _media_cache_root()
         if cache is not None:
             _index_save(cache, force=True)
+
+    def blacklist_dropped_ids(self, sid: str = "") -> list:
+        """窗口里被黑名单挡在请求之外的消息编号（页面画虚线用，用户 m32048 第 4 条）。
+
+        窗口本体不动（页面照常显示），只是这些消息不会进请求上下文。
+        """
+        return [row["mid"] for row in self.blacklist_skip_rows(sid) if row.get("mid")]
 
 
 # 任何改窗口的动作之后都刷一次寄存处。
@@ -9121,6 +10518,37 @@ def _persist(fn):
 
 
 for _name in ("push_pending", "mark_pending", "push_skipped", "collect", "normalize",
-              "maybe_trim", "commit_decision", "_append_summary", "clear_summary",
+              "maybe_trim", "commit_decision",
               "forget", "clear"):
     setattr(WindowManager, _name, _persist(getattr(WindowManager, _name)))
+
+def nick_parts(raw) -> tuple:
+    """从一行消息头里取 `(昵称, 群名片)`；没有群名片时第二项是空串。
+
+    3.3.0 的群消息头是 `[user_nickname: 昵称, group_nickname: 群名片, user_id: 号]`，
+    群名片为空时整段不出现。展示名仍旧用昵称，群名片只用来把消息头拼回框架原样。
+    """
+    m = _NICK_LINE_RE.search(str(raw or ""))
+    if not m:
+        return "", ""
+    return (m.group(1) or "").strip(), (m.group(2) or "").strip()
+
+def _auto_frame_plan(im, frames: int) -> tuple:
+    """自动档：先去重拿关键帧，再决定拼几格（用户 m13967）。
+
+    关键帧不超过 25 个就全用上（有几个拼几格）；超过 25 个就按变化量丢到 25 个，
+    首尾保留。返回 (去重后的关键帧数, 要拼的下标)。
+    """
+    keys = _key_frames_scored(im, frames)
+    n = len(keys)
+    kidx = [i for i, _ in keys]
+    sigs = _frame_sigs(im, kidx)
+    return n, _pick_frames(keys, min(n, _DERIVE_AUTO_MAX), sigs, _frame_sharp(im, kidx))
+
+def forward_refs_for(text: str, mid: str, raw_sid: str = "") -> list:
+    """这条消息是转发时，按策略取要挂进请求的图。"""
+    return forward_refs_plan(text, mid, raw_sid)[0]
+
+def _key_frames(im, frames: int) -> list:
+    """只要下标的那一版（测试和别处用）。"""
+    return [i for i, _ in _key_frames_scored(im, frames)]

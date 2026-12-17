@@ -13,6 +13,35 @@ from functools import wraps
 import re
 import weakref
 
+_LABELER = None
+
+
+def _label_tool_media_images(messages):
+    """给工具附图补〔图 #N〕编号。
+
+    编号实现住在 state/image_labels.py（不依赖宿主）。离线 wire 测试把本文件按路径
+    单独加载（没有包上下文）时，按同目录加载同一份实现。
+    """
+    global _LABELER
+    if _LABELER is None:
+        try:
+            from ..state.image_labels import label_tool_media_images as fn
+        except ImportError:
+            import importlib.util
+            import sys
+            from pathlib import Path
+
+            name = "_mdp_image_labels_standalone"
+            mod = sys.modules.get(name)
+            if mod is None:
+                spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("image_labels.py"))
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+            fn = mod.label_tool_media_images
+        _LABELER = fn
+    return _LABELER(messages)
+
 
 _MARK = "_mdp_prepared_reply_media"
 _ONCE = "_mdp_final_hint_once"
@@ -61,6 +90,18 @@ def _parts(content):
 
 def _has_images(content):
     return any(isinstance(p, dict) and p.get("type") in _IMAGES for p in _parts(content))
+
+
+def image_paths(content):
+    """按顺序取出内容里的图片路径，用来判断「历史那份是否带着同一张图」。"""
+    return [str(p.get("path") or p.get("image_url") or "")
+            for p in _parts(content)
+            if isinstance(p, dict) and p.get("type") in _IMAGES]
+
+
+def message_image_paths(message):
+    """取一条宿主消息（dict 或对象）里的图片路径，供去重判断使用。"""
+    return image_paths(_get(message, "content"))
 
 
 def _add_text(content, text, *, front=False):
@@ -200,12 +241,16 @@ def _drop_message(request, message):
 
 
 class ReplyMediaAdapter:
-    def __init__(self, ctx=None, logger=None, on_failure=None, on_check=None, on_request=None):
+    def __init__(self, ctx=None, logger=None, on_failure=None, on_check=None, on_request=None,
+                 on_client=None, *, only_marked=False):
+        self._only_marked = only_marked
+        self._on_client = on_client
         self.ctx, self.logger = ctx, logger
         self._on_failure = on_failure
         self._on_check = on_check
         # 用户 m8xxx：调用模型前先给插件一次改 request 的机会（最后一轮提醒就是在这里替换）。
         self._on_request = on_request
+        self.on_display = None
         self._token = object()
         self._family_token = _FAMILY_TOKEN
         self._manager = None
@@ -306,7 +351,7 @@ class ReplyMediaAdapter:
                 wrapped = True
                 continue
             owned = name in (_own_dict(target) or {})
-            wrapper = self._call_wrapper(previous, stream=name == "chat_stream")
+            wrapper = self._call_wrapper(previous, stream=name == "chat_stream", client=client)
             try:
                 setattr(target, name, _remember(wrapper, self, previous, owned))
             except (AttributeError, TypeError):
@@ -333,7 +378,15 @@ class ReplyMediaAdapter:
                 "[multi-decision] 客户端 %s 不接受 chat 补丁，回复媒体投影跳过",
                 type(client).__name__)
 
-    def _call_wrapper(self, previous, *, stream):
+    def _call_wrapper(self, previous, *, stream, client=None):
+        def bypass(request):
+            # Other plugins can use this factory too, including their own final-step hints.
+            return self._only_marked and not (
+                getattr(request, "_mdp_reply_round", None) is not None
+                or getattr(request, "_mdp_reply_budget", None) is not None
+                or getattr(request, _MARK, None) is not None
+            )
+
         async def arguments(args, kwargs):
             if self._closed:
                 return args, kwargs, None
@@ -343,6 +396,19 @@ class ReplyMediaAdapter:
             # 改写/追加，内层直接直通，否则步数会被多算一次（实测第 1 步就报 2/2）。
             if getattr(request, _ONCE, False):
                 return args, kwargs, None
+            budget = getattr(request, "_mdp_reply_budget", None)
+            if budget and budget["done"] + 1 >= budget["steps"]:
+                # 只断开本轮请求的引用，不能清空共享工具池。提醒开关不控制权限。
+                request.tools = request.tool_set = request.tool_funcs = None
+                request.tool_choice = "none"
+            owner = getattr(request, "_mdp_reply_round", None)
+            if self._on_client is not None and owner is not None:
+                try:
+                    self._on_client(owner, client)
+                except Exception:
+                    # 模型归属只用于记录，不影响发送。
+                    if self.logger is not None:
+                        self.logger.debug("[multi-decision] 记录实际回复模型失败", exc_info=True)
             if self._on_request is not None:
                 try:
                     setattr(request, _ONCE, True)
@@ -387,8 +453,13 @@ class ReplyMediaAdapter:
         if stream:
             @wraps(previous)
             async def wrapped(*args, **kwargs):
-                check = checker(args, kwargs)
                 request = args[0] if args else kwargs.get("request")
+                if bypass(request):
+                    async with aclosing(previous(*args, **kwargs)) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
+                    return
+                check = checker(args, kwargs)
                 args, kwargs, appended = await arguments(args, kwargs)
                 try:
                     await check()
@@ -410,8 +481,10 @@ class ReplyMediaAdapter:
         else:
             @wraps(previous)
             async def wrapped(*args, **kwargs):
-                check = checker(args, kwargs)
                 request = args[0] if args else kwargs.get("request")
+                if bypass(request):
+                    return await previous(*args, **kwargs)
+                check = checker(args, kwargs)
                 args, kwargs, appended = await arguments(args, kwargs)
                 try:
                     await check()
@@ -421,6 +494,10 @@ class ReplyMediaAdapter:
                         await check()
                         raise
                     await check()
+                    budget = getattr(request, "_mdp_reply_budget", None)
+                    if (budget and budget["done"] + 1 >= budget["steps"]
+                            and getattr(response, "tool_calls", None)):
+                        response.tool_calls = []
                     return response
                 finally:
                     _drop_message(request, appended)
@@ -458,7 +535,8 @@ class ReplyMediaAdapter:
         finally:
             state["running"] = False
 
-    def stage(self, request, prepared_incoming, *, event=None, retained=None, controlled=False) -> int:
+    def stage(self, request, prepared_incoming, *, event=None, retained=None,
+              controlled=False, duplicates=None) -> int:
         if self._closed:
             raise ReplyMediaPreparationError("reply media adapter is closed")
         rows = list(prepared_incoming or [])
@@ -492,6 +570,30 @@ class ReplyMediaAdapter:
                 snapshots.append(deepcopy(_signature(message)))
             snapshots.append(deepcopy(_signature(note)))
             kept = {"ids": tuple(ids), "protected": snapshots}
+        dup_ids = []
+        if retained is None and duplicates:
+            # 只有调用方明确声明「这条提示词其实已经以同一 message_id 留在历史上」才压制，
+            # 不从相似文本或旧备注反推归属。压制只影响本轮追加的那条正文。
+            for mid in duplicates:
+                if not isinstance(mid, str) or not mid or mid != mid.strip():
+                    raise ReplyMediaPreparationError("invalid duplicate reply id")
+                hits = [i for i, m in enumerate(history)
+                        if _get(m, "role") == "user" and _mid(_get(m, "content")) == mid]
+                sources = [i for i, p in enumerate(prompts)
+                           if _mid(getattr(p, "content", None)) == mid]
+                if len(hits) != 1 or len(sources) != 1:
+                    raise ReplyMediaPreparationError("duplicate reply id is not unique")
+                row = rows[sources[0]]
+                content = row if isinstance(row, list) else _get(row, "content")
+                if _has_images(content):
+                    # 带图消息：历史那份也带着这张图（同一 message_id）才压制追加副本；
+                    # 两边张数不一致时说明历史只留了拼图/静帧，宁可整条保留。
+                    held = message_image_paths(history[hits[0]])
+                    if not held or len(held) != len(image_paths(content)):
+                        raise ReplyMediaPreparationError("duplicate reply id carries prepared images")
+                dup_ids.append(mid)
+        if dup_ids:
+            kept = {"ids": tuple(dup_ids), "protected": [], "verify": False}
         if kept is not None or controlled:
             # Only the engine's successful window takeover can authorize a plain anchor.
             # Reuse the retained branch's exact ordered history, never infer ownership
@@ -526,7 +628,7 @@ class ReplyMediaAdapter:
                                 "retained": kept})
         return len(rows)
 
-    def _wire_request(self, request):
+    def _wire_request(self, request, *, preview=False):
         mark = getattr(request, _MARK, None)
         if not isinstance(mark, dict) or mark.get("token") is not self._token:
             return request
@@ -537,17 +639,18 @@ class ReplyMediaAdapter:
             # assemble_prompt may insert/replace/remove exactly one leading system.
             # Everything else is the complete, ordered staged base history, not a
             # substring search for whichever retained user/note happens to match.
+            verify = kept.get("verify", True)
             leading = bool(messages and _get(messages[0], "role") == "system")
-            if not getattr(request, "system_prompt", None):
+            if verify and not getattr(request, "system_prompt", None):
                 current_system = _signature(messages[0]) if leading else None
                 if current_system != kept["leading_system"]:
                     raise ReplyMediaPreparationError("retained reply history changed after staging")
             history_start = int(leading)
             history_end = history_start + len(kept["history"])
-            if tuple(_signature(m) for m in messages[history_start:history_end]) != kept["history"]:
+            if verify and tuple(_signature(m) for m in messages[history_start:history_end]) != kept["history"]:
                 raise ReplyMediaPreparationError("retained reply history changed after staging")
             # Tool continuation may append new messages, never a duplicate round.
-            if any(_signature(m) in kept["protected"] for m in messages[history_end + 1:]):
+            if verify and any(_signature(m) in kept["protected"] for m in messages[history_end + 1:]):
                 raise ReplyMediaPreparationError("retained reply history changed after staging")
         prompts = list(getattr(request, "user_prompt", None) or [])
         message_prompts = [p for p in prompts if getattr(p, "name", "") == "message"]
@@ -604,7 +707,7 @@ class ReplyMediaAdapter:
                     raise ReplyMediaPreparationError("unexpected native parts in staged reply")
                 candidates.append(i)
         if (len(candidates) != 1 or (not projected and kept is None)
-                or kept is not None and candidates != [history_end]):
+                or kept is not None and kept.get("verify", True) and candidates != [history_end]):
             raise ReplyMediaPreparationError("cannot uniquely locate assembled incoming reply media")
         position = candidates[0]
         replacement = []
@@ -617,6 +720,22 @@ class ReplyMediaAdapter:
             replacement.append(item)
         wire = copy(request)
         wire.messages = deepcopy(messages[:position] + replacement + messages[position + 1:])
+        # 用户 m29577：工具续步里宿主补的「Media returned by tool call(s)」附图消息
+        # 带真图却没有编号；沿着前文已有的〔图 #N〕接着编，模型能按图号对上。
+        wire.messages = _label_tool_media_images(wire.messages)
+        # The initial projection ends at this batch. When the real call arrives,
+        # remember only its replacement rows, not later tools or original media.
+        if preview:
+            mark["projection_count"] = len(replacement)
+        elif "projection_count" in mark and "sent_parts" not in mark:
+            mark["sent_parts"] = replacement
+        if not preview and self.on_display is not None:
+            try:
+                self.on_display(getattr(request, "_mdp_reply_round", None), wire.messages,
+                                position + len(replacement))
+            except Exception:
+                if self.logger:
+                    self.logger.debug("[multi-decision] 未取得续步展示副本", exc_info=True)
         # Prevent reprocessing if base chat_stream delegates to wrapped chat.
         setattr(wire, _MARK, None)
         return wire
@@ -643,7 +762,7 @@ class ReplyMediaAdapter:
             # and source validation still goes through _wire_request below.
             assembled.messages.append({"role": "user", "content": "".join(
                 prompt.to_string() for prompt in assembled.user_prompt)})
-        return self._wire_request(assembled).messages
+        return self._wire_request(assembled, preview=True).messages
 
     def unstage(self, request):
         """Remove only this adapter's own request marker after a failed preparation."""
@@ -657,6 +776,8 @@ class ReplyMediaAdapter:
         self._closed = True
         self._on_failure = None
         self._on_check = None
+        self._on_client = None
+        self.on_display = None
         if self._manager is not None and self._factory is not None:
             _restore(self._manager, "get_model_client", self._factory)
         for ref in self._clients:

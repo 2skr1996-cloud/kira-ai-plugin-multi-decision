@@ -30,7 +30,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _SITE_SUFFIX_RE = re.compile(r"\s*[_\-–—|]\s*(?:哔哩哔哩|bilibili).*$", re.I)
 _SPACE_RE = re.compile(r"\s+")
 
-_ALLOWED_HOSTS = ("bilibili.com", "b23.tv")
+_ALLOWED_HOSTS = ("bilibili.com", "b23.tv", "bili2233.cn")
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/120 Safari/537.36")
 
@@ -178,6 +178,35 @@ class LinkTitles:
         if not title:
             return {"ok": False, "detail": "没有取到标题"}
         return {"ok": True, "title": title, "cached": False}
+
+    # ---------- 缓存账本 ----------
+    def stats(self) -> dict:
+        """缓存页用：条数与文件占用。"""
+        items = self._load()
+        try:
+            size = int(self.path.stat().st_size) if self.path.exists() else 0
+        except OSError:
+            size = 0
+        return {"count": len(items), "bytes": size}
+
+    def clear(self, cutoff=None) -> int:
+        """清缓存：cutoff=None 全清，否则只删早于 cutoff 的条目。"""
+        with self._lock:
+            items = dict(self._load())
+            if cutoff is None:
+                alive = {}
+            else:
+                alive = {k: e for k, e in items.items()
+                         if float(e.get("t") or 0) >= cutoff}
+            removed = len(items) - len(alive)
+            if removed:
+                self._save(alive)
+                if not alive:
+                    try:
+                        self.path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return removed
 
     # ---------- 抓取 ----------
     def _fetch(self, url: str) -> str:

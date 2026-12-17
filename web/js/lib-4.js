@@ -2,6 +2,26 @@
   // 用户 m17375 第 5 条：决策记录后台预取过一次的会话，别重复预取。
   var ctxDecPrefetched = "";
 
+  function fmtFlowDur(ms){
+    ms = Number(ms) || 0;
+    if(!ms) return "";
+    if(ms < 1000) return ms + "ms";
+    return (ms / 1000).toFixed(1) + "s";
+  }
+  function fmtFlowBytes(n){
+    n = Number(n) || 0;
+    if(!n) return "";
+    return (n / 1024).toFixed(1) + " KB";
+  }
+  function flowStatusText(s){
+    s = String(s || "").toLowerCase();
+    if(s === "done" || s === "completed") return "完成";
+    if(s === "error" || s === "failed") return "出错";
+    if(s === "stopped" || s === "cancelled") return "已停止";
+    if(s === "running") return "进行中";
+    return s || "未知";
+  }
+
 
   // 用户 m07898：主模型失败切备用时，主模型那条真实报错以前会被备用成功的结果盖掉，
   // 记录页只剩一个「备用」徽标，看不出为什么换。这里把它并进保留的「决策理由」悬停说明。
@@ -29,9 +49,32 @@
     return String(e == null ? "" : e).replace(/\s+/g, " ").trim();
   }
 
+  // 用户 m00669（2026-12-07）：窗口条数按真实进入上下文的条数算——
+  // 窗口里的 bot 回复、决策注记都算，待发也算；只把按条注入的中期摘要排除。
+  function realWindowCount(r){
+    var sn = Number(r.window_summary_n) || 0;
+    var total;
+    if(typeof r.window_total === "number"){
+      total = r.window_total;
+    } else if(typeof r.window_counted === "number"){
+      total = Math.max(0, r.window_counted - sn);
+    } else if(typeof r.window_user === "number"){
+      total = r.window_user;
+    } else {
+      total = 0;
+    }
+    var pend = (typeof r.window_pending_count === "number")
+      ? (Number(r.window_pending_count) || 0)
+      : (Number(r.window_pending_user) || 0);
+    return Math.max(0, (Number(total) || 0) + pend);
+  }
+
   function decisionConcl(r){
     if(r.failed){
       return "<span class='dcon bad'>决策失败</span>";
+    }
+    if(r.smart_trim_forced){
+      return "<span class='dcon force'>强制裁切</span>";
     }
     if(r.decision_reply){
       // 用户 m35302：建议回复之后没等到回复请求 —— 结论照旧写「建议回复」（那确实是它判的），
@@ -46,6 +89,8 @@
       }
       return "<span class='dcon'>建议回复</span>";
     }
+    var sticker = decisionStickerResult(r);
+    if(sticker) return decisionStickerHtml(sticker);
     return "<span class='dcon no'>建议不回</span>";
   }
 
@@ -79,33 +124,6 @@
 
   // v4.87 手机适配：窄屏把表格画成卡片，每格用 ::before 显示列名。
   // 列名直接从表头 <th> 的文本取，不另写一份文案——表头改了这里自动跟着变。
-  // 桌面端不读 data-label，渲染结果一个字都不变。
-  // 性能：两张记录表（renderCtxDecisions / renderCtxRounds）现在拼 HTML 时就把
-  // data-label 写进每个 <td>，不再渲染完再遍历一遍；这个函数保留给别处按需调用。
-  function labelTableCells(box){
-    if(!box) return;
-    var table = box.querySelector(".tbl table");
-    if(!table) return;
-    var ths = table.querySelectorAll("thead th");
-    if(!ths.length) return;
-    var labels = [];
-    for(var i = 0; i < ths.length; i++) labels.push((ths[i].textContent || "").trim());
-    var rows = table.querySelectorAll("tbody tr");
-    for(var r = 0; r < rows.length; r++){
-      var tr = rows[r];
-      // 详情行是一整格（colspan），不挂列名
-      if(tr.classList && tr.classList.contains("round-detail")) continue;
-      var cells = tr.children, k = 0;
-      for(var c = 0; c < cells.length; c++){
-        var td = cells[c];
-        if(!td || td.tagName !== "TD") continue;
-        if(td.hasAttribute("colspan")) continue;
-        var lb = labels[k] || "";
-        if(lb) td.setAttribute("data-label", lb);
-        k++;
-      }
-    }
-  }
 
   // 用户 m11430：日期以前在 1839px 就藏了，那时时间列还有 22px 余量。改成按实测判断——
   // 时间列扣掉内边距后余量不足 3px 才藏日期；不够时先从「回复内容 / 决策理由」那列借（它本来就是
@@ -494,7 +512,8 @@
       html += "<td class='lft rtxt' data-label='决策理由' title='" + esc(tip) + "'><span class='ell'>" + esc(body) + "</span></td>";
       // 用户 m15537 第 4 条：渠道单独一列（在模型列左边），模型格只留模型名。
       // 用户 m02449：渠道列不换行，装不下就省略号截尾。
-      html += "<td class='chc' data-label='渠道' title='" + esc(mch) + "'>" +
+      // 2026-12-02（用户 m16011）：渠道列不会被截断，悬停文案与可见文字完全一样，删掉 title。
+      html += "<td class='chc' data-label='渠道'>" +
               (mch ? "<span class='chw'>" + esc(mch) + "</span>" : "<span class='dim'>—</span>") + "</td>";
       html += "<td class='mdl' data-label='决策模型'>" +
               "<span class='mn'><span class='mnt'>" + esc(mlabFull) + "</span>" +
@@ -507,15 +526,12 @@
       html += "<td class='num' data-label='用时'>" + (el ? fmtDur(el) : "<span class='dim'>—</span>") + "</td>";
       // 看图张数跟着「窗口条数」走：那是这一轮喂进去多少内容，放结论格里会把
       // 「理由」列挤窄、整行被撑成好几行（真机截图见过）。
-      // v4.57（用户 m29312）：这一格跟回复表、走势柱同口径——只数用户消息，并且把
-      // 「待发」那批一起算上（决策读的就是窗口 + 待发）。以前写的是含 bot 的总数，
-      // 同一轮柱子写 14、表格写 27，两个数对不上，看着像消息被吞了。
-      // 用户 m02038 第 4 条：这一格只写「上下文窗口里总共有多少条」+「请求里实际带了多少张图」。
-      // 待发不再单独标出来——它还没并进窗口，混进条数里会让人以为窗口有 50 多条。
-      var dTot = Number(r.window_total) || 0;
-      var dUser = (typeof r.window_user === "number" && r.window_user > 0) ? r.window_user : dTot;
+      // 用户 m00669（2026-12-07）：这一格算真实进入上下文的条数——窗口里的
+      // bot 回复、决策注记和待发都算，只把按条注入的中期摘要排除。走势柱仍按
+      // 它自己的「只数 user」口径画，两者不再强行对齐。
+      var dShow = realWindowCount(r);
       // 用户 m13767：这一格里的「N 条」和标签锁在一行——以前标签会掉到第二行，看着像两行数据。
-      html += "<td class='num' data-label='窗口条数'><span class='wn'>" + (dTot || dUser) + " 条" + itag + "</span></td>";
+      html += "<td class='num' data-label='窗口条数'><span class='wn'>" + dShow + " 条" + itag + "</span></td>";
       html += "<td class='num tokc' data-label='token（入/出）'>" + (tk.input
         ? "<span class='tokw'>" + tokText(tk.input) + " / " + tokText(tk.output) + "</span>"
         : "<span class='dim'>—</span>") + "</td>";
@@ -533,7 +549,9 @@
       var tp = Number(r.trigger_prob) || 0;
       var dsrc = String(r.decision_source || "");
       var tcell;
-      if(tp > 0){
+      if(r.smart_trim_forced){
+        tcell = "强制裁切";
+      } else if(tp > 0){
         // 用户 m02038 第 7 条：写成「2% 概率」。窄屏下百分号会被折到下一行，
         // 所以整段套 nowrap（以前是靠数字和 % 之间的不换行空格粘住，看着多个空格）。
         // 用户 m11430：窄屏下这格只有 58px，锁死一行会压到右边；改成宽屏锁一行、窄屏折行。
@@ -555,8 +573,9 @@
     fitCols();
     // 展开着的那几行原样塞回去：节点是从上一版表格里捞的，内容还在，不用重新请求
     box.querySelectorAll("[data-detail]").forEach(function(row){
-      var old = ctxDecisionDetails[row.getAttribute("data-detail")];
+      var name = row.getAttribute("data-detail"), old = ctxDecisionDetails[name];
       if(!old) return;
+      refreshRecordTrimStatus(old, name, true);
       row.parentNode.replaceChild(old, row);
       if(old.previousElementSibling) old.previousElementSibling.classList.toggle("open", old.style.display !== "none");
     });
@@ -604,21 +623,20 @@
     return esc(EFFORT_LABEL[raw] || raw);
   }
 
-  // 每步明细（只给 title 用）：「1步 12.3% · 2步 45.6% · …」，超过 6 步只写前 6 步。
-  function stepDetailText(ss, key, unit){
-    if(!Array.isArray(ss) || !ss.length) return "";
-    var out = [], show = Math.min(ss.length, 6);
-    for(var i = 0; i < show; i++){
-      var o = ss[i] || {};
-      var v = o[key];
-      // 用户 m15537：中转站只报未命中那截时，这一步算不出比例（后端给 null），
-      // 明细里写「—」而不是跳过，免得「5 步 29.2%」被读成五步的平均。
-      if(v === null || v === undefined || v === "" || isNaN(Number(v))){ out.push((i + 1) + "步 —"); continue; }
-      out.push((i + 1) + "步 " + Number(v).toFixed(1) + unit);
-    }
-    if(ss.length > show) out.push("+" + (ss.length - show) + "步");
-    return out.join(" · ");
+  // 子代理没有显式设置思考等级时，宿主会跟随模型自身设置；不能显示成「—」，
+  // 也不能硬写一个等级。记录里带了显式值才显示真实等级。
+  function flowEffortHtml(f){
+    var u = (f && f.usage) || {};
+    var s = (f && f.subagent_flow_summary) || {};
+    var v = (f && f.reasoning_effort !== null && f.reasoning_effort !== undefined) ? f.reasoning_effort
+          : (f && f.effort !== null && f.effort !== undefined) ? f.effort
+          : (u.reasoning_effort !== null && u.reasoning_effort !== undefined) ? u.reasoning_effort
+          : (s.reasoning_effort !== null && s.reasoning_effort !== undefined) ? s.reasoning_effort
+          : (s.effort !== null && s.effort !== undefined) ? s.effort : null;
+    if(v === null || v === undefined || !String(v).trim()) return "<span class='dim'>默认</span>";
+    return effortCellHtml(v);
   }
+
 
   function renderCtxRounds(items, preserveDetails){
     // 三页共用一个容器：隐藏时只更新数据，不绘制回复表。
@@ -678,6 +696,57 @@
             "<th class='lft'>命中<wbr>预估</th>" +
             "<th class='lft'>缓存<wbr>命中</th><th class='lft'>触发<wbr>类型</th></tr></thead><tbody>";
     shown.forEach(function(r){
+      // 用户 m53816：子代理流程是记录列表里独立的一条，排在派发那次调用与回传之间。
+      // 模型 / token / 缓存优先取宿主子代理用量里的真实值，只有估算值才标「≈」；取不到的留「—」。
+      if(String(r.kind || "") === "subagent_flow"){
+        var sf = r.subagent_flow_summary || {};
+        var sfRounds = Number(sf.rounds) || 0;
+        var sfMsgs = Number(sf.steps) || 0;
+        var sfTools = Number(sf.tool_calls) || 0;
+        var sfTitle = String(sf.title || "子代理");
+        var sfRes = String(sf.result || "").replace(/\s+/g, " ").trim();
+        var sfErr = String(sf.error || "").trim();
+        var sfEst = !!sf.usage_estimated;
+        var sfModel = String(sf.model || "").trim();
+        var sfProvider = String(sf.provider || "").trim();
+        var sfIn = Number(sf.input_tokens) || 0;
+        var sfOut = Number(sf.output_tokens) || 0;
+        var sfTok = (sfIn || sfOut) ? tokText(sfIn) + " / " + tokText(sfOut) : "";
+        var sfDur = fmtFlowDur(sf.elapsed_ms);
+        var sfVol = fmtFlowBytes(sf.payload_bytes);
+        var sfCache = (sf.cache_hit === null || sf.cache_hit === undefined) ? "" :
+                      Number(sf.cache_hit).toFixed(1) + "%";
+        var sfTip = sfTitle + " · " + flowStatusText(sf.status) + " · " + sfRounds + " 轮" +
+                    (sfMsgs && sfMsgs !== sfRounds ? "（" + sfMsgs + " 条消息）" : "") +
+                    (sfTools ? "；工具 " + sfTools + " 次" : "") +
+                    (sfModel ? "；模型：" + sfModel : "") + (sfTok ? "；token：" + sfTok : "") +
+                    (sfDur ? "；用时：" + sfDur : "") + (sfCache ? "；缓存：" + sfCache : "") +
+                    (sfRes ? "；结果：" + sfRes : "") + (sfErr ? "；错误：" + sfErr : "") +
+                    (sfEst ? "；用量按宿主子代理用量时间窗估算" : "");
+        html += "<tr class='round-row flow-row' data-round='" + esc(r.name) + "'>";
+        html += "<td class='num' data-label='时间'>" + fmtTimeHtml(r.ts) + "</td>";
+        html += "<td class='res' data-label='结果'><span class='tag flow'>子代理</span></td>";
+        html += "<td class='lft rtxt' data-label='回复内容' title='" + esc(sfTip) + "'><span class='ell'>" +
+                esc(sfRes ? (sfTitle + "：" + sfRes) : sfTitle) + "</span></td>";
+        html += "<td class='chc' data-label='渠道'>" +
+                (sfProvider ? esc(sfProvider) : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='mdl' data-label='回复模型'>" +
+                (sfModel ? "<span class='mn'><span class='mnt'>" + (sfEst ? "≈" : "") + esc(sfModel) + "</span></span>"
+                         : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='eff' data-label='思考'>" + flowEffortHtml(r) + "</td>";
+        html += "<td class='num' data-label='防抖'><span class='dim'>—</span></td>";
+        html += "<td class='num' data-label='用时'>" + (sfDur ? sfDur : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='num' data-label='窗口条数'>" + (sfRounds ? sfRounds + " 轮" : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='num tokc' data-label='token（入/出）'>" +
+                (sfTok ? (sfEst ? "≈" : "") + sfTok : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='num vol' data-label='体积估算'>" + (sfVol ? sfVol : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='num' data-label='命中预估'><span class='dim'>—</span></td>";
+        html += "<td class='num' data-label='缓存命中'>" +
+                (sfCache ? (sfEst ? "≈" : "") + sfCache : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='lft' data-label='触发类型'>子代理</td></tr>";
+        html += "<tr class='round-detail' data-detail='" + esc(r.name) + "' data-cspan='14' style='display:none'><td colspan='14'><div class='hint'>加载中…</div></td></tr>";
+        return;
+      }
       var tk = r.tokens || {};
       html += "<tr class='round-row' data-round='" + esc(r.name) + "'>";
       // v4.78（用户 2026-11-07 第 5 条）：回复记录不再显示快照编号。编号是「实时窗口快照」
@@ -710,7 +779,7 @@
         html += "<td class='chc' data-label='渠道'><span class='dim'>—</span></td>";
         html += "<td class='mdl' data-label='回复模型'><span class='dim'>—</span></td>";
       }else{
-        html += "<td class='chc' data-label='渠道' title='" + esc(rpv) + "'>" + (rpv ? "<span class='chw'>" + esc(rpv) + "</span>" : "<span class='dim'>—</span>") + "</td>";
+        html += "<td class='chc' data-label='渠道'>" + (rpv ? "<span class='chw'>" + esc(rpv) + "</span>" : "<span class='dim'>—</span>") + "</td>";
         html += "<td class='mdl' data-label='回复模型'>" +
                  "<span class='mn'><span class='mnt'>" + esc(rmd || "—") + "</span></span></td>";
       }
@@ -748,15 +817,17 @@
       html += "<td class='num' data-label='用时'>" + durCell + "</td>";
       // 用户 m02038 第 4 条：这一格只写「上下文窗口里总共有多少条」+「请求里实际带了多少张图」。
       // 待发不再单独标出来——它还没并进窗口，混进条数里会让人以为窗口有 50 多条。
-      var wUser = (typeof r.window_user === "number") ? r.window_user : 0;
-      var wAll = r.window_total || r.window_counted || 0;
+      // 用户 m00669（2026-12-07）：同决策表，窗口条数算真实上下文，只排除摘要。
+      var wShow = realWindowCount(r);
+      var wHas = (typeof r.window_total === "number") || (typeof r.window_counted === "number")
+        || (typeof r.window_user === "number") || wShow > 0;
       // 图片：请求里实际带了多少张（含转发实际暴露的、历史里的、待发的），不是窗口里出现过多少张。
       var rimg = Number(r.image_count) || 0;
       var rimgB = Number(r.image_base64_estimated_bytes) || 0;
       var rimgTag = rimg
         ? " <span class='dim'>· 图" + rimg + "</span>"
         : "";
-      html += "<td class='num' data-label='窗口条数'>" + ((wAll || wUser) ? (wAll || wUser) + " 条"
+      html += "<td class='num' data-label='窗口条数'>" + (wHas ? wShow + " 条"
                                      : "<span class='dim'>—</span>") +
                 rimgTag + "</td>";
       // 字符数 / 字符每 token / 文本体积各占一列：原来三条全挤在 token 单元格
@@ -859,8 +930,9 @@
     // 列名在拼 HTML 时已经写进每个 <td> 的 data-label，这里不再二次遍历。
     fitCols();
     box.querySelectorAll("[data-detail]").forEach(function(row){
-      var old = ctxRoundDetails[row.getAttribute("data-detail")];
+      var name = row.getAttribute("data-detail"), old = ctxRoundDetails[name];
       if(!old) return;
+      refreshRecordTrimStatus(old, name, false);
       row.parentNode.replaceChild(old, row);
       if(old.previousElementSibling) old.previousElementSibling.classList.toggle("open", old.style.display !== "none");
     });
@@ -936,28 +1008,36 @@
     return n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n);
   }
 
-  // 老 trace 里 sent.text 存的是 MessageChain([Text('...')]) 这种对象字面量
-  // （v2.63 起后端改存纯文本，但盘上已有的记录得在这儿救一下）
-  function chainPlain(s){
-    s = String(s || "");
-    if(s.indexOf("MessageChain(") !== 0) return s;
-    // 框架的 __repr__ 长这样：MessageChain([Text(正文), Text(正文2)])
-    // 正文里可能带括号，所以按括号配对切，不能只用正则贪婪匹配
-    var out = "", i = 0;
-    for(;;){
-      var a = s.indexOf("Text(", i);
-      if(a < 0) break;
-      var j = a + 5, depth = 1;
-      while(j < s.length){
-        var ch = s.charAt(j);
-        if(ch === "(") depth++;
-        else if(ch === ")"){ depth--; if(depth === 0) break; }
-        j++;
-      }
-      out += s.slice(a + 5, j);
-      i = j + 1;
-    }
-    return out || s;
+
+  // 记录页 ①–⑤ 的标题和副标题只在这里生成，三档与决策/回复两页共用。
+  var RECORD_SEQ_TITLES = {
+    sys: "① 系统提示词",
+    hist: "② 历史消息",
+    cur: "③ 本轮消息",
+    inj: "④ 注入部分",
+    trace: "⑤ agent 轨迹"
+  };
+  var RECORD_NO_TRACE_HTML = "<div class='tail-note'>这一轮没有轨迹记录。</div>";
+
+  function recordOriginHint(actualRaw){
+    if(!actualRaw) return "本地快照投影";
+    return actualRaw.boundUnknown ? "历史分界未保存，列出完整组装内容" : "实际发送 · 组装消息原文";
+  }
+  function recordSeqSystemSub(chars, names){
+    return "· " + chars + " 字符 · " + names + " 项 · 固定系统内容；缓存状态以轨迹 token 统计为准";
+  }
+  function recordSeqHistorySub(count, chars, preLen, hits, miss, source){
+    var s = "· " + count + " 条 · " + chars + " 字符";
+    if(preLen >= 0) s += " · 本地前缀复用 " + hits + " 条 · 非前缀 " + miss + " 条" +
+      (source === "legacy_record_estimate" ? "；旧记录估算，非缓存实测" : "；非缓存实测");
+    else if(source === "unknown") s += " · 本地前缀未知";
+    return s;
+  }
+  function recordSeqCurrentSub(count, chars, hint){
+    return "· " + count + " 条 · " + chars + " 字符 · " + hint;
+  }
+  function recordSeqInjectionSub(segs, chars){
+    return "· " + segs + " 段 · " + chars + " 字符 · 插件注入与宿主动态段，不是聊天消息";
   }
 
   // 三档共用折叠头，单步也显示真实 token 与命中统计。
@@ -973,9 +1053,16 @@
       h += "<span class='tk'>模型调用 " + Number(modelSeconds.toFixed(3)) + " 秒</span>";
     }
     h += "<span class='tk'>输入 " + tokText(tot.input_tokens) + " · 输出 " + tokText(tot.output_tokens) + "</span>";
+    // 旧记录里 cache_hit 可能缺字段，但上游已经回报了 cached_tokens；按同一口径补齐，
+    // 0 也不能悄悄消失。
+    var hitPct = tot.cache_hit;
+    if((hitPct === null || hitPct === undefined) && tot.cached_tokens !== null && tot.cached_tokens !== undefined
+       && Number(tot.input_tokens) > 0){
+      hitPct = Number((Number(tot.cached_tokens) * 100 / Number(tot.input_tokens)).toFixed(1));
+    }
     if(unreported) h += "<span class='tk'>缓存命中 上游未报</span>";
-    else if(tot.cache_hit !== null && tot.cache_hit !== undefined) h += "<span class='tk'>缓存命中 " + tot.cache_hit + "%</span>";
-    return h + "<span class='dim'>（思考 · 工具调用与返回 · token）</span>";
+    else if(hitPct !== null && hitPct !== undefined) h += "<span class='tk'>缓存命中 " + hitPct + "%</span>";
+    return h;
   }
 
   // v4.88（用户 m12096 图3 / 图4）：④ 的「调用工具」和「工具返回」以前直接复用 ①②③ 的
@@ -985,6 +1072,7 @@
   // 共享的 toolCallList / toolBodyHtml 一个字都不改，①②③ 继续用它们。
   var TCALL_ARG_MAX = 120;   // 参数值超过这个字数就折进 details
   var TRES_TEXT_MAX = 200;   // 文本返回超过这个字数就折进 details
+  var TRES_RULE_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 
   // 参数值可能是字符串、数字、对象、数组：字符串原样，其余 JSON 化，认不出就 String()
   function traceArgText(v){
@@ -996,6 +1084,7 @@
   // 一次调用一张卡：卡头工具名 + 参数个数，正文一行一个参数（.k 键 / .v 值）
   function traceCallHtml(calls){
     if(!calls || !calls.length) return "";
+    calls = tcOf({tool_calls:calls});
     var h = "<div class='tcall-cards'>";
     for(var i = 0; i < calls.length; i++){
       var c = calls[i] || {};
@@ -1003,6 +1092,7 @@
       var a = toolArgsOf(c), keys = a ? Object.keys(a) : [];
       h += "<div class='tcall-card'>" +
            "<div class='tcall-hd'><span class='tcall-name'>" + esc(name) + "</span>" +
+           (c.id ? "<span class='dim'>" + esc(c.id) + "</span>" : "") + rawNoteHtml(c) +
            "<span class='tcall-n'>" + (keys.length ? keys.length + " 个参数" : "无参数") + "</span></div>" +
            "<div class='tcall-args'>";
       if(keys.length){
@@ -1020,7 +1110,7 @@
         }
       } else {
         // 参数不是对象（有的工具直接塞一段字符串），认不出就原文，别硬拆
-        var raw = c.args == null ? "" : String(c.args);
+        var raw = traceArgText(c.args);
         h += "<div class='tcall-raw'>" + esc(raw.trim() || "（无参数）") + "</div>";
       }
       h += "</div></div>";
@@ -1062,6 +1152,52 @@
     return row(esc(String(v)));
   }
 
+  // 工具返回的文本美化：只整理显示，不改原文；认不出的行保持原样。
+  function traceInlineHtml(s){
+    var t = esc(String(s == null ? "" : s));
+    t = t.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+    t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+    return t;
+  }
+  function tracePrettyHead(level, text){
+    var lv = Math.min(3, Math.max(1, Number(level) || 3));
+    return "<div class='tres-ph lv" + lv + "'>" + traceInlineHtml(text) + "</div>";
+  }
+  function tracePrettyPreview(raw){
+    var out = [];
+    String(raw == null ? "" : raw).split(/\r?\n/).forEach(function(line){
+      var s = line.trim();
+      if(!s || TRES_RULE_RE.test(s)) return;
+      s = s.replace(/^[-*]\s+/, "").replace(/^#{1,6}\s+/, "");
+      s = s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
+      out.push(s);
+    });
+    return out.join("\n");
+  }
+  function tracePrettyLines(raw){
+    var out = [];
+    String(raw == null ? "" : raw).split(/\r?\n/).forEach(function(line){
+      var s = line.replace(/\s+$/, "");
+      if(!s.trim() || TRES_RULE_RE.test(s)) return;
+      var m = s.match(/^[-*]\s+(#{1,6})\s+(.+)$/);
+      if(m){ out.push(tracePrettyHead(m[1].length, m[2])); return; }
+      m = s.match(/^\s*(#{1,6})\s+(.+)$/);
+      if(m){ out.push(tracePrettyHead(m[1].length, m[2])); return; }
+      m = s.match(/^[-*]\s+(.+)$/);
+      if(m){ out.push("<div class='tres-li'>" + traceInlineHtml(m[1]) + "</div>"); return; }
+      m = s.match(/^>\s?(.*)$/);
+      if(m){ out.push("<div class='tres-quote'>" + traceInlineHtml(m[1]) + "</div>"); return; }
+      m = s.match(/^([^\s:：]{1,24})\s*[:：]\s*(.+)$/);
+      if(m && !/^[a-z][a-z0-9+.-]*:\/\//i.test(s.trim())){
+        var key = m[1].replace(/\*\*/g, "");
+        out.push("<div class='tres-kv'><span class='k'>" + esc(key) + "</span><span class='v'>" + traceInlineHtml(m[2]) + "</span></div>");
+        return;
+      }
+      out.push("<div class='tres-ln'>" + traceInlineHtml(s) + "</div>");
+    });
+    return out.length ? "<div class='tres-pretty'>" + out.join("") + "</div>" : "";
+  }
+
   // 文本返回按行排；超过 200 字先给开头几行，全文折进 details
   function traceTextBody(raw){
     var lines = function(t){
@@ -1074,15 +1210,20 @@
     // 别把一行切成两半：退到最后一个换行（太靠前就算了）
     var nl = head.lastIndexOf("\n");
     if(nl > 40) head = head.slice(0, nl);
-    return "<div class='tres-body'>" + lines(head) + "</div>" +
-           "<details class='tres-fold'><summary>展开全文（" + raw.length + " 字）</summary>" +
-           "<div class='tres-body full'>" + lines(raw) + "</div></details>";
+    var pv = tracePrettyPreview(head) || head.trim();
+    var body = tracePrettyLines(raw) || lines(raw);
+    return "<details class='tres-fold'><summary>" +
+           "<span class='tres-prev'>" + esc(pv) + "</span>" +
+           "<span class='tres-fold-open'>展开全文（" + raw.length + " 字）</span>" +
+           "<span class='tres-fold-close'>收起全文</span>" +
+           "</summary>" +
+           "<div class='tres-body full'>" + body + "</div></details>";
   }
 
   // 一次返回一张卡：卡头工具名 + 字数 + 类型徽标（JSON / 文本 / 空），正文按类型走
   function traceResultHtml(r){
     r = r || {};
-    var raw = r.content == null ? "" : String(r.content);
+    var raw = r.raw_original != null ? rawRowText(r.raw_original) : rawRowText(r.content);
     var name = String(r.name || "").trim() || "工具";
     var chars = (r.chars === null || r.chars === undefined) ? raw.length : r.chars;
     var tj = tryJson(raw);
@@ -1090,12 +1231,14 @@
     var cls = kind === "JSON" ? "json" : (kind === "空" ? "empty" : "text");
     var h = "<div class='tres-card'>" +
             "<div class='tres-hd'><span class='tres-name'>" + esc(name) + "</span>" +
+            (r.tool_call_id ? "<span class='dim'>" + esc(r.tool_call_id) + "</span>" : "") +
             "<span class='tres-chars'>" + chars + " 字</span>" +
             "<span class='tres-kind " + cls + "'>" + kind + "</span></div>" +
             "<div class='tres-bd'>";
     if(kind === "空") h += "<div class='tres-empty'>（空）</div>";
     else if(kind === "JSON") h += "<div class='tres-json mono'>" + traceJsonTree(tj.v, 0, null) + "</div>";
     else h += traceTextBody(raw);
+    h += rawNoteHtml(r);
     return h + "</div></div>";
   }
 
@@ -1113,18 +1256,169 @@
     return h;
   }
 
-  function traceHtml(tr, unreported){
+  function rawMessageHtml(m, number, pictures){
+    var title = m.seg ? (m.seg === "dynamic_tail" ? "动态·" : "注入·") + m.seg : m.role;
+    var body = m.raw_original == null && m.content !== undefined ? rawParts(m.content, pictures, m.media_aliases) : rawExactOf(m, pictures);
+    var tc = tcRawLine(m);
+    return "[" + number + "] " + esc(rawRowLabel(m, title)) + "\n" + rawTrimTail(body) +
+      (tc ? "\n" + esc(tc) : "") + "\n\n";
+  }
+  // 旧决策仅保存了汇总文本。分段用同轮快照，附件只认决策清单，不能借用聊天图片。
+  function decisionSnapshotView(record, partition, actual){
+    if(!actual || record.decision_wire || actual.historyRows.length || actual.currentRows.length > 1 ||
+       actual.currentRows.some(function(m){return typeof m.content !== "string";})) return actual;
+    var history = partition.messages.slice(0, partition.bound);
+    var current = partition.currentRows.filter(function(m){ return m && !m.seg; });
+    var rows = history.concat(current);
+    var hasSnapshot = rows.length && (/^dec-/.test(record.event_id || "") || rows.some(snapshotMid));
+    if(!hasSnapshot) rows = actual.currentRows;
+    var index = new Map(), byRow = new Map(), unmatched = [], note = "";
+    rows.forEach(function(m){
+      if(m.role !== "user") return;
+      var mid = snapshotMid(m);
+      if(mid) index.set(mid, index.has(mid) ? null : m);
+    });
+    var images = record.decision_images, count = Number(record.decision_image_count);
+    if(record.decision_images_fallback) note = "决策带图失败，最终回退为纯文字。";
+    else if(count > 0){
+      if(!Array.isArray(images) || !images.length) note = "决策记录有 " + count + " 张附图，未保存附件清单。";
+      else if(images.length !== count) note = "决策附图清单与实际记录张数不符，不能确定所发图片。";
+      else images.forEach(function(img){
+        img = img || {};
+        var mid = String(img.mid != null ? img.mid : img.message_id || "");
+        var owner = index.get(mid);
+        if(!owner || !img.path){ unmatched.push({mid:mid, image:img}); return; }
+        if(!byRow.has(owner)) byRow.set(owner, []);
+        byRow.get(owner).push({type:"kira_image_ref", path:img.path, mime:img.mime});
+      });
+    }
+    var projected = rows.map(function(m){
+      var refs = (byRow.get(m) || []).slice();
+      var parts = Array.isArray(m.content) ? m.content : [{type:"text",text:m.content || ""}];
+      var body = [];
+      parts.forEach(function(part){
+        if(part && ["image_url","image","input_image","kira_image_ref"].indexOf(part.type)>=0){
+          var i = refs.findIndex(function(img){return img.path === part.path;});
+          if(i>=0) body.push(refs.splice(i,1)[0]);
+        } else body.push(part);
+      });
+      body = body.concat(refs);
+      if(body.length===1 && body[0] && body[0].type==="text") body = body[0].text;
+      return Object.assign({},m,{content:body,raw_original:body});
+    });
+    var bound = hasSnapshot ? history.length : 0;
+    function chars(list){return list.reduce(function(n,m){return n+rawParts(m.content).length;},0);}
+    history = projected.slice(0,bound); current = projected.slice(bound);
+    var histChars = chars(history), currentChars = chars(current);
+    var sections = actual.sections.map(function(item){
+      if(item.key === "history") return Object.assign({},item,{chars:histChars});
+      if(item.key === "incoming") return Object.assign({},item,{chars:currentChars});
+      return item;
+    });
+    return Object.assign({},actual,{snapshotRows:!!hasSnapshot, historyRows:history, histCount:history.length,
+      currentRows:current,currentCount:current.length,histChars:histChars,currentChars:currentChars,
+      sections:sections,unassigned:unmatched,imageNote:note,summaryOnly:!hasSnapshot});
+  }
+  function decisionImageNote(view, pictures){
+    if(!view) return "";
+    if(view.imageNote) return esc(view.imageNote);
+    return (view.unassigned || []).map(function(item){
+      var id = item.mid ? " · message_id: " + esc(item.mid) : "";
+      return "未能定位到单条消息的附图" + id + " · " + (item.image.path ? pictures.link(item.image) : "[附件路径未保存]");
+    }).join("\n");
+  }
+  function compactThought(value){
+    return String(value == null ? "" : value).split(/\r\n?|\n/).filter(function(line){
+      return line.trim().length > 0;
+    }).join("\n");
+  }
+
+  var RECORD_TRIM_LABELS = {
+    not_requested:"未要求", declined:"暂不裁切", missing:"缺少结果", invalid:"格式错误",
+    pending:"等待执行", approved:"允许未执行", applied:"已裁切"
+  };
+
+  // 列表与详情可能先后到达。只按同会话、同侧、同一份记录推进结算，不从硬线裁切推断。
+  function settleRecordTrim(detail, name, decision){
+    var record = detail.record, status = record && record.trim_status;
+    if(status !== "pending" && status !== "approved") return false;
+    var items = decision ? (ctxDecisionsSid === ctxSid ? ctxDecisions : []) : ctxRounds;
+    var latest = items.find(function(item){ return item.name === name; });
+    if(!latest || (record.event_id && record.event_id !== latest.event_id)) return false;
+    if(latest.trim_status !== "applied" && !(status === "pending" && latest.trim_status === "approved")) return false;
+    detail.record = Object.assign({}, record, {trim_status:latest.trim_status});
+    return true;
+  }
+
+  function recordTrimStatusHtml(record){
+    var status = record && record.trim_status;
+    if(typeof status !== "string" || !Object.prototype.hasOwnProperty.call(RECORD_TRIM_LABELS, status)) return "";
+    var source = record.trim_source === "decision" ? "（决策）" : record.trim_source === "reply" ? "（回复）" : "";
+    return "<div class='hint trim-status' data-trim-status='" + status + "'>智能裁切：" + RECORD_TRIM_LABELS[status] + source + "</div>";
+  }
+
+  // 轮询复用详情节点，只刷新结果行，保留已展开的原文、图片和折叠状态。
+  function refreshRecordTrimStatus(row, name, decision){
+    var hit = roundRecCache[ctxSid + "|" + name];
+    if(!hit || !settleRecordTrim(hit, name, decision)) return;
+    var line = row.querySelector(".trim-status");
+    if(line) line.outerHTML = recordTrimStatusHtml(hit.record);
+  }
+
+  // 旧决策可能只存了最终输出；仍归到轨迹内，不再另列结果或实发。
+  function recordTrace(record, decision, pretty){
+    var tr = record.trace || {}, steps = tr.steps || [];
+    if(!decision) return tr;
+    var saved = record.decision_raw;
+    if(steps.some(function(step){ return step.text && (saved == null || step.text === saved); })) return tr;
+    var list = steps.slice(), last = list[list.length - 1];
+    var step = last ? Object.assign({}, last) : {index:1,raw_note:"按决策记录展示，未保存逐步轨迹"};
+    if(last && last.text){
+      if(!saved || pretty) return tr;
+      step.decision_output = saved;
+    }else if(saved || (pretty && record.decision_reason)){
+      step.text = saved || record.decision_reason;
+    }else{
+      step.raw_note = saved === "" ? "决策模型原始输出为空字符串" : "该记录未保存决策模型原始输出。";
+    }
+    if(last) list[list.length-1] = step;
+    else list.push(step);
+    return Object.assign({},tr,{steps:list});
+  }
+
+  function stepResultText(row, pictures){
+    return row.raw_original != null ? rawExactOf(row, pictures) : rawParts(row.content, pictures, row.media_aliases);
+  }
+  function traceOutputBody(value, decision){
+    var raw = contentText(value);
+    if(decision){
+      var answer = null;
+      try { answer = JSON.parse(raw); } catch(e){}
+      var reply = answer && typeof answer.reply === "boolean" ? answer.reply : decision.decision_reply;
+      var label = typeof reply === "boolean" ? (reply ? "建议回复" : "建议不回") : "";
+      var reason = answer && answer.reason || decision.decision_reason;
+      if(reason) return esc([label, reason].filter(Boolean).join(" · "));
+    }
+    if(!/<msg\b/i.test(raw)) return esc(raw);
+    var body = parseAssistant(raw).map(function(msg){
+      return esc(msg.text) + msg.emojis.map(function(id){return emojiHtml(id);}).join("");
+    }).join("\n");
+    return body.trim() ? body : esc(raw);
+  }
+
+  function traceHtml(tr, unreported, aliases, mixedPictures, decision){
+    var mixed = !!mixedPictures;
     if(!tr || !(tr.steps || []).length) return "";
     var tot = tr.totals || {};
     var steps = tr.steps || [];
     // 展开按钮跟 ①②③ 一样排最左（用户 m33271 图2：④ 的按钮跑到右边去了）
     // 头行跟 ①②③ 共用 .seqh：原来自己一套 .trace-hd，字号/间距/颜色都不同，
     // 用户 m33400 说三档「说了要做一样，结果还是有区别」—— 现在四段一个模子。
-    var h = "<div class='seqh'><span class='mini' data-fold='trace'>展开</span>④ agent 轨迹";
+    var h = "<div class='seqh'><span class='mini' data-fold='trace'>展开</span>" + RECORD_SEQ_TITLES.trace;
     h += traceChips(tr, unreported) + "<span class='grow'></span></div>";
     h += "<div data-foldbody='trace' style='display:none'>";
     h += traceInjectionsHtml(tr, 0);
-    steps.forEach(function(s){
+    steps.forEach(function(s, i){
       h += "<div class='tstep'><div class='th'>第 " + (s.index || 0) + " 步";
       h += "<span class='tk'>入 " + tokText(s.input_tokens) + " · 出 " + tokText(s.output_tokens) + "</span>";
       var sRep = (s.cached_reported === false) || (s.cached_reported === undefined && !!unreported);
@@ -1132,38 +1426,52 @@
         // 用户 m25513：这一步上游没回报缓存，跟上面那格一样写「上游未报」，别只留一个破折号。
         h += "<span class='tk'>命中 上游未报</span>";
       } else if(s.cached_tokens !== null && s.cached_tokens !== undefined){
+        var sHit = s.cache_hit;
+        if((sHit === null || sHit === undefined) && Number(s.input_tokens) > 0){
+          sHit = Number((Number(s.cached_tokens) * 100 / Number(s.input_tokens)).toFixed(1));
+        }
         h += "<span class='tk'>命中 " + tokText(s.cached_tokens) +
-             (s.cache_hit !== null && s.cache_hit !== undefined ? "（" + s.cache_hit + "%）" : "") + "</span>";
+             (sHit !== null && sHit !== undefined ? "（" + sHit + "%）" : "") + "</span>";
       }
       if(s.time_consumed) h += "<span class='tk'>模型调用 " + s.time_consumed + " 秒</span>";
       h += "</div><div class='tb'>";
-      if(s.reasoning){
-        h += "<div class='lbl'>思考</div><div class='think'>" + esc(s.reasoning) + "</div>";
+      if(s.raw_note) h += rawNoteHtml(s);
+      var thought = compactThought(s.reasoning);
+      if(thought){
+        h += "<div class='lbl'>思考</div><div class='think'>" + esc(thought) + "</div>";
       }
-      // v3.58（用户 m16875 图3）：④ 里原来调用工具是「一行等宽字」、工具返回是整块 JSON 平铺
-      // （search 一次就 3862 字）。v4.88（用户 m12096 图3/图4）起轨迹不再复用 ①②③ 的单行
-      // tcall：调用走 traceCallHtml 的参数卡，返回走 traceResultHtml 的结果卡（JSON 缩进树 /
-      // 文本按行 / 空结果）。原文档看 traceRawText，一个字都不改。
-      if((s.tool_calls || []).length){
-        h += "<div class='lbl'>调用工具</div>" + traceCallHtml(s.tool_calls);
+      var calls = s.tool_calls || [], results = s.tool_results || [];
+      if(calls.length){
+        h += "<div class='lbl'>调用工具</div>";
+        if(!mixed) h += traceCallHtml(calls);
+        else tcOf(s).forEach(function(c){
+          var label = [c.name || "工具",c.id,c.raw_note].filter(Boolean).join(" · ");
+          h += "<div class='mixnote'>" + esc(label) + "</div><div class='think mono'>" +
+               esc(traceArgText(c.args) || "(无参数)") + "</div>";
+        });
       }
-      var results = s.tool_results || [];
-      if(results.length){
-        // 卡头已经写了工具名和字数，这里只留一个段标，不再重复一遍
-        h += "<div class='lbl'>工具返回</div>";
-        results.forEach(function(r){ h += traceResultHtml(r); });
+      if(results.length || s.tool_media){
+        if(mixed) h += "<div class='mgrp tool'>";
+        else if(results.length) h += "<div class='lbl'>工具返回</div>";
+        results.forEach(function(r){
+          if(!mixed) h += traceResultHtml(r);
+          else h += toolLineHtml(["工具返回", "tool", r.name, r.tool_call_id, r.raw_note].filter(Boolean).join(" · "),
+            "<div class='mono rawtxt'>" + stepResultText(r, mixedPictures) + "</div>");
+        });
+        if(s.tool_media){
+          var images = Object.assign({media_aliases:aliases,raw_pictures:mixedPictures},s.tool_media);
+          h += toolMediaHtml(images, mixed ? "mixed" : "pretty", mixed);
+        }
+        if(mixed) h += "</div>";
       }
-      if(s.text){
-        // 输出与思考共用块布局；美化提取正文，对照完整保留原始 XML/空白。
-        var outTxt = "";
-        if(VIEW === "mixed") outTxt = s.text;
-        else try{
-          outTxt = (parseAssistant(s.text) || []).map(function(p){ return p.text; })
-                    .filter(function(x){ return !!x; }).join("\n");
-        }catch(e){ outTxt = ""; }
-        h += "<div class='lbl'>" + ((s.tool_calls || []).length ? "这一步的文本" : "输出") + "</div>" +
-             "<div class='think out-blk out mono" + (VIEW === "mixed" ? " rawtxt" : "") + "'>" +
-             esc(outTxt || s.text).replace(/\r/g, "&#13;") + "</div>";
+      var value = s.text;
+      if(value){
+        var output = mixed ? rawParts(value,mixedPictures) : traceOutputBody(value, i === steps.length - 1 && decision);
+        h += "<div class='lbl'>" + (calls.length ? "这一步的文本" : "模型输出") + "</div>" +
+             "<div class='think out-blk'>" + output + "</div>";
+      }
+      if(mixed && s.decision_output){
+        h += "<div class='lbl'>决策模型原始输出</div><div class='think out-blk'>" + rawParts(s.decision_output,mixedPictures) + "</div>";
       }
       h += "</div></div>";
       h += traceInjectionsHtml(tr, Number(s.index || 0));
@@ -1184,30 +1492,38 @@
     return out;
   }
 
-  function traceRawText(tr){
+  function traceRawText(tr, pictures){
     if(!tr || !(tr.steps || []).length) return "(这一轮没有轨迹记录)";
-    var s = "";
-    s += traceInjectionRaw(tr, 0);
+    function text(v){ return pictures ? esc(String(v)) : String(v); }
+    function output(value){
+      return indent(rawParts(value, pictures));
+    }
+    var s = text(traceInjectionRaw(tr, 0));
     (tr.steps || []).forEach(function(st){
       var head = "第 " + (st.index || 0) + " 步";
       var meta = "入 " + tokText(st.input_tokens) + " · 出 " + tokText(st.output_tokens);
       if(st.cached_tokens !== null && st.cached_tokens !== undefined) meta += " · 命中 " + tokText(st.cached_tokens);
       if(st.time_consumed) meta += " · 模型调用 " + st.time_consumed + " 秒";
-      s += "┌─ " + head + " " + "─".repeat(Math.max(4, 54 - head.length)) + "\n";
-      s += "│  " + meta + "\n";
-      s += "└" + "─".repeat(58) + "\n";
-      if(st.reasoning) s += "  [思考]\n" + indent(st.reasoning) + "\n";
-      (st.tool_calls || []).forEach(function(c){
-        s += "  [调用工具] " + c.name + "\n" + indent(c.args || "(无参数)") + "\n";
+      s += text("┌─ " + head + " " + "─".repeat(Math.max(4, 54 - head.length)) + "\n│  " + meta + "\n└" + "─".repeat(58) + "\n");
+      if(st.raw_note) s += text("  [说明] " + st.raw_note + "\n");
+      var thought = compactThought(st.reasoning);
+      if(thought) s += "  [思考]\n" + text(indent(thought)) + "\n";
+      tcOf(st).forEach(function(c){
+        var label = [c.name || "工具", c.id, c.raw_note].filter(Boolean).join(" · ");
+        s += "  [调用工具] " + text(label) + "\n" + text(indent(traceArgText(c.args) || "(无参数)")) + "\n";
       });
       (st.tool_results || []).forEach(function(x){
-        s += "  [工具返回] " + (x.name || "") + "\n" + indent(x.content || "") + "\n";
+        var label = [x.name || "工具", x.tool_call_id, x.raw_note].filter(Boolean).join(" · ");
+        s += "  [工具返回] " + text(label) + "\n" + indent(stepResultText(x, pictures)) + "\n";
       });
-      if(st.text) s += "  [这一步的输出]\n" + indent(st.text) + "\n";
-      s += "\n";
-      s += traceInjectionRaw(tr, Number(st.index || 0));
+      if(st.tool_media){
+        s += text("  [" + rawRowLabel(st.tool_media, "user") + "]\n") + indent(rawExactOf(st.tool_media, pictures)) + "\n";
+      }
+      if(st.text) s += "  [这一步的输出]\n" + output(st.text) + "\n";
+      if(st.decision_output) s += "  [决策模型原始输出]\n" + output(st.decision_output) + "\n";
+      s += "\n" + text(traceInjectionRaw(tr, Number(st.index || 0)));
     });
-    return s.replace(/\n+$/, "");
+    return rawTrimTail(s);
   }
 
   // 原文模式排版用：每行缩进两格（"│   " 那种框线在等宽字体里更好读）
@@ -1233,8 +1549,17 @@
   // 永远不相等，③ 于是把本轮那几条画了两遍（图4/图5 的红框重复）。这里统一先按
   // message_id 认人，认不出来再去掉开头的时间戳/日期戳比正文，只比、不动。
   function midOfText(t){
-    var m = String(t == null ? "" : t).match(/message_id:\s*(-?\d+)/);
-    return m ? m[1] : "";
+    // 只认消息头；网页 UUID 不能截成开头几位数字，也不能借用引用里的编号。
+    var head = String(t == null ? "" : t).replace(/^\s*(?:\[(?!(?:Reply|Forward)\b)[^\[\]\r\n]*?\d{1,2}:\d{2}[^\[\]\r\n]*\]\s*)?/i, "");
+    var m = head.match(/^\[message_id:[ \t]*([^\]\r\n]{1,200})\]/i);
+    return m ? m[1].trim() : "";
+  }
+  // 原文档用 rawContent 保留完整 JSON；识别消息只看外层头，不能把多段数组当成 JSON 字符串比。
+  function snapshotMid(m){
+    if(!m) return "";
+    var id = m.message_id == null ? m.platform_message_id : m.message_id;
+    if((typeof id === "string" || typeof id === "number") && String(id).trim()) return String(id).trim();
+    return midOfText(displayTextOf(m.content === undefined ? m : {raw:m.content}));
   }
   function headlessText(t){
     var s = String(t == null ? "" : t);
@@ -1245,10 +1570,8 @@
     }
     return s.trim();
   }
-  // 同源注记在 messages 带声明，在 incoming 只存正文。仅在双方都是注记时
-  // 忽略这层展示声明；用户同文、不同判定时间不能因此被吞掉。
-  function decNoteClock(m, text){
-    var head = String(text || "").match(/^\s*\[([^\]]+)\]/);
+  function snapshotClock(m, text){
+    var head = String(text || "").match(/^\s*\[([^\[\]]+)\]/);
     var hm = head && head[1].match(/(?:^|\s|T)(\d{1,2}:\d{2})(?::\d{2})?(?:\s|$)/);
     if(hm) return hm[1].replace(/^(\d):/, "0$1:");
     var ts = Number(m && m.ts);
@@ -1260,17 +1583,22 @@
   }
   function sameMsgText(a, b, ma, mb){
     var x = String(a == null ? "" : a), y = String(b == null ? "" : b);
-    var ix = midOfText(x), iy = midOfText(y);
+    var ix = ma ? snapshotMid(ma) : midOfText(x), iy = mb ? snapshotMid(mb) : midOfText(y);
     if(ix || iy) return !!ix && !!iy && ix === iy;
     var na = !!ma && ma.role !== "user" && isDecNoteLike(ma);
     var nb = !!mb && mb.role !== "user" && isDecNoteLike(mb);
     if(ma && mb && na !== nb) return false;
-    if(na && nb){
+    // 旧快照没有主编号时，先排除不同轮次/时刻，再比去时间头后的正文。
+    if(ma && mb){
       var ta = Number(ma.ts), tb = Number(mb.ts);
       if(ta > 0 && tb > 0 && ta !== tb) return false;
-      var ca = decNoteClock(ma, x), cb = decNoteClock(mb, y);
+      var ca = snapshotClock(ma, x), cb = snapshotClock(mb, y);
       if(ca && cb && ca !== cb) return false;
-      return decNoteHead(headlessText(x)).trim() === decNoteHead(headlessText(y)).trim();
+      if(na && nb) return decNoteHead(headlessText(x)).trim() === decNoteHead(headlessText(y)).trim();
+      // 相同占位符不是同一个附件的证据。
+      if(["media", "media_refs", "files"].some(function(key){
+        return JSON.stringify(ma[key] || []) !== JSON.stringify(mb[key] || []);
+      })) return false;
     }
     if(x === y) return true;
     return headlessText(x) === headlessText(y);
@@ -1335,7 +1663,45 @@
     return n;
   }
 
-  // ② 是上轮结束前的历史：决策截至最后注记，回复截至上次实际回复，trim 保全历史。
+  // Trust only the ownership shape emitted by staging, never message text.
+  function replyRoundSource(rec, msgs){
+    var s=rec.round_input, rows=rec.incoming_messages;
+    if(!s || s.version!==1 || !Number.isInteger(s.history_bound) || s.history_bound<0 || s.history_bound>msgs.length || !Array.isArray(rows)) return null;
+    if(!rows.every(function(m){return m && m.role==="user" && !m.seg && typeof m.content==="string" && m.content.trim();})) return null;
+    if(s.kind==="chat" && (rows.length || s.history_bound<msgs.length)) return s;
+    if(s.kind==="subagent_return" && rows.length===1 &&
+       (s.history_bound===msgs.length || s.window_checked===true)) return s;
+    return null;
+  }
+
+  // Decoration only: never infer provenance from a user-supplied Notice string.
+  function subagentNoticeParts(raw){
+    raw = String(raw == null ? "" : raw);
+    var head = /^(?:\[(\d{1,2}:\d{2}(?::\d{2})?)\][ \t]*)?Notice \[user_id:[^\]\r\n]+\] \| Subagent turn finished \(agent_id: [^,\r\n]+, name: ([^\r\n]*), turn: \d+, status: (done|error|stopped|interrupted)\):[ \t]*(?:\r?\n|$)/.exec(raw);
+    if(!head) return null;
+    var labels = {done:"已完成",error:"失败",stopped:"已停止",interrupted:"已中断"};
+    return {title:head[2].trim() || "子代理",at:head[1] || "",status:labels[head[3]],body:raw.slice(head[0].length),raw:raw};
+  }
+  function subagentReturnParts(m, origin){
+    if(origin !== "subagent_return" || !m || m.role !== "user" || typeof m.content !== "string") return null;
+    return subagentNoticeParts(m.content);
+  }
+  // 仅作美化装饰：宿主原生子代理完成通知在窗口/历史里没有来源元数据时，
+  // 仍然可以按固定 Notice 形态画成子代理回传卡片；不参与任何归属/判重。
+  function subagentNoticeRaw(m){
+    if(!m || m.role !== "user") return "";
+    if(typeof m.content === "string" && m.content) return m.content;
+    if(typeof m.raw === "string" && m.raw) return m.raw;
+    if(typeof m.raw_original === "string" && m.raw_original) return m.raw_original;
+    if(typeof m.text === "string" && m.text) return m.text;
+    return "";
+  }
+  function subagentNoticeOf(m){
+    var raw = subagentNoticeRaw(m);
+    return raw ? subagentNoticeParts(raw) : null;
+  }
+
+  // Old records keep their inferred boundary; new replies use actual batch ownership.
   function segBoundX(r){
     var rec=r || {}, msgs=Array.isArray(rec.messages) ? rec.messages : [];
     if(String(rec.outcome || "")==="trim" || String(rec.trigger_reason || "")==="trim" || rec.trim_only===true) return msgs.length;
@@ -1344,19 +1710,21 @@
       for(var di=msgs.length-1;di>=0;di--) if(msgs[di] && msgs[di].role!=="user" && isDecNoteLike(msgs[di])) return di+1;
       return 0;
     }
+    var explicit=replyRoundSource(rec,msgs);
+    if(explicit) return explicit.history_bound;
     var source=Array.isArray(rec.incoming_messages) ? rec.incoming_messages :
       (Array.isArray(rec.user_prompt_parts) ? rec.user_prompt_parts : []).map(function(p){return {role:"user",content:p && p.text};});
     var upper=msgs.length;
     source.forEach(function(m){
       if(!m) return;
-      var body=rawContent(m.content), mid=m.role==="user" ? midOfText(body) : "";
+      var body=rawContent(m.content), mid=m.role==="user" ? snapshotMid(m) : "";
       for(var i=0;i<upper;i++){
         var old=msgs[i];
         if(!old || old.role!==m.role) continue;
         // 只有确切同源本轮消息能排除其后的本轮已发输出，历史最后 note 不是上界。
         var exactNote=m.role!=="user" && isDecNoteLike(m) && isDecNoteLike(old) && Number(m.ts)>0 && Number(old.ts)===Number(m.ts) &&
           sameMsgText(rawContent(old.content),body,old,m);
-        if(exactNote || (mid && midOfText(rawContent(old.content))===mid)){upper=i;break;}
+        if(exactNote || (mid && snapshotMid(old)===mid)){upper=i;break;}
       }
     });
     for(var ai=upper-1;ai>=0;ai--){
@@ -1377,66 +1745,175 @@
     }
     var md = m && m.display;
     var view = md && !projection(md) ? md : (vm || {});
-    return {view:view, display:projection(md) || projection(view.display) || undefined};
+    // Incoming display rows may have been unpacked or filtered independently.
+    var reminders = m && m.mdp_reminders;
+    if(!reminders && m && Array.isArray(view.mdp_reminders) && view.role === m.role && !isToolNoteMsg(view) &&
+       rawContent(m.content) === (view.content === undefined ? rawOf(view) : rawContent(view.content))){
+      reminders = view.mdp_reminders;
+    }
+    if(reminders && isToolNoteMsg(m)) reminders = null;
+    return {view:view, reminders:reminders, display:projection(md) || projection(view.display) || undefined};
+  }
+  function detailCardRow(m, vm, pictures, aliases, mode){
+    var pj = snapshotDisplay(m, vm || m._displayView), dm = pj.view || {};
+    var role = m.role || dm.role || "user", d = pj.display;
+    // 旧投影可能只提供显示附件，不能拿另一份正文替换这条消息。
+    var same = dm.role === role && (dm.raw_original != null || dm.raw != null || dm.content != null);
+    var text = same && typeof dm.text === "string" ? dm.text : tsShortOf(contentText(m.content));
+    if(role !== "user") text = tidyBody(text);
+    var tool = isToolNoteMsg(m) || isToolNoteMsg(dm);
+    var original = mode === "pretty" && d && d.orig_media && d.orig_media.length;
+    var media = (original && d.orig_media) || (dm.media && dm.media.length ? dm.media : m.media) || [];
+    if(original) text = stripDeriveNote(text);
+    if(tool){
+      text = toolNoteBody(text);
+      if(media.length){
+        text = stripMediaTags(text, media.length);
+        d = {own_media_known:true, own_media:media, unassigned_media:[], own_body:text, direct_reply:null, source:"tool_note"};
+      }
+    }
+    var raw = m.raw_original != null ? m.raw_original : m.content;
+    if(raw == null && dm.raw_original != null) raw = dm.raw_original;
+    var calls = tcOf(m);
+    if(!calls.length && dm.tc) calls = dm.tc;
+    return normDecNote(Object.assign({},dm,m,{
+      role:role, text:text, chars:text.length, raw:rawParts(raw), raw_original:raw, raw_pictures:pictures,
+      media:displayMedia(media, aliases), media_aliases:m.media_aliases || dm.media_aliases || aliases,
+      display:d, origMedia:!!original, files:m.files && m.files.length ? m.files : dm.files || [],
+      mdp_reminders:tool ? null : pj.reminders, tc:calls, tools:calls.length || dm.tools || m.tools || 0,
+      who:tool ? m.name || dm.name : m.who || dm.who || m.name || dm.name || "",
+      name:m.name || dm.name || "", gnick:m.gnick || dm.gnick || "", at:m.at || dm.at || "",
+      tool_media:m.tool_media || dm.tool_media, tool_call_id:m.tool_call_id || dm.tool_call_id || ""
+    }));
   }
   function carrySnapshotDisplay(m, vm){
     var d = snapshotDisplay(m, vm), media = d.view.media, files = d.view.files;
     // v4.34（用户 m01303）：快照里的 [文件] 一直是裸文本——后端把文件名/大小投影到了
     // 显示层（files），这里只搬 display / media，files 被丢在半路，卡片就画不出来。
     var hasFiles = Array.isArray(files) && files.length && !(m.files || []).length;
-    if(d.display || (Array.isArray(media) && media.length && !(m.media || []).length) || hasFiles){
+    if(vm || d.display || (Array.isArray(media) && media.length && !(m.media || []).length) || hasFiles || d.reminders !== m.mdp_reminders){
       var out = Object.assign({}, m);
+      if(vm && !out._displayView) out._displayView = vm;
       if(d.display) out.display = d.display;
+      if(d.reminders !== m.mdp_reminders) out.mdp_reminders = d.reminders;
       if(Array.isArray(media) && media.length && !(m.media || []).length) out.media = media;
       if(hasFiles) out.files = files;
       return out;
     }
     return m;
   }
-  // 三档共用投影，不改快照；history/display 投影不得改变边界、顺序、条数或字符数。
+  // Only a trusted return can promote a legacy message part to a handoff.
+  function legacyHandoff(rec, part){
+    if(part.name === "pm-subagent-return-note") return true;
+    return part.name === "message" && /^\s*交接提醒[：:]/.test(part.text) &&
+      ((rec.round_input && rec.round_input.kind === "subagent_return") ||
+       (rec.trigger_reason === "subagent_completed" && (rec.incoming_messages || []).some(subagentNoticeOf)));
+  }
+
+  // Headers and reminder tags belong to their adjoining cards. Keep the exact
+  // original bytes (including line endings) for the assembled and mixed views.
+  function detailSegmentRows(parts, group){
+    var rows = [], pending = "", title = "";
+    parts.forEach(function(p){
+      if(!p || typeof p.text !== "string" || !p.text) return;
+      var name = String(p.name || ""), text = p.text;
+      if(name === "pm-seg-head" || name === "dynamic_context_start"){
+        if(name === "pm-seg-head") title = text;
+        pending += text;
+        return;
+      }
+      if(name === "dynamic_context_end" || !text.trim()){
+        if(rows.length && !pending) rows[rows.length-1].content += text;
+        else pending += text;
+        return;
+      }
+      var kind = name === "pm-subagent-return-note" ? "handoff" :
+        p.kind || (RAW_DYNAMIC_NAMES[name] ? "dynamic" : "injection");
+      var content = pending + text;
+      var header = /^\s*##[ \t]+([^\r\n]+)/.exec(text);
+      var row = {role:"user", seg:kind === "injection" ? name || "injection" : "dynamic_tail",
+        segname:name, kind:kind, source:p.source, observationId:group.id, at:group.at, after:group.after,
+        head:kind === "handoff" ? "交接提醒" : title || (header ? header[1].trim() : ""),
+        content:content, mdp_reminders:p.mdp_reminders, media:p.media, media_refs:p.media_refs,
+        media_aliases:p.media_aliases};
+      if(name === "dynamic_tail" && kind === "dynamic" && !title){
+        dynamicRows(content).forEach(function(d){rows.push(Object.assign({},row,d));});
+      } else rows.push(row);
+      pending = title = "";
+    });
+    if(pending) rows.push({role:"user",seg:"pm-seg-head",kind:"injection",content:pending,
+      observationId:group.id,at:group.at});
+    return rows;
+  }
+
+  function detailSegments(rec){
+    var observations = Array.isArray(rec.observations) ? rec.observations :
+      (rec.request_snapshot && rec.request_snapshot.observations);
+    var observed = Array.isArray(observations), groups = [], seen = new Set();
+    if(observed){
+      observations.forEach(function(group){
+        if(!group || !Array.isArray(group.parts) || (group.id && seen.has(group.id))) return;
+        if(group.id) seen.add(group.id);
+        groups.push({at:group.at,rows:detailSegmentRows(group.parts,group)});
+      });
+      groups.sort(function(a,b){return a.at-b.at;});
+    } else {
+      var parts = [], relocated = rec.system_relocated || "";
+      (Array.isArray(rec.user_prompt_parts) ? rec.user_prompt_parts : []).forEach(function(p){
+        if(!p || !p.name || !p.text) return;
+        if(legacyHandoff(rec,p)) parts.push(Object.assign({},p,{kind:"handoff"}));
+        else if(p.name !== "message") parts.push(p);
+      });
+      var rows = detailSegmentRows(parts,{});
+      if(relocated && !parts.some(function(p){
+        return RAW_DYNAMIC_NAMES[p.name] && String(p.text).trim() === String(relocated).trim();
+      })){
+        var moved = detailSegmentRows([{name:"dynamic_tail",text:relocated}],{});
+        moved.forEach(function(m){m.legacyRelocated = true;});
+        rows = rec.prompt_positions && rec.prompt_positions.actual === "head" ? moved.concat(rows) : rows.concat(moved);
+      }
+      // Legacy parts may be separated by real messages, so find each separately.
+      rows.forEach(function(row){groups.push({rows:[row]});});
+    }
+    return {observed:observed,groups:groups,rows:groups.flatMap(function(g){return g.rows;})};
+  }
+
+  // All three detail modes use the same projection without modifying the snapshot.
   function snapshotPartition(r){
     var rec=r || {}, msgs=Array.isArray(rec.messages) ? rec.messages.slice() : [];
     var trim=String(rec.outcome || "")==="trim" || String(rec.trigger_reason || "")==="trim" || rec.trim_only===true;
     var dec=String(rec.outcome || "")==="decision" || String(rec.trigger_reason || "")==="decision" || rec.decision_only===true;
-    var bound=segBoundX(rec), suffix=msgs.slice(bound), source=[], incoming=[], tail=[], segInj=[];
-    // 用户 m11094 第 1/3/4 条：别的插件塞进本轮消息的段（pm-seg-head / alife_memory 这类）
-    // 不是聊天消息。以前它们被当成 user 消息铺出来（看着像「2 个 user」），有
-    // incoming_messages 的轮次还整段不显示。这里给它们带上 seg，单独画成「插件注入」卡，
-    // 并且统一排在决策注记后面。
-    function injRows(){
-      var rows=[], head="";
-      (Array.isArray(rec.user_prompt_parts) ? rec.user_prompt_parts : []).forEach(function(p){
-        var nm=String((p && p.name) || ""), tx=String((p && p.text) || "");
-        if(!p || !tx.trim() || !nm || nm === "message") return;
-        // 用户 m12096 图2：后端给每个注入段单独插一个 pm-seg-head 标题段，以前它自己占一行，
-        // 2 个注入被拆成 4 张卡。标题攒起来并到紧跟其后的那一段，不再单独出一行。
-        if(nm === "pm-seg-head"){ head = head ? head + "\n" + tx : tx; return; }
-        // 真实快照里 pm-seg-head 的 text 自带结尾换行（"## Alife_memory\n" 正好 16 字），
-        // 直接拼会多出一个空行，这里把标题的结尾空白收掉再拼。
-        rows.push({role:"user",content:(head ? head.replace(/\s+$/,"") + "\n" + tx : tx),seg:nm,head:head});
-        head = "";
-      });
-      // 标题后面没有段了：标题自己仍要能看见，别吞掉。
-      if(head) rows.push({role:"user",content:head.replace(/\s+$/,""),seg:"pm-seg-head",head:""});
-      return rows;
-    }
+    var segments=detailSegments(rec), segInj=trim ? [] : segments.rows;
+    var source=[], incoming=[], tail=[];
     if(!trim){
+      var parts=(Array.isArray(rec.user_prompt_parts) ? rec.user_prompt_parts : []).filter(function(p){
+        return p && typeof p.text === "string" && p.text.trim();
+      });
+      var handoffs=new Set(segInj.filter(function(s){return s.kind === "handoff";})
+        .map(function(s){return s.content.trim();}));
+      function isChat(p){
+        return (!p.name || p.name === "message") && !handoffs.has(p.text.trim());
+      }
       if(Array.isArray(rec.incoming_messages)){
-        source=rec.incoming_messages.slice();
-        segInj=injRows();
+        // Some legacy records mirrored every prompt into incoming_messages.
+        // Do not filter real chat by text alone: require an exact ordered mirror.
+        var mirror=parts.length===rec.incoming_messages.length && parts.some(isChat) &&
+          rec.incoming_messages.every(function(m,i){return m && m.role === "user" && m.content === parts[i].text;});
+        source=rec.incoming_messages.filter(function(m,i){
+          if(!m || m.seg) return false;
+          if(mirror) return isChat(parts[i]);
+          return !(i && m.role === "user" && typeof m.content === "string" && handoffs.has(m.content.trim()) &&
+            subagentNoticeOf(rec.incoming_messages[i-1]));
+        });
+        if(source.length !== rec.incoming_messages.length) rec=Object.assign({},rec,{incoming_messages:source});
       } else {
-        source=(Array.isArray(rec.user_prompt_parts) ? rec.user_prompt_parts : [])
-          .filter(function(p){return p && String(p.text || "").trim();})
-          .map(function(p){
-            var nm=String((p && p.name) || "");
-            return {role:"user",content:p.text,seg:(nm && nm !== "message") ? nm : ""};
-          });
-        // 注入段统一从 segInj 出，保证排在决策注记后面且只出现一次。
-        segInj=injRows();
-        if(!source.length && dec){ source=decTranscriptLines(rec).map(function(p){return {role:p.role,content:p.text};}); segInj=injRows(); }
-        if(!source.length && rec.user_prompt){ source=splitIncoming(rec.user_prompt).map(function(t){return {role:"user",content:t};}); segInj=injRows(); }
+        source=parts.filter(isChat).map(function(p){return {role:"user",content:p.text,mdp_reminders:p.mdp_reminders};});
+        if(!parts.length && dec) source=decTranscriptLines(rec).map(function(p){return {role:p.role,content:p.text};});
+        if(!parts.length && !source.length && rec.user_prompt) source=splitIncoming(rec.user_prompt).map(function(t){return {role:"user",content:t};});
       }
     }
+    var explicit=!trim && !dec ? replyRoundSource(rec,msgs) : null;
+    var bound=segBoundX(rec), suffix=msgs.slice(bound);
     // 同一条本轮注记的重复投影排到触发消息后；独立存储注记仍全部保留。
     if(!dec){
       while(suffix.length && isDecNoteLike(suffix[suffix.length-1])){
@@ -1449,18 +1926,35 @@
     var used={}, viewByIndex={};
     // 用户 m11094 第 2 条：③ 的显示投影只属于真实消息。以前按 source 下标硬对，
     // 注入段排在前面时会把消息的投影吃到自己身上，美化档就重复画一遍正文。
-    var vmOf=[], _vk=0;
-    source.forEach(function(m,i){ if(m && !m.seg) vmOf[i]=(rec.incoming_display_messages || [])[_vk++]; });
+    // 回复详情可能只投影了末条 message，而 source 含整批入站及注记。按身份逐次配对；
+    // 没有编号的旧投影仅在条数一致且角色不冲突时按位使用。
+    var views=Array.isArray(rec.incoming_display_messages) ? rec.incoming_display_messages : [];
+    var aligned=views.length===source.filter(function(m){return m && !m.seg;}).length;
+    var byId=Object.create(null), slot=0;
+    views.forEach(function(vm){
+      var mid=snapshotMid(vm);
+      if(!mid) return;
+      var key=(vm.role || "user")+":"+mid;
+      (byId[key] || (byId[key]=[])).push(vm);
+    });
+    var vmOf=source.map(function(m){
+      if(!m || m.seg) return;
+      var vm=views[slot++], role=m.role || "user", queue=byId[role+":"+snapshotMid(m)];
+      if(queue && queue.length) return queue.shift();
+      if(aligned && vm && !snapshotMid(vm) && (!vm.role || vm.role===role)) return vm;
+    });
     // ③ 本轮消息里的引用按本轮自己的投影取图，别用②历史里同一 id 的旧投影。
     source.forEach(function(m, i){
       var vm = vmOf[i];
-      if(!m || m.seg) return;
-      var mid = midOfText(rawContent(m.content));
+      if(!m || m.seg || (explicit && explicit.kind==="subagent_return")) return;
+      var mid = snapshotMid(m);
       if(!mid) return;
       var media = (vm && vm.media) || m.media || [];
       var ts = String(m.ts || "").trim();
       if(!ts){ var tm = String(m.text || m.content || "").match(/^\[(\d{1,2}:\d{2})\]/); if(tm) ts = tm[1]; }
-      var raw = String((vm && vm.raw) || m.content || "");
+      var rawSrc = (vm && vm.raw);
+      if(rawSrc && typeof rawSrc !== "string") rawSrc = (vm && vm.text) || "";
+      var raw = String(rawSrc || displayTextOf({raw:m.content}));
       var body = raw.indexOf("|") >= 0 ? raw.slice(raw.indexOf("|") + 1).trim() : raw;
       var nm = String((vm && vm.name) || m.name || "").replace(/\s+/g, " ").trim();
       if(!nm){
@@ -1477,6 +1971,7 @@
     source.forEach(function(m,i){
       if(!m) return;
       var vm=vmOf[i];
+      if(explicit){ incoming.push(carrySnapshotDisplay(m,vm)); return; }
       // 优先消费③内的一次投影；②同文不是本轮身份，跨界必须有明确 id / exact ts。
       var match=-1;
       for(var j=bound;j<msgs.length;j++){
@@ -1486,7 +1981,7 @@
       if(match<0) for(var h=0;h<bound;h++){
         var old=msgs[h];
         if(used[h] || !old || String(old.role || "user")!==String(m.role || "user")) continue;
-        var oldId=midOfText(rawContent(old.content)), newId=midOfText(rawContent(m.content));
+        var oldId=snapshotMid(old), newId=snapshotMid(m);
         if(((oldId && newId && oldId===newId) || (!oldId && !newId && Number(old.ts)>0 && Number(old.ts)===Number(m.ts))) &&
            sameMsgText(rawContent(old.content),rawContent(m.content),old,m)){match=h;break;}
       }
@@ -1496,14 +1991,11 @@
       }
       incoming.push(carrySnapshotDisplay(m,vm));
     });
-    // 注入段只从 segInj 出一次：source 里带 seg 的行已经算进 incoming，别再拼一遍。
-    var current=trim ? [] : suffix.concat(incoming.filter(function(m){return !(m && m.seg);}),tail).concat(segInj).map(function(m){
+    var current=trim ? [] : suffix.concat(incoming,tail).map(function(m){
       var at=msgs.indexOf(m), canonical=carrySnapshotDisplay(m,(rec.display_messages || [])[at]);
       return carrySnapshotDisplay(canonical,viewByIndex[at]);
     });
     var stat=typeof rec.system_static==="string" ? rec.system_static : (rec.system_prompt || "");
-    var reloc=!trim && typeof rec.system_static==="string" ? (rec.system_relocated || "") : "";
-    if(reloc && current.some(function(m){return m && String(rawContent(m.content) || "").indexOf(reloc)>=0;})) reloc="";
     function chars(rows){return rows.reduce(function(n,m){
       if(!m) return n;
       if(typeof m.content === "string") n+=m.content.length;
@@ -1511,31 +2003,281 @@
       if(m.tool_calls && m.tool_calls.length) n+=JSON.stringify(m.tool_calls).length;
       return n;
     },0);}
-    var hc=chars(msgs.slice(0,bound)), bodyChars=chars(current), cc=bodyChars+reloc.length;
-    var prefix=localPrefixLen(rec);
+    // A legacy snapshot could already contain the relocated block in its input.
+    // Explicit observations, even identical ones, retain their own provenance.
+    if(!segments.observed && rec.system_relocated && current.some(function(m){
+      return m && rawRowText(m.content).includes(rec.system_relocated);
+    })) segInj=segInj.filter(function(m){return !m.legacyRelocated;});
+    var histRows=msgs.slice(0,bound);
+    var pluginRows=segInj.filter(function(m){return m.kind === "injection";});
+    var segCount=pluginRows.length, pluginChars=chars(pluginRows);
+    var hc=chars(histRows), plainChars=chars(current), injChars=chars(segInj);
+    var cc=plainChars+injChars, prefix=localPrefixLen(rec);
     var sections=trim ? [{key:"history",label:"历史消息",chars:hc}] : [
       {key:"system",label:"系统提示词",chars:String(stat).length},
       {key:"history",label:"历史消息",chars:hc},
-      {key:"incoming",label:"本轮输入（含重送）",chars:bodyChars},
-      {key:"dynamic",label:"动态段",chars:reloc.length}
+      {key:"incoming",label:explicit ? "本轮输入（按事件）" : "本轮输入（含重送）",chars:plainChars},
+      {key:"injection",label:"注入部分",chars:pluginChars},
+      {key:"dynamic",label:"动态段",chars:injChars-pluginChars}
     ];
-    // 用户 m15963 第 6 条：动态段以前被算成一条消息，表头就多出一条「9 条」。
-    // 它其实是注入段，按「## 标题」切几段就算几段，消息数只数真实消息。
-    var msgCount=current.filter(function(m){return m && !m.seg;}).length;
-    var segCount=current.filter(function(m){return m && m.seg && m.seg !== "dynamic_tail";}).length;
-    var dynCount=reloc ? relocParts(reloc, rec.system_relocated_names).length
-                       : current.filter(function(m){return m && m.seg === "dynamic_tail";}).length;
     return {messages:msgs,bound:bound,currentRows:current,historyChars:hc,currentChars:cc,
-      currentCount:current.filter(function(m){return !!m;}).length+(reloc?1:0),relocated:reloc,
-      currentMsgCount:msgCount,
-      // 注入段和宿主挪来的动态段分开数：动态段不是插件塞的，表头不能都叫「注入」
-      segCount:segCount,
-      dynCount:dynCount,
-      segTotal:segCount+dynCount,
+      histRowCount:histRows.length,segments:segments,
+      injRows:segInj,injChars:injChars,plainChars:plainChars,relocated:"",
+      currentCount:current.length,currentMsgCount:current.length,roundInputKind:explicit ? explicit.kind : "",
+      segCount:segCount,dynCount:segInj.length-segCount,segTotal:segInj.length,
       prefixKnown:!trim && prefix>=0,prefixLen:prefix,sections:sections,trim:trim};
   }
 
-  var sessionsInFlight = null;
+  // ---- 2026-12-15 原文模式：优先展示实际发送的 assembled 组装消息 ----
+  var RAW_DYNAMIC_NAMES = { sessions:1, chat_env:1, time:1, memory:1, dynamic_tail:1, dynamic_context_start:1, dynamic_context_end:1 };
+
+  function rawExactOf(m, pictures){
+    if(m && Object.prototype.hasOwnProperty.call(m, "raw_original") && m.raw_original !== null && m.raw_original !== undefined)
+      return rawParts(m.raw_original, pictures, m.media_aliases);
+    if(m && m.role === "user" && m.raw === "" && m.text) return rawParts(m.text, pictures);
+    if(m && m.raw != null) return rawParts(m.raw, pictures, m.media_aliases);
+    return rawParts(rawOf(m), pictures);
+  }
+  function rawHasExact(m){
+    return !!(m && (m.raw_original != null || m.raw != null));
+  }
+
+  function rawTextPart(p){
+    return p && (p.type === "text" || p.type === "input_text" || p.type === "output_text") && typeof p.text === "string";
+  }
+  function rawRowText(v){
+    if(Array.isArray(v)) return v.filter(rawTextPart).map(function(p){return p.text;}).join("");
+    return typeof v === "string" ? v : (v == null ? "" : String(v));
+  }
+
+  // Split text only. In particular, an image just before an injected suffix is
+  // still owned by the chat row, even though both have the same text offset.
+  function rawWithoutRanges(content, ranges){
+    var offset = 0;
+    function remaining(text){
+      var from = offset, cursor = 0, out = "";
+      offset += text.length;
+      ranges.forEach(function(r){
+        if(r.end <= from || r.start >= offset) return;
+        if(r.start > from) out += text.slice(cursor,r.start-from);
+        cursor = Math.min(text.length,r.end-from);
+      });
+      return out + text.slice(cursor);
+    }
+    if(typeof content === "string") return remaining(content);
+    var out = [];
+    content.forEach(function(p){
+      if(!rawTextPart(p)){out.push(p); return;}
+      var text = remaining(p.text);
+      if(text) out.push(text === p.text ? p : Object.assign({},p,{text:text}));
+    });
+    return out;
+  }
+
+  // Observations are positions in the request snapshot, not extra messages.
+  // Match within a single wire row, never across roles or history boundaries.
+  function rawDetailSplit(rec, historyRows, currentRows, segments){
+    // The final user of a verified decision may be followed by a history note.
+    // Only inspect history with an explicit boundary, and keep each row in place.
+    var inHistory = rec.decision_wire && segments.observed &&
+      segments.groups.some(function(g){return g.at > 0 && g.at <= historyRows.length;});
+    var rows = inHistory ? historyRows.concat(currentRows) : currentRows;
+    var historyCount = inHistory ? 0 : historyRows.length;
+    var history = inHistory ? [] : historyRows;
+    var snapshot = rec.request_snapshot && rec.request_snapshot.messages;
+    var incoming = Array.isArray(rec.incoming_messages) ? rec.incoming_messages : [];
+    if(Array.isArray(snapshot)) incoming = snapshot.slice(historyCount);
+    else if(rec.decision_wire && !historyCount) incoming = (rec.messages || []).concat(incoming);
+    var wire = rows.map(function(m){return {row:m,text:rawRowText(m.content),ranges:[]};});
+    function anchor(index){
+      var row = incoming[index];
+      return row && row.role === "user" ? rawRowText(row.raw_original ?? row.content ?? row.raw) : "";
+    }
+    function locate(group, cards, needle){
+      if(!needle || !needle.trim()) return false;
+      var at = group.at - historyCount;
+      var anchored = segments.observed && Number.isInteger(at);
+      var first = 0, last = wire.length-1;
+      if(anchored && incoming.length){
+        // Extra rows can be pure injections; one packed row can also contain
+        // multiple input messages. Never use a snapshot offset as a string index.
+        first = Math.max(0,at-1+Math.min(0,wire.length-incoming.length));
+        last = Math.min(last,at+Math.max(0,wire.length-incoming.length));
+      }
+      for(var i=first;i<=last;i++){
+        var w = wire[i], text = w.text;
+        if(typeof w.row.content !== "string" && !Array.isArray(w.row.content)) continue;
+        if(w.row.role !== "user" && w.row.tag !== "dynamic" && w.row.tag !== "relocated") continue;
+        var lower = 0, upper = text.length;
+        if(anchored){
+          var packed = wire.length < incoming.length;
+          var left = i < at || packed ? anchor(at-1) : "";
+          var right = i >= at || packed ? anchor(at) : "";
+          if(left && text.includes(left)) lower = text.indexOf(left)+left.length;
+          if(right && text.includes(right)) upper = text.lastIndexOf(right);
+        } else if(anchor(i) === text) continue;
+        var start = text.indexOf(needle,lower);
+        while(start>=0 && start+needle.length<=upper){
+          var end = start+needle.length;
+          if(!segments.observed && cards[0].kind === "dynamic"){
+            var open = /<system_reminder>\s*$/.exec(text.slice(0,start));
+            var close = /^\s*<\/system_reminder>/.exec(text.slice(end));
+            if(open) start = open.index;
+            if(close) end += close[0].length;
+          }
+          if(!w.ranges.some(function(r){return start<r.end && end>r.start;})){
+            w.ranges.push({start:start,end:end,cards:cards});
+            return true;
+          }
+          start = text.indexOf(needle,end);
+        }
+      }
+      return false;
+    }
+    segments.groups.forEach(function(group){
+      var cards = group.rows, whole = cards.map(function(m){return m.content;}).join("");
+      if(locate(group,cards,whole)) return;
+      // Historical records can omit wrapper tags or normalize separators. Only
+      // return bytes recovered from the request, never paste a missing segment.
+      cards.forEach(function(m){
+        if(cards.length>1 && locate(group,[m],m.content)) return;
+        if(!segments.observed && m.content.trim() !== m.content) locate(group,[m],m.content.trim());
+      });
+    });
+    var base = [], injections = [];
+    wire.forEach(function(w,index){
+      var m = w.row, ranges = w.ranges, text = w.text;
+      var target = inHistory && index < historyRows.length ? history : base;
+      if(!ranges.length){target.push(m); return;}
+      ranges.sort(function(a,b){return a.start-b.start;});
+      // A pure injection row may have unclaimed separator whitespace. Never
+      // absorb an actual blank message, nor shift the first card boundary.
+      var chat = anchor(index);
+      var onlySegments = !(chat && !chat.trim()) && !text.slice(0,ranges[0].start).trim() &&
+        ranges.every(function(r,i){return !text.slice(r.end,ranges[i+1]?.start).trim();});
+      ranges.forEach(function(r,i){
+        var cardStart = r.start, next = ranges[i+1];
+        if(!segments.observed || onlySegments){
+          if(!i && !text.slice(0,r.start).trim()) r.start = 0;
+          var end = next ? next.start : text.length;
+          if(!text.slice(r.end,end).trim()) r.end = end;
+        }
+        var pos = r.start;
+        r.cards.forEach(function(card,j){
+          var until = j === r.cards.length-1 ? r.end : cardStart+card.content.length;
+          cardStart = until;
+          injections.push(Object.assign({},card,{content:text.slice(pos,until)}));
+          pos = until;
+        });
+      });
+      var body = rawWithoutRanges(m.content,ranges);
+      if(target === base && !body.length && !(m.tool_calls || []).length) return;
+      var row = Object.assign({},m,{content:body});
+      if(m.raw_original != null) row.raw_original = body;
+      target.push(row);
+    });
+    return {history:history,base:base,injections:injections};
+  }
+
+  function verifiedHistoryBound(rec, rows, partition){
+    var messages = rec.messages;
+    if(!Array.isArray(messages) || !messages.length || messages.length > rows.length) return null;
+    // 老回复没有 history_bound。先逐条验证整个窗口，再借用它的分界，不借用它的正文。
+    var consistent = messages.every(function(m,i){
+      var sent = rows[i];
+      if(!m || m.role !== sent.role || rawRowText(m.content) !== rawRowText(sent.content)) return false;
+      var id = snapshotMid(m);
+      if(id && snapshotMid(sent) !== id) return false;
+      if(m.tool_call_id !== sent.tool_call_id) return false;
+      return rawParts(m.content) === rawParts(sent.content);
+    });
+    return consistent ? (partition ? partition.bound : segBoundX(rec)) : null;
+  }
+
+  function dynamicRows(text){
+    if(!text) return [];
+    // 不重建提醒标签：把开标签留给后一段，保留分隔符和闭标签。
+    var headings = Array.from(text.matchAll(/^ {0,3}##[ \t]+([^\r\n]+)/gm));
+    if(!headings.length) return [{role:"user",seg:"dynamic_tail",head:"",content:text}];
+    var starts = headings.map(function(h,i){
+      if(!i) return 0;
+      var open = text.slice(0,h.index).match(/<system_reminder>\s*$/);
+      return open ? open.index : h.index;
+    });
+    return headings.map(function(h,i){
+      return {role:"user",seg:"dynamic_tail",head:h[1].trim(),content:text.slice(starts[i],starts[i+1])};
+    });
+  }
+
+  function assembledRawView(r, partition){
+    r = r || {};
+    var ri = r.request_input || {};
+    var asm = Array.isArray(ri.assembled) && ri.assembled.length ? ri.assembled : (Array.isArray(r.assembled) ? r.assembled : null);
+    if(!asm || !asm.length) return null;
+    if(String(r.outcome || "") === "trim" || String(r.trigger_reason || "") === "trim" || r.trim_only === true) return null;
+    var isDec = String(r.outcome || "") === "decision" || String(r.trigger_reason || "") === "decision" || r.decision_only === true;
+    var rows = asm.filter(function(m){ return m && typeof m === "object" && (m.role !== undefined || m.content !== undefined); });
+    if(!rows.length) return null;
+    var sysRows = [], histRows = [], curRows = [], boundUnknown = false;
+    var hasTags = rows.some(function(m){ return typeof m.tag === "string" && m.tag; });
+    if(hasTags){
+      rows.forEach(function(m){
+        if(m.tag === "system" || (m.role === "system" && m.tag !== "history" && m.tag !== "incoming")) sysRows.push(m);
+        else if(m.tag === "history") histRows.push(m);
+        else if(m.tag === "incoming") curRows.push(m);
+        else curRows.push(m);
+      });
+    } else {
+      var i = 0;
+      while(i < rows.length && rows[i].role === "system"){ sysRows.push(rows[i]); i++; }
+      var rest = rows.slice(i);
+      if(isDec){
+        curRows = rest;
+      } else {
+        var hb = (r.round_input && typeof r.round_input.history_bound === "number") ? r.round_input.history_bound : null;
+        if(hb === null) hb = verifiedHistoryBound(r, rest, partition);
+        if(hb === null){ boundUnknown = true; hb = 0; }
+        var hcount = Math.max(0, Math.min(Math.floor(hb), rest.length));
+        histRows = rest.slice(0, hcount);
+        curRows = rest.slice(hcount);
+      }
+    }
+    if(isDec && r.decision_wire && partition && histRows.length + curRows.length === partition.messages.length + (r.incoming_messages || []).length){
+      var chat = histRows.concat(curRows);
+      histRows = chat.slice(0, partition.bound);
+      curRows = chat.slice(partition.bound);
+    }
+    var segments = partition && partition.segments || detailSegments(r);
+    var split = rawDetailSplit(r,histRows,curRows,segments);
+    histRows = split.history;
+    var baseRows = split.base, blockRows = split.injections;
+    var injectionRows = blockRows.filter(function(m){return m.kind === "injection";});
+    var dynamicText = blockRows.filter(function(m){return m.kind !== "injection";})
+      .map(function(m){return m.content;}).join("");
+    var systemText = sysRows.map(function(m){ return rawParts(m.content); }).join("\n");
+    var histChars = 0; histRows.forEach(function(m){ histChars += rawParts(m.content).length; });
+    var baseChars = 0; baseRows.forEach(function(m){ baseChars += rawParts(m.content).length; });
+    var injChars = 0; injectionRows.forEach(function(m){ injChars += String(m.content || "").length; });
+    var dynChars = dynamicText.length;
+    var sysChars = systemText.length;
+    var sections = [
+      {key:"system", label:"系统提示词", chars:sysChars},
+      {key:"history", label:"历史消息", chars:histChars},
+      {key:"incoming", label:"本轮消息", chars:baseChars},
+      {key:"injection", label:"注入部分", chars:injChars + dynChars}
+    ];
+    return {
+      systemText:systemText, systemChars:sysChars,
+      historyRows:histRows, histCount:histRows.length, histChars:histChars,
+      currentRows:baseRows, currentCount:baseRows.length, currentChars:baseChars,
+      injectionRows:blockRows, injCount:injectionRows.length, segTotal:blockRows.length, injChars:injChars + dynChars,
+      dynamicText:dynamicText, dynChars:dynChars,
+      sections:sections, isDec:isDec, boundUnknown:boundUnknown
+    };
+  }
+
+
+ var sessionsInFlight = null;
   var sessionsLightInFlight = null;
   function getContextSessions(light){
     // 轻量状态拍不能挂在较慢的完整会话列表后面。

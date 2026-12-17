@@ -30,17 +30,29 @@ except Exception:  # 测试桩 / 老版本框架没有这个模块
     Prompt = None
 
 from .forward_fetch import fetch_forward_items, remember_by_mid, media_for_mid
+from .reference_guard import blocks_reference_delivery
 from ..state.session_state import SessionState
 from ..state.sids import normalize_sid
+from ..state.summary_module import summary_task_kind
+from ..state.subagent_handoff import (attach_handoff_note, attach_wait_note, project_handoff_history,
+                                    read_subagent_turn, running_children)
+from ..state.subagent_tools import is_web_search_return, native_tool_policy, subagent_return_name
+from ..state.subagent_usage import (
+    collect_subagent_usage, preset_name, session_preset, take_observations,
+)
 from ..state.retry_history import RETRY_META
-from ..state.reply_media import ReplyMediaAdapter
+from ..state.image_labels import ImageLabel
+from ..state.reply_media import ReplyMediaAdapter, image_paths, message_image_paths
 from ..state.media_rescue import apply_placeholder, needs_rescue, rescue_in_background
-from ..state.reply_delivery import REPLY_ATTEMPT, ReplyDeliveryGuard
+from ..state.reply_delivery import REPLY_ATTEMPT, ReplyDeliveryGuard, qq_partial_id
 from ..state.reply_publication import REPLY_PUBLICATION, ReplyPublicationGuard
 from ..state import compat
+from ..state.model_pool import NoReplyModel, client_identity, plan_for, pool_for
 from ..state.patch_gate import require_callable
+from ..state.sticker_delivery import send_decision_sticker, settle_sends, sticker_echo
 from ..window.buffer import ids_of
-from ..window.split import _looks_image, mark_mention, mark_messages, split_user_content
+from ..window.split import _looks_image, mark_mention, split_user_content
+from ..window.smart_trim import decision_trim_status, split_reply_trim_status
 
 # 「不触发短语」比对前先剥掉这些：句尾标点、空白、常见装饰符。
 # 只比「整条消息 == 短语」，不做包含匹配——否则清单里加个「好」字，
@@ -53,6 +65,13 @@ _TIMER_REASONS = ("silent", "buffer", "curve", "adaptive", "probability", "count
 
 #: 其中连缓冲里也没有事件的（buffer 轮本身来自缓冲，不在此列）。
 _TIMER_NO_EVENT_REASONS = ("silent", "curve", "adaptive", "probability", "count")
+_SUBAGENT_RETURN = "subagent_completed"
+_SUBAGENT_NOTICE_TTL = 900
+_SUBAGENT_NOTICE_LIMIT = 512
+
+
+def _is_subagent_return(message) -> bool:
+    return bool(getattr(message, "_mdp_subagent_completion", None))
 
 
 def _effort_client(client, effort: str):
@@ -141,6 +160,8 @@ def _norm_phrase(text: str) -> str:
     return str(text or "").strip(_PHRASE_STRIP).lower()
 from ..window.manager import (
     clean_content,
+    clean_decision_timing,
+    decision_timing_fields,
     sanitize_native_refs,
     _media_from_db,
     shrink_content,
@@ -154,10 +175,10 @@ from ..window.manager import (
     text_of_content,
     media_list,
     is_notice_shell_text,
-    notice_shell_ts,
     pending_tags,
     has_text_body,
     strip_file_placeholders,
+    strip_error_messages,
 )
 
 logger = get_logger("multi_decision", "orange")
@@ -176,7 +197,6 @@ WATCHDOG_RECOVER_SECONDS = 3600.0
 # 请求出错后自动重试的次数与间隔是设置项（retry_max / retry_delay，v2.72），
 # 别再在这儿写常量：写了也不生效，以后按常量改会以为改错地方。
 
-_MEDIA_CLASSES = (Image, Record, Sticker, Video, File)
 
 #: 框架的 format 模板里引用了两个没被传入的变量，渲染会直接抛
 #: UndefinedError: 'message_types' is undefined。assemble_prompt 里是
@@ -878,6 +898,29 @@ def _json_card_text(element) -> str:
     return "[Json card %s]" % payload
 
 
+def _inbound_text(element) -> str:
+    """Read explicit text, never an object dump, attachment URL or quoted body."""
+    if isinstance(element, str):
+        return element
+    if isinstance(element, (File, Video, Image, Record, Sticker)):
+        return ""
+    kind = _file_attr(element, ("type", "kind")) or type(element).__name__
+    if (str(kind).lower() in {"file", "video", "image", "record", "sticker", "reply", "notice"}
+            or "reply" in type(element).__name__.lower() or _reply_raw_of(element).lower().startswith("[reply")):
+        return ""
+    for key in ("text", "content", "repr"):
+        value = _file_attr(element, (key,))
+        if isinstance(value, str) and value.strip():
+            return value
+    data = _file_attr(element, ("data",))
+    if isinstance(data, dict):
+        for key in ("text", "content"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
 def extract_text(message) -> str:
     """取出消息里所有文本片段拼成一个字符串。"""
     try:
@@ -913,7 +956,22 @@ def extract_text(message) -> str:
             # 位置分享 / 小程序 / 分享卡（用户 m11820 第 1 条）：同上，正文是空串，
             # 待发里整条消失，只有请求后框架补历史才看得到。拼成同款 Json card 行。
             parts.append(_json_card_text(element) or "[Json card]")
-    return "".join(parts)
+        else:
+            parts.append(_inbound_text(element))
+    text = "".join(parts)
+    if text.strip() or media_kind(message) or _reply_element(message):
+        return text
+    # Some adapters expose a readable body only on the message, not its chain.
+    content = getattr(message, "content", None)
+    if isinstance(content, list):
+        content = "".join(_inbound_text(part) for part in content)
+    elif isinstance(content, dict):
+        content = _inbound_text(content)
+    if isinstance(content, str) and content.strip():
+        return content
+    raw = str(getattr(message, "message_str", "") or "")
+    head, sep, body = raw.partition(" |")
+    return body.lstrip() if sep and head.startswith("[") else raw
 
 
 def chain_text(chain) -> str:
@@ -973,6 +1031,9 @@ def media_kind(message) -> str:
             return "file"
         if isinstance(element, Emoji):
             return "emoji"
+        kind = str(_file_attr(element, ("type",)) or "").lower()
+        if kind in ("video", "file"):
+            return kind
     return ""
 
 
@@ -1342,6 +1403,18 @@ def raw_line_of(message, text: str, sender: str, name: str, ts: float = 0.0, loo
         raw = _fill_forward_shell(message, raw)
         # 用户 m15963 第 2 条：私聊原文的昵称位是空的，补上再往下走
         raw = _fill_empty_nickname(raw, name, sender)
+        if raw.endswith("] |") and str(text or "").strip():
+            raw += " " + text.strip()
+        elif text and " | " in raw:
+            head, _, body = raw.partition(" | ")
+            if body != text.strip() and body in text:
+                # Repair only a proven text-only projection. Do not overwrite
+                # host-rendered mentions, media, forwards or quoted content.
+                chain = list(getattr(message, "chain", None) or [])
+                known = "".join(e.text or "" for e in chain if isinstance(e, Text))
+                if body == known.strip() and text == "".join(
+                        (e.text or "") if isinstance(e, Text) else _inbound_text(e) for e in chain):
+                    raw = head + " | " + text.strip()
         # v4.11（用户 m17596 第 4 条）：框架给的 message_str **不含引用那一段**
         # （实测 QQ 通道原文只到 "… | @冇似 派头林立是这样的"，[Reply ID …] 整节
         # 缺失），v4.02 拼的引用只挂在下面「自拼」分支里，所以真机上引用块从来没
@@ -1451,6 +1524,37 @@ def _event_notice_messages(event) -> list:
 
 
 
+#: 打包 user 消息里的消息号；重试去重只认它，认不出就不动。
+_RETRY_MID_RE = re.compile(r"\[message_id:\s*([^\]\s]+)\]")
+
+
+def dedupe_retry_users(messages):
+    """同一条 user 被重试追加多次时只留最后一条。
+
+    用户 m52703：上游报错后框架会重发同一批消息，历史里就出现「同一条 user
+    连记两三次」。剔掉报错假回复之后它们正好挨在一起，这里按 message_id
+    合并相邻的重复项；没有消息号、或中间隔着别的消息，一律不动。
+    """
+    def _role(msg):
+        return str((msg.get("role") if isinstance(msg, dict)
+                    else getattr(msg, "role", None)) or "")
+
+    def _content(msg):
+        return text_of_content(msg.get("content") if isinstance(msg, dict)
+                               else getattr(msg, "content", None))
+
+    out = []
+    for msg in messages or []:
+        if out and _role(msg) == "user" and _role(out[-1]) == "user":
+            a = _RETRY_MID_RE.search(str(_content(out[-1]) or ""))
+            b = _RETRY_MID_RE.search(str(_content(msg) or ""))
+            if a and b and a.group(1) == b.group(1):
+                out[-1] = msg
+                continue
+        out.append(msg)
+    return out
+
+
 class _InputFlow:
     """Runtime-only admission boundary; never put deferred input in window.pending."""
 
@@ -1459,6 +1563,8 @@ class _InputFlow:
         self.ready = []
         self.active = []
         self.deferred = deque()
+        self.subagent_notice = None  # reserved for the next independent reply batch
+        self.subagent_active = False
         self.phase = "idle"
         self.epoch = 0
         self.event_id = ""
@@ -1468,6 +1574,12 @@ class _InputFlow:
         # 用户 m05550：「重试是否处理待发」关掉时，重试轮临时摘下的待发消息。
         # 这一轮结算（或插件关停）时按原顺序放回 window.pending。
         self.held_pending = []
+        self.pending_decision: dict | None = None  # only while this flow awaits its decision
+        self.pending_timing = None  # Handed once to the reply attempt in this epoch.
+        self.trim_decision_id = ""
+        self.trim_snapshots: list[tuple[str, str, str]] = []  # (source, event id, saved path)
+        self.decision_finished = False
+        self.sticker_epoch = None
 
 
 def _install_private_patch(engine, gate, name, label, adapter, owner, attr):
@@ -1491,7 +1603,9 @@ class DecisionEngine:
         self._reply_failure_token = object()
         self._reply_media = ReplyMediaAdapter(
             self.ctx, logger=logger, on_failure=self._handle_reply_preparation_failure,
-            on_check=self._check_reply_round, on_request=self._rewrite_reply_final_hint)
+            on_client=self._note_reply_client,
+            on_check=self._check_reply_round, on_request=self._on_reply_call, only_marked=True)
+        self._reply_media.on_display = self._observe_reply
         self._reply_delivery = ReplyDeliveryGuard(self.ctx, logger=logger)
         self._reply_publication = ReplyPublicationGuard(self.ctx, logger=logger)
         # 用户 m24700 第 ⑤ 条：私有补丁先过准入层（宿主版本 + 结构），跳过也留痕。
@@ -1502,11 +1616,13 @@ class DecisionEngine:
         _install_private_patch(
             self, gate, "reply_delivery", "回复投递屏障", self._reply_delivery,
             "message_delivery", "send_message_chain")
-        _install_private_patch(
-            self, gate, "reply_publication", "回复发布钩子", self._reply_publication,
-            "event_bus", "publish")
+        if self._reply_publication.native is None:
+            _install_private_patch(
+                self, gate, "reply_publication", "回复发布钩子", self._reply_publication,
+                "event_bus", "publish")
         self._reply_attempts: dict[str, object] = {}
         self._reply_tasks: set = set()
+        # 回复页自己生成的摘要段：先暂存，等真发出去一条消息后再应用。
         self._states: dict[str, SessionState] = {}
         # 归一 sid -> 框架原始 sid。v2.42 把会话 id 的机器人名前缀去掉了，
         # 但框架自己的会话记忆（buffer、记忆库）还挂在原始 id 上，
@@ -1514,6 +1630,11 @@ class DecisionEngine:
         self._raw_sids: dict[str, str] = {}
         self._input_ready: set[str] = set()
         self._input_flows: dict[str, _InputFlow] = {}
+        self._subagent_notices: dict[tuple[str, str, int], tuple[bytes, float, bool, str]] = {}
+        # 用户 m52703：回传轮的记录要把子代理自己干了什么也画出来。完成事件只带
+        # 结果，过程得按会话 sid 从宿主记忆里读回来；用户 m53816 之后它单独落一条
+        # 记录（夹在派发与回传之间），这里只暂存到完成通知到达那一刻。
+        self._subagent_flows: dict[tuple[str, str, int], dict] = {}
         self._input_tasks: set = set()
         self._tasks: set = set()
         self._silent_task = None
@@ -1528,11 +1649,13 @@ class DecisionEngine:
         self._round_trigger_at: dict[str, float] = {}
         # 用户 m05453：这一轮「抖动真的等了几秒」与「决策花了多久」，记录页要分三段写。
         self._round_jitter: dict[str, float] = {}
+        # 2026-12-06（用户 m28375）：强制摘要轮每会话的冷却，避免同一窗口反复拉起。
         self._round_decision: dict[str, float] = {}
         # H06：这一轮真发出去几条（message_sent 钩子累加）。失败时据此停止自动重试，
         # 否则整轮重放会把同一句话再发一遍。
         self._round_sent: dict[str, int] = {}
         self._round_sent_ids: dict[str, set] = {}
+        self._round_partial: dict[str, dict[str, str]] = {}
         # 上面两个只数条数；这里留正文，别的插件绕过框架发送层时用它补回复记录。
         self._round_sent_texts: dict[str, list] = {}
         # 用户 m26142 第 1 条：决策判了要回、但回复还没跑完的会话。这一轮别裁窗口，
@@ -1553,7 +1676,9 @@ class DecisionEngine:
         # 用户 m06995 第 2 项：回复模型也有「连续失败切换 / 切回主模型等待」。
         # 只放内存：重启后从主模型重新试，没必要写进会话状态（会改持久化 schema）。
         self._reply_fail_streak: dict[str, int] = {}
-        self._reply_fallback_until: dict[str, float] = {}
+        self._reply_failed_key: dict[str, str] = {}
+        self._reply_choices = {}
+        self._reply_retry_next: dict[str, bool] = {}
         # 用户 m08153：0 次重试时强制补的那一次直接走备用模型，用这个标记带过去。
         self._reply_force_fallback: dict[str, bool] = {}
         # 用户 m06215：这一轮回复实际带的思考等级（按 sid 记），结算时写进记录。
@@ -1640,6 +1765,16 @@ class DecisionEngine:
         except Exception:
             return "off"
 
+    # 暂停自动调参，仍原样读写设置。仅在执行和展示当前状态时解释旧模式。
+    ADAPTIVE_PAUSED = True
+
+    @classmethod
+    def runtime_trigger_mode(cls, configured):
+        if cls.ADAPTIVE_PAUSED and configured == "adaptive":
+            # 有曲线时 _judge 优先走手动曲线，否则沿用原来的概率兜底。
+            return "probability"
+        return configured
+
     def _c(self, key: str, sid: str = ""):
         """取某项配置在当前会话下的有效值。
 
@@ -1647,9 +1782,10 @@ class DecisionEngine:
         「跟某个群有关」的判定都不该直接读 plugin.xxx。
         """
         try:
-            return self.plugin.eff(key, sid)
+            value = self.plugin.eff(key, sid)
         except Exception:
-            return getattr(self.plugin, key, None)
+            value = getattr(self.plugin, key, None)
+        return self.runtime_trigger_mode(value) if key == "trigger_mode" else value
 
     # ------------------------------------------------------------------ 持久化
 
@@ -1900,6 +2036,11 @@ class DecisionEngine:
                 deadline=loop.time() + max(0.0, st.busy_since + idle - now),
                 hard_deadline=loop.time() + max(0.0, st.busy_since + total - now),
                 last_progress=loop.time(), expired=False)
+            flow = self._input_flows.get(sid)
+            pending = getattr(flow, "pending_timing", None)
+            if pending and pending[0] == epoch and flow.event_id == eid:
+                attempt.decision_timing = pending[1]
+                flow.pending_timing = None
             self._reply_attempts[sid] = attempt
             # Rebind the timer to this epoch without extending the original budget.
             self._arm_watchdog(sid, st)
@@ -1915,6 +2056,10 @@ class DecisionEngine:
 
         async def check():
             await self._check_reply_round(owner)
+
+        raw_sid = getattr(event, "sid", None) or getattr(getattr(event, "session", None), "sid", None)
+        check.blocks_reference = lambda session, chain: blocks_reference_delivery(
+            self.plugin, sid, raw_sid, session, chain)
         self._reply_delivery.set_check(check)  # Tool children inherit the frozen owner, including reloads.
 
     def _track_reply_task(self, attempt, task) -> None:
@@ -1927,6 +2072,33 @@ class DecisionEngine:
             attempt.tasks.discard(finished)
             self._reply_tasks.discard(finished)
         task.add_done_callback(done)
+
+    def _timed_reply(self, source):
+        owner = getattr(source, "_mdp_reply_round", None)
+        if not isinstance(owner, tuple) or len(owner) != 4 or owner[0] is not self._reply_failure_token:
+            return None
+        attempt = self._reply_attempts.get(owner[1])
+        if attempt and attempt.owner == owner and getattr(attempt, "decision_timing", None):
+            return attempt
+        return None
+
+    def _on_reply_call(self, request):
+        attempt = self._timed_reply(request)
+        if attempt and not hasattr(attempt, "provider_started"):
+            attempt.provider_started = time.monotonic()
+        return self._rewrite_reply_final_hint(request)
+
+    def _publish_reply_timing(self, event, *, fallback=False):
+        attempt = self._timed_reply(event)
+        if attempt and getattr(attempt, "reply_elapsed", None) is not None:
+            if not fallback or "reply" not in attempt.decision_timing:
+                attempt.decision_timing["reply"] = attempt.reply_elapsed
+
+    def _record_decision_timing(self, event) -> dict:
+        """把实时窗口那份决策计时原样交给请求记录落盘（防抖、请求、回复）。"""
+        attempt = self._timed_reply(event)
+        timing = clean_decision_timing(getattr(attempt, "decision_timing", None) if attempt else None)
+        return {"decision_timing": timing} if timing else {}
 
     def _rewrite_reply_final_hint(self, request):
         """用户 m8xxx：最后一次模型调用前，把「最后一轮提醒」模块的正文交给模型。
@@ -2045,6 +2217,42 @@ class DecisionEngine:
                     items.clear()
             self._stop_reply_event(event)
             raise
+        attempt = self._timed_reply(event)
+        if attempt and getattr(response, "status", None) != "error":
+            start = getattr(attempt, "provider_started", getattr(attempt, "request_started", None))
+            if start is not None:
+                attempt.reply_elapsed = round(time.monotonic() - start, 3)
+
+    def capture_reply_trim(self, event, response) -> None:
+        """Hide the private suffix before delivery, including on non-final tool steps."""
+        raw = getattr(response, "text_response", "") or ""
+        owner = getattr(event, "_mdp_reply_trim_owner", None)
+        requested = owner is not None and owner == getattr(event, "_mdp_reply_round", None)
+        body, status = split_reply_trim_status(raw, requested)
+        if body != raw:
+            response.text_response = body
+        event._mdp_reply_trim_vote = None
+        if not requested:
+            return
+        _, sid, eid, epoch = owner
+        flow = self._input_flows.get(sid)
+        if (self._closed or flow is None or flow.phase != "active"
+                or flow.epoch != epoch or flow.event_id != eid
+                or self._active_rounds.get(sid) != eid):
+            return
+        if getattr(response, "tool_calls", None):
+            status = "missing"  # An intermediate tool step is not the final answer.
+        elif status == "approved" and body.strip() and getattr(response, "status", None) != "error":
+            event._mdp_reply_trim_vote = owner
+        if self.request_log is not None:
+            self.request_log.note_reply_trim(sid, eid, status)
+
+    def note_decision_trim_request(self, sid: str) -> None:
+        """Only the running decision (including a JEV transfer) owns its timeout snapshot."""
+        flow = self._input_flows.get(sid)
+        if (flow is not None and flow.phase == "active" and flow.runner is asyncio.current_task()
+                and flow.pending_decision is not None):
+            flow.pending_decision.update(trim_requested=True, trim_status="missing")
 
     async def _expire_reply_locked(self, sid, flow, st, *, cancel_runner=True) -> None:
         """One timeout settlement shared by timer, ingress and transport checks."""
@@ -2069,7 +2277,11 @@ class DecisionEngine:
         hit_total = bool(attempt is not None
                          and getattr(attempt, "hard_deadline", None) is not None
                          and asyncio.get_running_loop().time() >= attempt.hard_deadline)
-        if hit_total:
+        pending_decision = flow.pending_decision if not eid and flow.phase == "active" else None
+        if pending_decision is not None:
+            st.last_error = f"决策超时：{wd:g} 秒内未完成，本轮已取消"
+            logger.warning("[multi-decision] %s %s，迟到结果不再接受", sid, st.last_error)
+        elif hit_total:
             st.last_error = "整轮超过 %d 秒总时长上限，本次请求已作废" % int(total)
             logger.warning(
                 "[multi-decision] %s 整轮超过 %.1fs 总时长上限，本次请求作废并取消，迟到结果不再接受",
@@ -2080,10 +2292,22 @@ class DecisionEngine:
                 "[multi-decision] %s 超过 %.1fs 没有任何进展，本次请求作废并取消，迟到结果不再接受",
                 sid, wd)
         st.last_error_at = time.time()
-        self._watchdog_record_failure(sid, st)
-        # 用户 m08153：看门狗超时也算一次失败——以前这里不记账，超时轮永远
-        # 攒不到「连续失败切换」的阈值，重试完就结束了，一次备用模型都没用上。
-        self._note_reply_model_result(sid, False)
+        if pending_decision is not None:
+            # 在输入锁内取走本轮记录，避免重复结算。决策还没有回复轮编号，不能走 flush。
+            flow.pending_decision = None
+            if self.request_log is not None:
+                try:
+                    self.request_log.write_decision_snapshot(sid, {
+                        **pending_decision, "failed": True, "reply": False,
+                        "error": st.last_error,
+                        "elapsed": max(0.0, st.last_error_at - pending_decision["ts"]),
+                    })
+                except Exception:
+                    logger.exception("[multi-decision] %s 决策超时记录落盘失败（继续结算）", sid)
+        else:
+            self._watchdog_record_failure(sid, st)
+            # 回复看门狗超时仍算回复模型失败，决策超时不记到还没调用的回复模型上。
+            self._note_reply_model_result(sid, False, exhausted=bool(self._c("timeout_no_retry", sid)))
         if bool(self._c("timeout_no_retry", sid)):
             # 用户 m05550：都等了 3 分钟，再回也可能失真——开了这个开关就只掐断、不重试。
             st.retry_at = 0.0
@@ -2130,6 +2354,7 @@ class DecisionEngine:
         # 用户 m17492 图5/图6：别的插件（如 nai 出图）完成时发的是 is_notice 通知事件，
         # 框架照样跑一整轮 LLM。这一轮不是聊天请求，标记下来，结算时记成「工具回调」。
         _msgs = _event_messages(event)
+        subagent_return = any(_is_subagent_return(m) for m in _msgs)
         notice_round = bool(_msgs) and len(_event_notice_messages(event)) == len(_msgs)
         if notice_round:
             self._notice_rounds[(sid, eid)] = time.time()
@@ -2142,6 +2367,7 @@ class DecisionEngine:
             # H06：新的一轮从头数「发了几个」，别把上一轮的账带进来
             self._round_sent.pop(sid, None)
             self._round_sent_ids.pop(sid, None)
+            self._round_partial.pop(sid, None)
             self._round_sent_texts.pop(sid, None)
         self._active_rounds[sid] = eid
         flow = self._input_flow(sid)
@@ -2182,14 +2408,42 @@ class DecisionEngine:
         media_by_id = await self._incoming_media(event, request, sid)
         await self._check_reply_round(request._mdp_reply_round)
         framework = list(getattr(request, "messages", None) or [])
+        round_origin = None
+        search_return = False
+        return_name = ""
+        if subagent_return and len(_msgs) == 1:
+            owner = getattr(_msgs[0], "_mdp_subagent_completion", None)
+            session = getattr(event, "session", None)
+            raw_sid = str(getattr(session, "sid", "") or "")
+            if isinstance(owner, tuple) and len(owner) == 3 and owner[0] == getattr(session, "internal_id", None):
+                round_origin = "subagent_return"
+                search_return = await is_web_search_return(getattr(plugin, "ctx", None), owner)
+                return_name = await subagent_return_name(getattr(plugin, "ctx", None), owner)
+                await self._check_reply_round(request._mdp_reply_round)
+                try:
+                    effective = getattr(self.window, "_bool_eff", None)
+                    drop_tools = (effective("window_drop_tools", sid, False) if callable(effective)
+                                  else self._c("window_drop_tools", sid) is True)
+                    request.messages = copy.deepcopy(project_handoff_history(
+                        framework, owner, raw_sid, drop_tools=drop_tools))
+                except Exception:
+                    logger.debug("[multi-decision] 子代理交接保留原历史", exc_info=True)
+        elif _msgs and not _event_notice_messages(event):
+            event_ids = tuple(str(getattr(m, "message_id", "") or "") for m in _msgs)
+            if all(mid and mid != "system_message" for mid in event_ids) and len(set(event_ids)) == len(event_ids):
+                round_origin = event_ids
         window_owned = False
-        if self._c("window_enabled", sid) and self.window is not None:
+        # 核实过父会话的回传轮走父会话自己的窗口：等返回期间进来的待发 user 必须先并入，
+        # 再与返回通知一起成为本轮上下文；未核实的通知不接管窗口。
+        verified_return = round_origin == "subagent_return"
+        if (not subagent_return or verified_return) and self._c("window_enabled", sid) and self.window is not None:
             is_group = sid.startswith("gm:")
+            incoming_ids = self._incoming_ids(request)
             added = self.window.collect(
                 sid,
                 framework,
                 skip_history=is_group,
-                incoming_ids=self._incoming_ids(request),
+                incoming_ids=incoming_ids,
                 raw_sid=self._raw_sids.get(sid) or sid,
             )
             # v4.05（用户 m12604）：这里只是兜底——正常路径上判定一做完就把自己
@@ -2235,12 +2489,20 @@ class DecisionEngine:
                 request.messages = []
                 logger.debug(f"[multi-decision] {sid} 群聊冷启动，本轮不带历史")
             else:
-                # 私聊窗口还没接到消息时，仍按窗口的格式整理框架历史，
-                # 否则这轮发长格式时间戳、下轮接管后发短格式，前缀整段作废（v2.32）
-                request.messages = self.window.normalize(framework, sid)
+                # Empty after filtering or trimming is authoritative, not a cold start.
+                state = getattr(self.window, "_states", {}).get(sid)
+                if state and (state.messages or getattr(state, "framework_seen_ids", None)):
+                    request.messages = []
+                else:
+                    request.messages = self.window.normalize(framework, sid)
             # Authorization comes from this successful collect/snapshot takeover,
             # never from matching text, an old decision note or a request attribute.
             window_owned = True
+
+        request._mdp_trim_request = False
+        request._mdp_reply_trim_injected = False
+        event._mdp_reply_trim_owner = None
+        event._mdp_reply_trim_vote = None
 
         # 原生图片引用必须指向真实存在的文件（用户 m05205）：框架的
         # resolve_media_references 遇到被清理掉的图会抛 ValueError，而这一抛
@@ -2280,8 +2542,25 @@ class DecisionEngine:
         # 不记的话它们要等下一轮 collect 从框架记忆里捞回来，这中间的间隙里
         # 既不在历史也不在待发，页面上就是「两轮之间凭空少了几条」（m26251）。
         # commit 在 snapshot 之后，本轮请求不会因此多出内容。
-        if self.window is not None and self._c("window_enabled", sid):
-            self.window.commit_round(sid, getattr(request, "user_prompt", None), media_by_id=media_by_id)
+        if (not subagent_return or verified_return) and self.window is not None and self._c("window_enabled", sid):
+            self.window.commit_round(
+                sid, getattr(request, "user_prompt", None), media_by_id=media_by_id,
+                replay=self._is_retry_round(sid, eid),
+            )
+            # Keep the actual incoming originals for the window. Filter only the
+            # already split message prompts, before staging text or native media.
+            blocked_ids = getattr(self.window, "blacklist_dropped_ids", None)
+            parts = getattr(request, "user_prompt", None)
+            if round_ids and callable(blocked_ids) and isinstance(parts, list):
+                excluded = round_ids.intersection(blocked_ids(sid))
+                if excluded:
+                    request.user_prompt = [
+                        p for p in parts if getattr(p, "name", "") != "message"
+                        or self.window._bl_mid_of(getattr(p, "content", "")) not in excluded
+                    ]
+                    round_ids -= excluded
+                    for mid in excluded:
+                        media_by_id.pop(mid, None)
 
         # 用户 m06995 第 2 项：回复看图关掉时，历史与本轮都不带原图（只留 [图片] 占位）。
         try:
@@ -2289,10 +2568,17 @@ class DecisionEngine:
         except Exception:
             reply_keep = None
 
+        attach_handoff_note(request, Prompt, matched=round_origin == "subagent_return",
+                            search_result=search_return, name=return_name)
+        self._attach_subagent_wait(request, event, sid, owner if verified_return else None)
+
         # 原始本轮先入窗；模型侧再统一投影，别把派生图与说明写回页面/存档。
+        # 交接提醒必须挂在媒体 stage 之前：stage 之后再追加 message 提示词，
+        # 发送前的 fail-closed 校验会判成「提示词变了」并拒绝整轮。
         try:
             self._prepare_reply_media(request, sid, media_by_id, event=event,
-                                      window_owned=window_owned, keep=reply_keep)
+                                      window_owned=window_owned, keep=reply_keep,
+                                      burst_ids=round_ids)
         except Exception:
             logger.exception(f"[multi-decision] {sid} 本轮图片准备失败（保留原请求）")
             if getattr(request, "_mdp_retained_round", None):
@@ -2305,7 +2591,8 @@ class DecisionEngine:
                 self._drop_incoming(request)
                 try:
                     self._prepare_reply_media(request, sid, media_by_id, event=event,
-                                              window_owned=window_owned, keep=reply_keep)
+                                              window_owned=window_owned, keep=reply_keep,
+                                              burst_ids=round_ids)
                 except Exception:
                     self._reply_media.unstage(request)
                     logger.exception(f"[multi-decision] {sid} 本轮顺序降级准备失败（原生路径不重复正文）")
@@ -2317,6 +2604,23 @@ class DecisionEngine:
         # v4.33：装配后再落快照，页面与真实请求不再看到两份 system。
         reply_prompt = getattr(plugin, "reply_prompt", None)
         layouts = getattr(plugin, "prompt_layouts", None)
+        request._mdp_native_tool_policy = None
+        source = getattr(event, "session", None)
+        raw_tool_sid = getattr(source, "sid", None)
+        if raw_tool_sid:
+            try:
+                tools = getattr(getattr(request, "tool_set", None), "tools", ()) or ()
+                tool_docs = {t.name: t for t in tools if getattr(t, "name", "")}
+                tool_names = list(tool_docs)
+                policy = await native_tool_policy(getattr(plugin, "ctx", None), raw_tool_sid, tool_names,
+                                                  caller_id=getattr(source, "internal_id", None))
+                request._mdp_native_tool_policy = policy
+                if policy is not None:
+                    policy["actual"] = tool_docs
+                    if layouts is not None:
+                        layouts.reply_tools_for(tool_names, remember=False)
+            except Exception:
+                logger.debug("[multi-decision] 原生子代理工具说明保留宿主原路径", exc_info=True)
         if layouts is not None and reply_prompt is not None:
             # 用户 m23323 图2：人格正文必须先 await 取到，同步装配那一步才拿得到——
             # 以前没预热就直接同步取，框架方法是协程，取不到就整段丢掉，请求里没人设。
@@ -2328,7 +2632,12 @@ class DecisionEngine:
                     or self._active_rounds.get(sid) != eid or flow.event_id != eid
                     or (sid, eid) in self._settled_rounds):
                 return
+            if window_owned and summary_task_kind(plugin, sid) == "reply":
+                due = getattr(self.window, "smart_trim_due", None)
+                request._mdp_trim_request = callable(due) and due(sid)
             reply_prompt.apply(request, sid)
+            if request._mdp_trim_request and getattr(request, "_mdp_reply_trim_injected", False):
+                event._mdp_reply_trim_owner = request._mdp_reply_round
 
         # Layout/dynamic relocation is final: forecast with the exact staged wire
         # renderer, on clones, before the host appends native parts for the batch.
@@ -2364,6 +2673,9 @@ class DecisionEngine:
                 trigger_prob=(st.last_trigger_prob if st else 0.0),
                 event_id=eid,
                 incoming_rows=self._round_rows(sid, round_ids),
+                round_origin=round_origin,
+                return_window=verified_return and window_owned,
+                observation_root=self._round_roots.get((sid, eid), ""),
                 # v4.11（用户 m17596 第 6 条）：这一轮是不是决策判要回之后才发的。
                 # 记一次就清，重试轮沿用同一份 pending 不受影响。
                 decision_passed=decision_passed,
@@ -2374,6 +2686,10 @@ class DecisionEngine:
             )
         # Keep the identity captured before preparation; tool steps share its deadline.
         await self._check_reply_round(request._mdp_reply_round)
+        # Hook boundary for clients that do not expose a provider wrapper.
+        attempt = self._timed_reply(request)
+        if attempt and not hasattr(attempt, "request_started"):
+            attempt.request_started = time.monotonic()
 
     def _repair_render_failures(self, request, tag_set=None) -> None:
         """渲染失败的 Prompt 降级成原文，别让整段 system 消失。
@@ -2920,7 +3236,7 @@ class DecisionEngine:
         counts = coverage(sid, prepared) if callable(coverage) else {}
         return all(counts.get(mid, 0) >= total for mid, total in required.items())
 
-    def _prepare_reply_media(self, request, sid: str, media_by_id=None, *, event=None, window_owned=False, keep=None) -> int:
+    def _prepare_reply_media(self, request, sid: str, media_by_id=None, *, event=None, window_owned=False, keep=None, burst_ids=None) -> int:
         """模型历史/本轮共用一次限图；宿主原始 Prompt 始终保持字符串。
 
         用户 m06995 第 2 项：`keep=0` 就是「回复不看图」——历史与本轮的原图都
@@ -2935,7 +3251,12 @@ class DecisionEngine:
         prompts = getattr(request, "user_prompt", None)
         if not isinstance(prompts, list):
             return 0
-        history = list(getattr(request, "messages", None) or [])
+        # 用户 m52703：上游报错被框架当成 assistant 回复存进了历史，重试几次就攒
+        # 下好几条 [ProviderError]。snapshot()/normalize() 早就剔了，但回复这条链
+        # 直接拿 request.messages 当历史，漏在外面——这里补上，别把报错再发一遍。
+        history = strip_error_messages(list(getattr(request, "messages", None) or []))
+        # 剔掉报错后，重试追加的同一条 user 会挨在一起，顺手并掉（用户 m52703）。
+        history = dedupe_retry_users(history)
         incoming = [{"role": "user", "content": getattr(p, "content", "")}
                     for p in prompts if (getattr(p, "name", "") or "") == "message"]
         retained = getattr(request, "_mdp_retained_round", None)
@@ -2943,7 +3264,9 @@ class DecisionEngine:
         extra = [row for row in incoming
                  if not (ids_of([row]) and ids_of([row]) <= retained_ids)]
         rows = history + extra
-        prepared = self.window.prepare_messages(sid, rows, keep=keep, media_by_id=media_by_id)
+        prepared = self.window.prepare_messages(sid, rows, keep=keep, media_by_id=media_by_id,
+                                                dedup_identical=True, burst_ids=burst_ids,
+                                                hint_images=self.window.reply_hint_images_tools())
         if len(prepared) != len(rows):
             raise ValueError("media preparation changed message count")
         ready, offset, kept_ids = [], len(history), []
@@ -2960,6 +3283,34 @@ class DecisionEngine:
             else:
                 ready.append(prepared[offset])
                 offset += 1
+        dup_ids = []
+        if not kept_ids:
+            # 同一条群消息若已作为同一 message_id 留在历史里，宿主仍会把整条提示词追到末尾，
+            # 模型和记录页都会看到两份。这里只声明 id，压制范围仅限本轮追加的那条正文。
+            for row, prepared_row in zip(incoming, ready):
+                mids = ids_of([row])
+                if len(mids) != 1 or mids <= retained_ids:
+                    continue
+                body = prepared_row.get("content") if isinstance(prepared_row, dict) else None
+                mid = sorted(mids)[0]
+                sources = [i for i, m in enumerate(history)
+                           if str((m.get("role") if isinstance(m, dict)
+                                   else getattr(m, "role", "")) or "") == "user"
+                           and ids_of([m]) == mids]
+                if len(sources) != 1:
+                    continue
+                # 仅程序标记证明附件已被同图替代/按配额省略。未知附件仍需原有覆盖检查。
+                omitted_only = (isinstance(body, list) and not image_paths(body)
+                                and any(isinstance(p, ImageLabel) for p in body))
+                if isinstance(body, list) and not omitted_only:
+                    # 带图消息只有历史那份也带着同一张图时才声明压制，
+                    # 否则会把唯一的那张图一起压掉。历史里的图可能已换成派生预览
+                    # （路径与原图不同），所以比张数，与 stage() 同口径。
+                    held = prepared[sources[0]]
+                    held_images = message_image_paths(held)
+                    if not held_images or len(held_images) != len(image_paths(body)):
+                        continue
+                dup_ids.append(mid)
         descriptor = dict(retained, ids=kept_ids) if kept_ids else None
         controlled = bool(window_owned)
         if controlled:
@@ -2971,7 +3322,8 @@ class DecisionEngine:
         request.messages = prepared[:len(history)]
         try:
             count = self._reply_media.stage(
-                request, ready, event=event, retained=descriptor, controlled=controlled)
+                request, ready, event=event, retained=descriptor, controlled=controlled,
+                duplicates=dup_ids)
             if descriptor:
                 request._mdp_retained_ready = dict(descriptor)
             return count
@@ -3237,9 +3589,15 @@ class DecisionEngine:
                 if eid:
                     self._settled_rounds[(sid, eid)] = time.time()
             flow.epoch += 1
+            self._settle_trim_snapshots(sid, flow.trim_snapshots)
+            flow.trim_decision_id = ""
+            flow.decision_finished = False
+            self._trim_after.pop(sid, None)
+            await self._discard_subagent_input(sid, flow)
             flow.ready.clear()
             flow.active.clear()
             flow.deferred.clear()
+            flow.subagent_active = False
             flow.phase = "idle"
             flow.event_id = ""
             flow.sent_ids.clear()
@@ -3276,13 +3634,15 @@ class DecisionEngine:
         st.silent_hold_ts = 0.0
         st.last_silent_ts = 0.0
 
-    async def _discard_buffered_input(self, sid: str, keep_ids: set) -> None:
+    async def _discard_buffered_input(self, sid: str, keep_ids: set, *, preserve_subagent=False) -> None:
         getter = getattr(self.ctx, "get_buffer", None)
         if not callable(getter):
             return
         buffer = getter(self._raw_sids.get(sid) or sid)
         def stale(event):
             message = getattr(event, "message", None)
+            if preserve_subagent and _is_subagent_return(message):
+                return False
             mid = str(getattr(message, "message_id", "") or "")
             return not mid or mid not in keep_ids
         async with buffer.lock:
@@ -3303,7 +3663,7 @@ class DecisionEngine:
         if self.window is not None:
             for item in self.window.pending_of(sid):
                 keep |= ids_of([{"role": "user", "content": item.get("raw", "")}])
-        await self._discard_buffered_input(sid, keep)
+        await self._discard_buffered_input(sid, keep, preserve_subagent=True)
         self._input_ready.add(sid)
 
     async def _incoming_media(self, event, request, sid: str) -> dict:
@@ -3588,6 +3948,21 @@ class DecisionEngine:
             return ""
         return name[:60]
 
+    def _note_reply_client(self, owner, client) -> None:
+        """路由事件不一定带会话选模，以本轮实际调用的客户端校准记录。"""
+        if not isinstance(owner, tuple) or len(owner) != 4 or owner[0] is not self._reply_failure_token:
+            return
+        _, sid, eid, _ = owner
+        key = (sid, str(eid))
+        meta = self._round_reply_meta.get(key)
+        model = getattr(client, "model", None)
+        name = str(getattr(model, "model_name", "") or "").strip()
+        if not name or meta is None:
+            return
+        meta["reply_model"] = name[:80]
+        meta["reply_provider"] = str(getattr(model, "provider_name", "") or "").strip()[:60]
+        self.plugin.tracer.note_reply_model(key, model)
+
     def _reply_provider_name(self, event=None) -> str:
         """这一轮回复用的模型属于哪个 API 渠道（用户 m00375 第 8 条）。
 
@@ -3712,8 +4087,9 @@ class DecisionEngine:
                 "reply_model": self._reply_model_name(event),
                 "reply_provider": self._reply_provider_name(event),
                 "reply_channel": self._reply_channel_name(sid),
-                # 用户 m06215：请求这一刻的思考等级也一起记下（_reply_model_clients 已经算好）。
-                "reply_effort": str(self._reply_effort.get(sid, "") or ""),
+                # 批次入队时已确定模型和强度，不能套用同会话后来一次选模。
+                "reply_effort": str(getattr(event, "_mdp_reply_effort", self._reply_effort.get(sid, "")) or ""),
+                "reply_model_reason": str(getattr(event, "_mdp_reply_model_reason", "") or ""),
             }
         except Exception:
             logger.debug("[multi-decision] 记回复模型/渠道失败（已忽略）", exc_info=True)
@@ -3730,9 +4106,10 @@ class DecisionEngine:
         model = str((meta or {}).get("reply_model") or "")
         provider = str((meta or {}).get("reply_provider") or "")
         channel = str((meta or {}).get("reply_channel") or "")
-        effort = str((meta or {}).get("reply_effort") or "")
-        if not effort:
-            effort = str(self._reply_effort.get(sid, "") or "")
+        effort = str((meta or {}).get("reply_effort", getattr(
+            event, "_mdp_reply_effort", self._reply_effort.get(sid, ""))) or "")
+        reason = str((meta or {}).get("reply_model_reason")
+                     or getattr(event, "_mdp_reply_model_reason", "") or "")
         if not model:
             model = self._reply_model_name(event)
         if not provider:
@@ -3745,10 +4122,11 @@ class DecisionEngine:
                 "reply_model": model,
                 "reply_provider": provider,
                 "reply_channel": channel,
-                "reply_effort": str(self._reply_effort.get(sid, "") or ""),
+                "reply_effort": effort,
+                "reply_model_reason": reason,
             }
         return {"reply_model": model, "reply_provider": provider,
-                "reply_channel": channel, "reply_effort": effort}
+                "reply_channel": channel, "reply_effort": effort, "reply_model_reason": reason}
 
     def _reply_text_of(self, final_result, limit: int = 160) -> str:
         """这一轮真正发出去的回复正文（v4.85，用户 m10425 第 8 条）。
@@ -3840,6 +4218,228 @@ class DecisionEngine:
         logger.info("[multi-decision] 空转发补取成功 mid=%s，%d 条" % (mid, len(items)))
         return len(items)
 
+    def subagent_clocks(self) -> dict:
+        clocks = {}
+        for child in running_children(self.ctx):
+            sid = normalize_sid(child.raw_sid)
+            if not child.since or self._raw_sids.get(sid, child.raw_sid) != child.raw_sid:
+                continue
+            first, count = clocks.get(sid, (child.since, 0))
+            clocks[sid] = (min(first, child.since), count + 1)
+        return clocks
+
+    def _attach_subagent_wait(self, request, event, sid, owner):
+        session = getattr(event, "session", None)
+        parent = getattr(session, "internal_id", None)
+        raw = getattr(session, "sid", None)
+        active, awaiting = [], False
+        if parent and raw:
+            active = [c for c in running_children(self.ctx) if c.parent == parent and c.raw_sid == raw]
+            flow = self._input_flows.get(sid)
+            queued = set()
+            if flow is not None:
+                events = [flow.subagent_notice, *(ev for ev, _ in flow.deferred)]
+                for ev in events:
+                    key = getattr(getattr(ev, "message", None), "_mdp_subagent_completion", None)
+                    if isinstance(key, tuple) and getattr(getattr(ev, "session", None), "sid", None) == raw:
+                        queued.add(key)
+            now = time.monotonic()
+            awaiting = any(key != owner and key[0] == parent and (not scope or scope == raw)
+                           and (key in queued or (not submitted and now - ts <= _SUBAGENT_NOTICE_TTL))
+                           for key, (_, ts, submitted, scope) in self._subagent_notices.items())
+        attach_wait_note(request, Prompt, active, awaiting)
+
+    async def note_subagent_completion(self, event) -> None:
+        """Authorize the native notice without republishing it or trusting chat text."""
+        if (self._closed or not self.plugin.enabled or not self.plugin.decision_enabled
+                or getattr(event, "event_name", None) != _SUBAGENT_RETURN
+                or getattr(event, "source_plugin", None) != "subagents"):
+            return
+        info = getattr(event, "payload", None)
+        if not isinstance(info, dict) or info.get("kind") != "subagent":
+            return
+        child, turn = info.get("id"), info.get("turn")
+        if (not isinstance(child, str) or not child.strip()
+                or type(turn) is not int or turn < 1
+                or info.get("status") not in ("done", "error", "stopped")):
+            return
+        snapshot = await read_subagent_turn(self.ctx, info)
+        if snapshot is None or self._closed:
+            return
+        parent = snapshot.parent_id
+        if not isinstance(parent, str) or not parent.strip():
+            return
+        key = (parent, child, turn)
+        # Match KiraAI's built-in notify_parent envelope; only a digest is retained.
+        body = (f"Subagent turn finished (agent_id: {child}, name: {info.get('title')}, "
+                f"turn: {turn}, status: {info['status']}):\n{info.get('result')}")
+        if info.get("error"):
+            body += f"\nError: {info['error']}"
+        now = time.monotonic()
+        for old_key, (_, ts, _, _) in list(self._subagent_notices.items()):
+            if now - ts > _SUBAGENT_NOTICE_TTL:
+                self._subagent_notices.pop(old_key, None)
+                self._subagent_flows.pop(old_key, None)
+        if key in self._subagent_notices:
+            return  # Never consume observations twice or replace an authorized result.
+        self._subagent_notices[key] = (hashlib.sha256(body.encode("utf-8")).digest(),
+                                       now, False, snapshot.parent_sid)
+        if len(self._subagent_notices) > _SUBAGENT_NOTICE_LIMIT:
+            oldest = next(iter(self._subagent_notices))
+            self._subagent_notices.pop(oldest)
+            self._subagent_flows.pop(oldest, None)
+        # 用户 m52703：过程在这一刻还读得到（宿主刚存完子会话），先抄下来；
+        # 读不到就只留结果，记录里会写明，不编造步骤。
+        try:
+            doc = await self._subagent_transcript(info, snapshot=snapshot)
+            current = self._subagent_notices.get(key)
+            if current and not current[2] and current[1] == now:
+                self._subagent_flows[key] = doc
+        except Exception:
+            logger.debug("[multi-decision] 子代理过程读取失败（记录里只留结果）", exc_info=True)
+
+    async def _subagent_transcript(self, info: dict, *, snapshot=None) -> dict:
+        """Read the child agent's own session so the record can show what it did.
+
+        The completion payload only carries the final result; the child's messages
+        (its task, tool calls and replies) live in the host session store under the
+        subagent sid, so they are read back here. Missing steps stay missing.
+        """
+        sid = str(info.get("sid") or "")
+        steps: list[dict] = []
+        budget = 40000
+        if snapshot is None:
+            snapshot = await read_subagent_turn(self.ctx, info)
+        if snapshot is None:
+            return {}
+        session, rows = snapshot.session, snapshot.rows
+        started_at = 0
+        finished_at = 0
+        if session is not None:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                role = str(row.get("role") or "")
+                text = row.get("content")
+                if isinstance(text, list):
+                    text = "".join(str(p.get("text") or "") for p in text
+                                   if isinstance(p, dict) and p.get("type") == "text")
+                text = str(text or "")
+                reasoning = str(row.get("reasoning_content") or "")
+                calls = []
+                for call in row.get("tool_calls") or []:
+                    fn = call.get("function") if isinstance(call, dict) else None
+                    if isinstance(fn, dict):
+                        calls.append({"name": str(fn.get("name") or ""),
+                                      "args": str(fn.get("arguments") or "")[:600]})
+                if not text and not calls and not reasoning and role != "tool":
+                    continue
+                if budget <= 0:
+                    break
+                steps.append({"role": role, "name": str(row.get("name") or ""),
+                              "text": text[:3000], "reasoning": reasoning[:3000],
+                              "tool_calls": calls})
+                budget -= (len(text[:3000]) + len(reasoning[:3000])
+                           + sum(len(c["args"]) for c in calls))
+                if len(steps) >= 200:
+                    break
+            started_at = int(getattr(session, "created_at", 0) or 0) if session is not None else 0
+            finished_at = int(getattr(session, "updated_at", 0) or 0) if session is not None else 0
+        elapsed_ms = max(0, (finished_at - started_at) * 1000) if started_at and finished_at else 0
+        payload_bytes = 0
+        for st in steps:
+            payload_bytes += len(str(st.get("text") or "").encode("utf-8"))
+            payload_bytes += len(str(st.get("reasoning") or "").encode("utf-8"))
+            for call in st.get("tool_calls") or []:
+                payload_bytes += len(str(call.get("args") or "").encode("utf-8"))
+        assistant_calls = sum(1 for st in steps if st.get("role") == "assistant")
+        child_id = str(info.get("id") or "")
+        preset_id = session_preset(getattr(session, "data", None))
+        observed = take_observations(child_id, info.get("turn"))
+        if snapshot.tagged and info.get("turn", 0) > 1:
+            # created_at belongs to the whole conversation. Never price a
+            # later turn against earlier work when its own start is unknown.
+            starts = [int(r["request_start"]) for r in observed
+                      if type(r.get("request_start")) in (int, float)
+                      and 0 < r["request_start"] < finished_at + 1]
+            started_at = max(started_at, min(starts)) if starts else 0
+            elapsed_ms = (finished_at - started_at) * 1000 if started_at else 0
+        usage = await collect_subagent_usage(
+            getattr(self.ctx, "session_mgr", None), started_at, finished_at, assistant_calls,
+            **({"observed": observed} if observed else {}))
+        return {
+            "id": child_id,
+            "preset_id": preset_id,
+            "preset_name": preset_name(self.ctx, preset_id),
+            "sid": sid,
+            "title": str(info.get("title") or ""),
+            "turn": info.get("turn"),
+            "status": str(info.get("status") or ""),
+            "result": str(info.get("result") or ""),
+            "error": str(info.get("error") or ""),
+            "step_index": info.get("step_index"),
+            "steps": steps,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "elapsed_ms": elapsed_ms,
+            "payload_bytes": payload_bytes,
+            "usage": usage,
+            "captured_at": time.time(),
+        }
+
+    @staticmethod
+    def _subagent_notice_body(event):
+        message = getattr(event, "message", None)
+        if (not getattr(message, "is_notice", False)
+                or getattr(message, "is_mentioned", None) is not True
+                or getattr(message, "message_id", None) != "system_message"
+                or getattr(getattr(message, "sender", None), "nickname", None) != "system"):
+            return None
+        chain = list(message.chain or ())
+        if len(chain) != 1 or not isinstance(chain[0], Text) or not isinstance(chain[0].text, str):
+            return None
+        body = chain[0].text
+        return body if body.startswith("Subagent turn finished (agent_id: ") else None
+
+    def _match_subagent_notice(self, event):
+        parent = getattr(event.session, "internal_id", None)
+        if not parent or not self._subagent_notices:
+            return None
+        body = self._subagent_notice_body(event)
+        if body is None:
+            return None
+        digest = hashlib.sha256(body.encode("utf-8")).digest()
+        now = time.monotonic()
+        return next((key for key, (expected, ts, _, raw_sid) in self._subagent_notices.items()
+                     if key[0] == parent and expected == digest and now - ts <= _SUBAGENT_NOTICE_TTL
+                     and (not raw_sid or raw_sid == getattr(event.session, "sid", None))), None)
+
+    async def _receive_subagent_notice(self, event, sid, key) -> None:
+        digest, ts, submitted, *scope = self._subagent_notices[key]
+        if submitted or self._c("session_enabled", sid) is False:
+            self._subagent_notices[key] = digest, ts, True, *scope
+            self._subagent_flows.pop(key, None)
+            if not event.discard(force=True):
+                event.stop()
+            return
+        self.plugin.ensure_takeover()  # Keep a reloaded default-chat from also flushing.
+        if not event.buffer(force=True):
+            return
+        self._subagent_notices[key] = digest, ts, True, *scope
+        event.message._mdp_subagent_completion = key
+        # 用户 m53816：过程在这一刻单独落一条记录（ts 取子代理完成那刻），列表里就
+        # 排在派发那次调用与回传轮之间，不再塞进回传轮那份记录里。
+        flow_doc = self._subagent_flows.pop(key, None)
+        if flow_doc and self.request_log is not None:
+            try:
+                self.request_log.write_subagent_flow(sid, flow_doc)
+            except Exception:
+                logger.exception("[multi-decision] 子代理过程落记录失败（只影响那条记录）")
+        flow = self._input_flow(sid)
+        self.state(sid)
+        flow.deferred.append((event, time.time()))
+        await self._drain_input_locked(sid, flow)
+
     async def _receive_message(self, event) -> None:
         plugin = self.plugin
         if not plugin.enabled or not plugin.decision_enabled:
@@ -3852,6 +4452,16 @@ class DecisionEngine:
             _sid0 = normalize_sid(event.session.sid)
         except Exception:
             _sid0 = ""
+        if _sid0:
+            key = self._match_subagent_notice(event)
+            if key is not None:
+                await self._receive_subagent_notice(event, _sid0, key)
+                return
+            if self._subagent_notice_body(event) is not None:
+                # A stale or foreign system notice must not rebind the raw SID.
+                if not event.discard(force=True):
+                    event.stop()
+                return
         if _sid0:
             try:
                 self._raw_sids[_sid0] = str(event.session.sid or "") or _sid0
@@ -3987,15 +4597,29 @@ class DecisionEngine:
         if sender and self_id and sender == self_id:
             return
 
-        # 通知类（入群、撤回等）直接丢弃，不计数也不进上下文
-        if getattr(event, "is_notice", False):
+        # Only local notices reach this point; stale subagent returns exited above.
+        if getattr(event, "is_notice", False) or getattr(message, "is_notice", False):
             event.discard(force=True)
+            self._note_skipped(sid, message, extract_text(message), media_kind(message), now,
+                               reason="notice")
             return
 
         await self._prepare_session_input(sid)
 
-        # 先收进 buffer 并锁死策略，避免 default-chat 抢先 discard/flush
-        if not event.buffer(force=True):
+        # References belong to the plugin window, never to the host trigger batch.
+        reference_ids = getattr(plugin, "_reference_user_ids", None)
+        blocked = getattr(self.window, "blocked_input_mid", None)
+        blocked_mid = blocked(sid, sender, getattr(message, "message_id", ""),
+                              getattr(message, "message_str", "")) if sender and callable(blocked) else ""
+        if blocked_mid:
+            if not event.discard(force=True):
+                return
+            event._mdp_blocked_mid = blocked_mid
+        elif sender and reference_ids and sender in reference_ids(sid):
+            if not event.discard(force=True):
+                return
+            event._mdp_reference_only = True
+        elif not event.buffer(force=True):
             return
 
         flow = self._input_flow(sid)
@@ -4028,6 +4652,18 @@ class DecisionEngine:
         text = extract_text(message)
         media = media_kind(message)
         sender = sender_id_of(message)
+        if sender and sender == str(getattr(message, "self_id", "") or ""):
+            return
+        if getattr(event, "is_notice", False) or getattr(message, "is_notice", False):
+            self._note_skipped(sid, message, text, media, now, reason="notice")
+            return
+        skip_file = (bool(self._c("file_skip_context", sid)) and media in ("file", "video")
+                     and not _is_forward_message(message, text))
+        if skip_file and not has_text_body(text):
+            self._note_skipped(sid, message, text, media, now)
+            return
+        if skip_file:
+            text = strip_file_placeholders(text)
         # 用户 m19461 第 5 条：私聊宿主不给昵称，这里换成问到的真名
         name = await self._dm_name_of(sid, sender, sender_name_of(message))
         media_refs = []
@@ -4051,6 +4687,8 @@ class DecisionEngine:
         try:
             raw_line = raw_line_of(message, text, sender, name, now,
                                    lookup=lambda mid: _quoted_text(self.window, sid, mid))
+            if skip_file:
+                raw_line = strip_file_placeholders(raw_line)
             item = self.window.push_pending(
                 sid, sender, name, text, media, now, raw_line,
                 media_refs=media_refs, files=file_refs_of(message),
@@ -4068,7 +4706,8 @@ class DecisionEngine:
         except Exception:
             logger.debug("[multi-decision] 静音私聊折叠待发失败（已忽略）", exc_info=True)
 
-    def _note_skipped(self, sid: str, message, text: str, media: str, now: float) -> None:
+    def _note_skipped(self, sid: str, message, text: str, media: str, now: float, *,
+                      reason: str = "file") -> None:
         """记一条「没进上下文」的消息，页面单独一组显示（用户 m5411）。
 
         只给界面看：不进窗口、不进待发、不进 user_prompt。raw 用框架那行原文，
@@ -4085,8 +4724,9 @@ class DecisionEngine:
             st = getattr(self.window, "_states", {}).get(sid)
             self.window.push_skipped(
                 sid, sender, name, text, media, now, raw_line,
-                files=file_refs_of(message), reason="file",
-                mid=self.window._bl_mid_of(raw_line),
+                files=file_refs_of(message), reason=reason,
+                source="入站通知" if reason == "notice" else "入站消息",
+                mid=self.window._bl_mid_of(raw_line) or str(getattr(message, "message_id", "") or ""),
                 after_mid=self.window._last_mid(st),
             )
         except Exception:
@@ -4095,9 +4735,16 @@ class DecisionEngine:
     async def _admit_message(self, event, sid: str, st, now: float, flow) -> None:
         """Internal replay entry: already buffered, ordered, no receive accounting."""
         message = event.message
+        if _is_subagent_return(message):
+            flow.subagent_notice = event
+            self._trigger(sid, _SUBAGENT_RETURN, st, immediate=True)
+            return
         epoch = flow.epoch
         sender = sender_id_of(message)
-        self._last_events[sid] = event
+        reference = bool(getattr(event, "_mdp_reference_only", False))
+        blocked_mid = getattr(event, "_mdp_blocked_mid", "")
+        if not reference and not blocked_mid:
+            self._last_events[sid] = event
         # 用户 m01875 第 4 条：这一条消息的发言时刻，下面每条日志都带上它。
         msg_ts = self._msg_ts_of(message, now)
 
@@ -4120,8 +4767,9 @@ class DecisionEngine:
             _log_msg("file_skip")
             self._note_skipped(sid, message, text, media, now)
             return
-        self._stash_trigger(sid, event)
-        flow.ready.append(event)
+        if not reference and not blocked_mid:
+            self._stash_trigger(sid, event)
+            flow.ready.append(event)
         flow.admitting = (event, now)
         if skip_file:
             text = strip_file_placeholders(text)
@@ -4162,6 +4810,11 @@ class DecisionEngine:
                                        lookup=lambda mid: _quoted_text(self.window, sid, mid))
                 if skip_file:
                     raw_line = strip_file_placeholders(raw_line)
+                if blocked_mid and (self.window._bl_mid_of(raw_line) != blocked_mid
+                                    or self.window._bl_uid_of(raw_line) != sender):
+                    # Plain-text adapters can omit identity. Keep that identity
+                    # through pending folds so a later snapshot cannot admit it.
+                    raw_line = f"[message_id: {blocked_mid}] [user_id: {sender}] | {raw_line}"
                 pend = self.window.push_pending(
                     sid, sender, _who, text, media, now,
                     # 框架格式化好的原文：下一轮采集直接拿它当窗口消息，
@@ -4184,6 +4837,17 @@ class DecisionEngine:
                 self.stats.record_message(sid, now)
             except Exception:
                 logger.exception("[multi-decision] 记录自适应统计失败")
+
+        if blocked_mid:
+            self._mark(sid, pend, "blacklist")
+            return
+        if reference:
+            # Advance probability only. The count gate, silent timer and debounce
+            # still belong to the last eligible speaker, even for a direct mention.
+            self._mark(sid, pend, "reference")
+            if not self._in_rest_window(now, sid):
+                self._rhythm_bump(sid, 1.0)
+            return
 
         # 用户 m00347：「必回」正式开始用——叫到就直接回，跳过模型判断
         # （_must_reason 给的 reason 是 mention / nickname，_decision_gate 的白名单里没有，
@@ -4245,7 +4909,7 @@ class DecisionEngine:
             st.counter += 0.5
             st.total_messages += 1
             st.hour_messages += 1
-            self._rhythm_bump_half(sid)
+            self._rhythm_bump(sid, 0.5)
             self._mark(sid, pend, "filtered")
             _log_msg("silent_filtered")
             return
@@ -4447,6 +5111,28 @@ class DecisionEngine:
         except Exception:
             pass
 
+    def _remember_partial(self, sid: str, mid: str, result) -> None:
+        # A single receipt can reach both message_sent and final_result.
+        errors = self._round_partial.setdefault(sid, {})
+        errors.setdefault(mid, str(getattr(result, "err", "") or "部分消息发送失败")[:200])
+        seen = self._round_sent_ids.setdefault(sid, set())
+        if mid not in seen:
+            seen.add(mid)
+            self._round_sent[sid] = self._round_sent.get(sid, 0) + 1
+
+    def _partial_record(self, sid: str, error: str) -> dict:
+        partial = self._round_partial.get(sid)
+        if not partial:
+            return {}
+        # Never claim the XML or the entire action reached QQ. Only separate
+        # successful hooks can establish the text of other delivered bubbles.
+        texts = ["[QQ 消息部分送达]", *self._round_sent_texts.get(sid, ())]
+        reasons = dict.fromkeys([error, *partial.values()])
+        return {"delivery_partial": True, "partial_message_ids": list(partial),
+                "failed": True, "outcome": "partial",
+                "error": "；".join(filter(None, reasons))[:500],
+                "reply_text": " / ".join(filter(None, texts))[:160]}
+
     def note_sent(self, event, action, result) -> None:
         """bot 的回复先挂进待发列表（v2.26）。
 
@@ -4454,7 +5140,8 @@ class DecisionEngine:
         看不到「我刚说了什么」。这里提前挂一条，下一轮采集时随待发一起清空。
         """
         try:
-            if not bool(getattr(result, "ok", False)):
+            partial_id = qq_partial_id(event, result)
+            if not partial_id and not bool(getattr(result, "ok", False)):
                 return
         except Exception:
             return
@@ -4472,6 +5159,11 @@ class DecisionEngine:
         text = (text or "").strip()
         if (self._closed or (sid, eid) in self._settled_rounds
                 or (sid in self._active_rounds and self._active_rounds[sid] != eid)):
+            return
+        if not getattr(result, "is_notice", False):
+            self._publish_reply_timing(event)
+        if partial_id and sid:
+            self._remember_partial(sid, partial_id, result)
             return
         sent_fresh = False
         if sid:
@@ -4501,6 +5193,9 @@ class DecisionEngine:
             return
         if not sid:
             return
+        if (any(_is_subagent_return(m) for m in _event_messages(event))
+                and self._raw_sids.get(sid) != getattr(event.session, "sid", None)):
+            return  # Delivery is recorded above; never add it to another adapter's window.
         eid = str(getattr(event, "event_id", "") or "")
         if ((sid, eid) in self._settled_rounds or
                 (sid in self._active_rounds and self._active_rounds[sid] != eid)):
@@ -4554,6 +5249,10 @@ class DecisionEngine:
         sid = normalize_sid(str(sid or "").strip())
         st = self._states.pop(sid, None)
         self._active_rounds.pop(sid, None)
+        pool_for(self.plugin).forget(sid)
+        for mapping in (self._reply_choices, self._reply_fail_streak, self._reply_failed_key,
+                        self._reply_retry_next, self._reply_force_fallback, self._reply_effort):
+            mapping.pop(sid, None)
         self._reply_order_proofs.pop(sid, None)
         self._cleared_retry_rounds.difference_update({key for key in self._cleared_retry_rounds if key[0] == sid})
         self._retry_events.pop(sid, None)
@@ -4589,6 +5288,10 @@ class DecisionEngine:
         那会把别的会话还没落盘的计数一起盖掉。
         """
         return self._persist_data()
+
+    def _observe_reply(self, owner, messages, boundary):
+        from ..window.record_view import observe_reply
+        observe_reply(self.window, owner, messages, boundary)
 
     async def _handle_reply_preparation_failure(self, request, exc) -> None:
         """Settle our pre-send failure immediately, never a stale/foreign round."""
@@ -4668,10 +5371,11 @@ class DecisionEngine:
             # 异常这一轮不会有 final，round_end 得在这里补：不然「最近 24 小时」
             # 只剩成功轮的结算，成功率永远是 100%（用户 2026-10-24 第 2 条）。
             self._log_failed_round(sid, eid, st, text)
+            if stage in ("reply_preparation", "send", "delivery", "tool", "tool_execution"):
+                self._reply_choices.pop(sid, None)
+            else:
+                self._note_reply_model_result(sid, False)
             self._retry_after_fail(sid, st)
-            # 用户 m08153：异常钩子这一轮也算一次失败。以前只有 _handle_final 记失败，
-            # provider 直接抛异常（503 全挂）时 streak 永远攒不到 2，连续失败切换等于没开。
-            self._note_reply_model_result(sid, False)
             self._settled_rounds[key] = time.time()
             if expected_epoch is None:
                 await self._settle_input(sid)
@@ -4696,15 +5400,18 @@ class DecisionEngine:
         except Exception:
             pass
         try:
+            partial = self._partial_record(sid, reason)
             self.request_log.flush(
                 sid,
-                replied=False,
+                replied=bool(partial),
+                reply_bubbles=self._round_sent.get(sid, 0) if partial else 0,
                 event_id=eid,
                 extra={
                     "failed": True,
                     "outcome": "failed",
                     "error": str(reason or "请求失败")[:200],
                     "error_flush": 1,
+                    **partial,
                     **self._reply_meta_of(sid, eid, event),
                 },
             )
@@ -4777,7 +5484,14 @@ class DecisionEngine:
         # 用户 m08153：连续失败切换开着、又配了备用模型时，0 次重试也要强制补一次，
         # 这一次直接走备用模型——不然「第一次失败就切」在 0 次重试下永远轮不到。
         forced = False
-        if limit <= 0 and self._reply_force_retry_ready(sid):
+        has_next = self._reply_retry_next.pop(sid, None)
+        if has_next is False:
+            limit = 0
+        elif has_next and st.retry_count < 5:
+            # 首选一次重试，加上最多四个未试过的备用。不能被旧的两次上限截断。
+            limit = max(st.retry_count + 1, limit)
+            delay = delay or 5.0
+        elif limit <= 0 and self._reply_force_retry_ready(sid):
             limit = 1
             forced = True
             if delay <= 0:
@@ -4890,6 +5604,25 @@ class DecisionEngine:
         except Exception:
             logger.exception("[multi-decision] 结算钩子异常（已吞掉）")
 
+    async def _confirmed_stickers(self, event, final_result):
+        """Read each provider-owned receipt once, after its step hook has run."""
+        items = []
+        for step in getattr(final_result, "step_results", None) or ():
+            if not getattr(step, "_mdp_sticker_sends", None):
+                continue
+            details = await settle_sends(self.plugin.ctx, event, step)
+            if details:
+                items.append((str(getattr(step, "raw_output", "") or ""), details))
+        return items
+
+    def _record_stickers(self, sid, raw, details):
+        if self.window is None:
+            return
+        try:
+            self.window.note_stickers(sid, raw, details)
+        except Exception:
+            logger.exception("[multi-decision] 已发送的表情包入窗失败")
+
     async def _handle_final(self, event, final_result) -> None:
         plugin = self.plugin
         if self._closed:
@@ -4915,6 +5648,13 @@ class DecisionEngine:
             return
         if not await self._accept_reply_callback(event):
             return
+        stickers = await self._confirmed_stickers(event, final_result)
+        if stickers:
+            # The await can outlive a reply deadline, session removal, or a newer round.
+            if (self._closed or key in self._settled_rounds
+                    or (tracked and self._active_rounds.get(sid) != eid)
+                    or not await self._accept_reply_callback(event)):
+                return
         error = self._round_errors.get(key, "")
         if tracked:
             failed = bool(error) or self._round_failed(None, final_result)
@@ -4923,11 +5663,29 @@ class DecisionEngine:
             error = st.last_error if failed else ""
         replied = False
         bubble_count = 0
+        delivered_ids = set()
+        owner = getattr(event, "_mdp_reply_round", None)
+        send_failed = owner is not None and getattr(event, "_mdp_reply_trim_failed", None) == owner
         for step in getattr(final_result, "step_results", None) or []:
             for result in getattr(step, "message_results", None) or []:
-                if getattr(result, "ok", False) and not getattr(result, "is_notice", False):
+                if getattr(result, "is_notice", False):
+                    continue
+                if getattr(result, "ok", False):
                     replied = True
                     bubble_count += 1
+                    delivered_ids.add(str(getattr(result, "message_id", "")))
+                else:
+                    send_failed = True
+                    mid = qq_partial_id(event, result)
+                    if mid:
+                        self._remember_partial(sid, mid, result)
+        partial = self._round_partial.get(sid)
+        if partial:
+            replied = send_failed = True
+            bubble_count = max(bubble_count + len(partial.keys() - delivered_ids),
+                               self._round_sent.get(sid, 0))
+        if replied:  # Some adapters only report delivery in the final result.
+            self._publish_reply_timing(event, fallback=True)
         sent_texts = []
         try:
             sent_texts = [str(t).strip() for t in (self._round_sent_texts.get(sid) or [])
@@ -4939,6 +5697,19 @@ class DecisionEngine:
             # message_results；但 ON_MESSAGE_SENT 钩子收到过真实发送，按回过了算。
             replied = True
             bubble_count = max(bubble_count, len(sent_texts))
+        sticker_texts = ["[表情包] " + d for _, details in stickers for d in details]
+        if sticker_texts:
+            replied = True
+            bubble_count += len(sticker_texts)
+            self._publish_reply_timing(event, fallback=True)
+            for raw, details in stickers:
+                self._record_stickers(sid, raw, details)
+            tracer = getattr(plugin, "tracer", None)
+            if tracer is not None:
+                # Keep the host echo for the original view; the label stays short.
+                tracer.stickers_sent(event, [
+                    {"text": "[表情包] " + d, "raw": sticker_echo(raw, d)}
+                    for raw, details in stickers for d in details])
         if failed and not error:
             error = next((str(getattr(step, "raw_output", "") or "")[:500]
                           for step in getattr(final_result, "step_results", None) or []
@@ -4950,17 +5721,29 @@ class DecisionEngine:
         notice_only = bool(self._notice_rounds.pop(key, False)) and not replied
         outcome = ("failed" if failed else "replied" if replied
                    else "notice" if notice_only else "no_reply")
-        reply_text_fallback = " / ".join(sent_texts)
-        if len(reply_text_fallback) > 160:
-            reply_text_fallback = reply_text_fallback[:160].rstrip() + "…"
+        reply_text = self._reply_text_of(final_result) or " / ".join(sent_texts)
+        if sticker_texts:
+            reply_text = " / ".join(filter(None, (reply_text, *sticker_texts)))
+        if len(reply_text) > 160:
+            reply_text = reply_text[:160].rstrip() + "…"
+        flow = self._input_flows.get(sid)
+        owned_final = bool(tracked and eid and flow is not None and flow.event_id == eid)
+        delivered = bool(replied and not failed and not send_failed)
+        reply_vote = owner is not None and getattr(event, "_mdp_reply_trim_vote", None) == owner
+        pending_trim = owned_final and delivered and reply_vote
         if self.request_log is not None:
             try:
-                self.request_log.flush(
+                saved = self.request_log.flush(
                     sid, replied=replied, reply_bubbles=bubble_count, event_id=eid,
                     extra={"failed": failed, "outcome": outcome, "error": error,
                            "notice_only": bool(notice_only),
-                           "reply_text": self._reply_text_of(final_result) or reply_text_fallback,
+                           "reply_text": reply_text,
+                           **({"trim_status": "pending"} if pending_trim else {}),
+                           **self._partial_record(sid, error),
+                           **self._record_decision_timing(event),
                            **self._reply_meta_of(sid, eid, event)})
+                if pending_trim and saved:
+                    flow.trim_snapshots.append(("reply", eid, saved))
             except Exception:
                 logger.exception("[multi-decision] 落盘请求记录失败")
         # 用户 m10400 图7：这一轮回复里调过的工具与结果补进实时窗。框架的记忆
@@ -4981,9 +5764,8 @@ class DecisionEngine:
         if failed:
             st.last_error = error or "请求失败"
             self._record_retry_error(sid, eid)
-            self._retry_after_fail(sid, st)
-            # 用户 m06995 第 2 项：回复模型连续失败到阈值就切备用。
             self._note_reply_model_result(sid, False)
+            self._retry_after_fail(sid, st)
             # 重试轮又失败了也要记下来，不然健康条永远停在「第一次释放在排队」
             self._note_watchdog_retry_round(sid, eid)
         else:
@@ -5010,6 +5792,7 @@ class DecisionEngine:
         self._round_decision.pop(sid, None)
         self._round_sent.pop(sid, None)
         self._round_sent_ids.pop(sid, None)
+        self._round_partial.pop(sid, None)
         self._round_sent_texts.pop(sid, None)
         # 这里不能再清 counter：触发的那一刻已经清过一遍了，此刻 counter 里装的是
         # 「本轮请求期间新到、这轮没覆盖到」的消息。清掉等于让它们永远不计入下一次
@@ -5065,7 +5848,8 @@ class DecisionEngine:
 
         # v3.71（用户 m23596 第 5/8 条）：动态调整——这一轮落在哪一段，就按那一段的
         # 平均回复数据往目标挪一格概率（样本不足 / 冷却中 / 没设目标都由 BandTuner 挡掉）。
-        if st.last_trigger_reason == "adaptive" and self.band_tune is not None and not failed:
+        if (not self.ADAPTIVE_PAUSED and st.last_trigger_reason == "adaptive"
+                and self.band_tune is not None and not failed):
             try:
                 self.band_tune.observe(
                     sid,
@@ -5077,9 +5861,12 @@ class DecisionEngine:
             except Exception:
                 logger.exception("[multi-decision] 动态调整概率失败（已忽略）")
 
-        # Output enters the window first; only after trimming may deferred input
-        # be counted/admitted one-by-one. queued is not an admission shortcut.
-        await self._settle_input(sid)
+        # Output enters the window before any trim; deferred input is admitted afterwards.
+        if owned_final:
+            await self._settle_input(sid, epoch=flow.epoch, expected_eid=eid,
+                                     completed_reply=delivered, reply_vote=reply_vote)
+        elif not tracked:
+            await self._settle_input(sid)
 
     # ------------------------------------------------------------------ 判定
 
@@ -5147,9 +5934,6 @@ class DecisionEngine:
                     return "nickname"
         return ""
 
-    def _should_trigger(self, st: SessionState) -> bool:
-        """这条消息该不该触发（只问结果，不管口径）。"""
-        return self._judge(st)[0]
 
     def _judge(self, st: SessionState) -> tuple:
         """判一次触发，并把「按什么口径、掷到多大点概率」一起带出来。
@@ -5354,7 +6138,7 @@ class DecisionEngine:
         一次，间隔由 BandTuner 的 cooldown（调参间隔）挡；这里再加一层 60 秒的内存节流，
         免得没设目标的段每次都白扫一遍日志。
         """
-        if self.band_tune is None or info is None:
+        if self.ADAPTIVE_PAUSED or self.band_tune is None or info is None:
             return
         try:
             now = time.time()
@@ -5440,12 +6224,8 @@ class DecisionEngine:
                 return (info[0], info[1])
         return (0, 48)
 
-    def _rhythm_bump_half(self, sid: str) -> None:
-        """被过滤掉的消息也攒节奏进度，但只算半步（用户 m04896 第 7 条）。
-
-        节奏器每 2 条过滤消息推进 1 格，所以「攒着的全是链接」时概率涨得比正常慢一半，
-        但不会原地不动。
-        """
+    def _rhythm_bump(self, sid: str, step: float) -> None:
+        """Advance without rolling: half for filtered messages, one for references."""
         if self.band_rhythm is None:
             return
         mode = self._c("trigger_mode", sid)
@@ -5455,9 +6235,9 @@ class DecisionEngine:
             return
         try:
             slot = self._rhythm_slot(sid)
-            self.band_rhythm.bump(sid, slot[0], slot[1], 0.5)
+            self.band_rhythm.bump(sid, slot[0], slot[1], step)
         except Exception:
-            logger.debug("[multi-decision] 记节奏半步失败（已忽略）", exc_info=True)
+            logger.debug("[multi-decision] 记节奏进度失败（已忽略）", exc_info=True)
 
     def _rhythm_roll(self, sid: str, start: int, end: int, probability: float, force: bool = False):
         """节奏模式：按节奏器掷一次（state/band_rhythm.py）。
@@ -5704,9 +6484,10 @@ class DecisionEngine:
             items = win.pending_of(sid)
         except Exception:
             return False
-        rows = [it for it in (items or []) if isinstance(it, dict)]
+        rows = [it for it in (items or []) if isinstance(it, dict)
+                and it.get("mark") not in ("reference", "blacklist")]
         if not rows:
-            return False
+            return bool(items)
         rules = self._silent_skip_rules(sid)
         if not rules:
             return False
@@ -5734,7 +6515,8 @@ class DecisionEngine:
             items = win.pending_of(sid)
         except Exception:
             return False
-        rows = [it for it in (items or []) if isinstance(it, dict)]
+        rows = [it for it in (items or []) if isinstance(it, dict)
+                and it.get("mark") not in ("reference", "blacklist")]
         if not rows:
             return False
         rules = self._silent_skip_rules(sid)
@@ -5899,7 +6681,7 @@ class DecisionEngine:
         用户 m11091 第 4/6 条：原来按含 bot 的总条数比 keep+buffer，四十来条就裁。
         """
         plugin = self.plugin
-        if not plugin.enabled or not plugin.decision_enabled:
+        if not plugin.enabled:
             return
         if plugin.window is None:
             return
@@ -5946,7 +6728,9 @@ class DecisionEngine:
             return
         for sid, st in list(self._states.items()):
             # 忙的时候别动窗口：这一轮请求可能正拿着它
-            if not st.is_idle():
+            flow = self._input_flows.get(sid)
+            if (not st.is_idle() or (flow is not None and
+                    (flow.phase != "idle" or flow.lock.locked() or flow.admitting is not None))):
                 continue
             # 用户 m26142 第 1 条：判了要回、回复还没跑完的这一轮也别动。
             if self._trim_deferred(sid):
@@ -5960,62 +6744,37 @@ class DecisionEngine:
             except Exception:
                 logger.exception(f"[multi-decision] {sid} 缓冲裁切失败（已忽略）")
 
+
     def _fold_pending_pile(self, sid: str) -> int:
-        """待发攒过缓冲线、窗口却已经没有裁切余量时，先把待发并进窗口。
-
-        用户 m27528 第 1 条：休息时段不触发决策，fold_pending 只在决策收尾时跑
-        （现由 gate 在提交注记前统一折叠），窗口裁到 keep 之后 maybe_trim 在
-        _trim_gate 里因为「counted_before <= keep」直接返回，于是待发一路堆到
-        天亮，下一轮请求一口气带上八十多条。这里补一条：窗口内 user 加上待发够
-        「阈值 + 缓冲」就并进来，再交给 maybe_trim 按 keep 压回去。
-
-        v4.72（用户 m02280）：原来这里只数待发。窗口正好停在保留条数时，窗口里
-        那十几条 user 算不进合计，「合计 76 条 user」会卡在「待发 62 < 70」的夹缝
-        里，得再攒 8 条才动；现在口径跟 _trim_gate 统一成「窗口内 user + 待发」。
-        """
-        plugin = self.plugin
-        if plugin.window is None:
+        """At an idle hard line, make the admitted backlog eligible for the cut."""
+        window = self.window
+        if window is None or not self._c("window_enabled", sid):
             return 0
-        try:
-            if not plugin.eff("window_enabled", sid):
-                return 0
-            keep = max(1, int(plugin.eff("window_keep", sid)))
-            threshold = max(keep + 1, int(plugin.eff("window_trim_threshold", sid)))
-            buffer_extra = max(0, int(plugin.eff("window_buffer", sid) or 0))
-            cur = int(plugin.window.size(sid) or 0)
-            pend = int(plugin.window.pending_counted(sid) or 0)
-            win_user = int(plugin.window.counted_user(sid) or 0)
-        except Exception:
+        keep, _, hard, smart = window.trim_limits(sid)
+        if not window.pending_counted(sid) or window.trim_user_total(sid) < hard:
             return 0
-        # 窗口还有余量就先让 maybe_trim 自己裁，别多此一举
-        if cur > keep:
-            return 0
-        # v4.72（用户 m02280）：触发线按「窗口内 user + 待发」算，跟 _trim_gate 同一个
-        # 口径。只数待发的话，窗口钉在 keep（里面还躺着十几条 user）时合计再高也不算数。
-        if win_user + pend < threshold + buffer_extra:
-            return 0
-        try:
-            return int(plugin.window.fold_pending(sid) or 0)
-        except Exception:
-            logger.exception(f"[multi-decision] {sid} 待发并入窗口失败（停止本次缓冲裁切）")
-            raise
+        if not smart and window.size(sid) > keep:
+            return 0  # Ordinary mode retains its existing pending budget behavior.
+        return int(window.fold_pending(sid) or 0)
 
     # ------------------------------------------------------------------ 触发链
 
+
     def _trigger(self, sid: str, reason: str, st: SessionState, prob: float = 0.0,
-                 msg_ts: Optional[int] = None) -> None:
+                 msg_ts: Optional[int] = None, immediate: bool = False) -> None:
         plugin = self.plugin
         if self._c("session_enabled", sid) is False:
             self._drop_pending_round(st)
             return
         now = time.time()
         self.health["triggers"] += 1
-        triggered_at = st.counter
+        triggered_at = 0 if reason == _SUBAGENT_RETURN else st.counter
         st.last_trigger_count = triggered_at
         # 用户 m15045：概率/曲线模式要知道这轮是掷到多大点概率才中的；
         # 计数与自适应没有「概率」这回事，一律记 0。
         st.last_trigger_prob = float(prob or 0.0)
-        st.counter = 0
+        if reason != _SUBAGENT_RETURN:
+            st.counter = 0
         st.total_triggers += 1
         st.last_trigger_ts = now
         st.trigger_wall = now
@@ -6034,7 +6793,7 @@ class DecisionEngine:
         must_go = str(reason or "") in ("mention", "nickname")
         _skip_raw = self._c("jitter_skip_must_go", sid)
         skip_must = True if _skip_raw is None else bool(_skip_raw)
-        jitter_on = bool(self._c("jitter_enabled", sid)) and not (must_go and skip_must)
+        jitter_on = bool(self._c("jitter_enabled", sid)) and not immediate and not (must_go and skip_must)
         jitter = max(0, self._c("jitter_seconds", sid)) if jitter_on else 0
         # 用户 m05427 / m05583：抖动是「固定 S 秒；这 S 秒里又攒够一次触发，就再叠 S 秒」（7 → 14 → 21 …）。
         # 以前每来一次触发都把 deadline 推回「现在 + S」，看起来永远只等 S 秒，用户要的是叠加。
@@ -6071,7 +6830,7 @@ class DecisionEngine:
             task.add_done_callback(self._tasks.discard)
             logger.info(
                 f"[multi-decision] {sid} 触发 reason={reason} "
-                f"抖动 {jitter_text} 计数清零"
+                f"抖动 {jitter_text} " + ("计数保留" if reason == _SUBAGENT_RETURN else "计数清零")
             )
         else:
             logger.debug(f"[multi-decision] {sid} 抖动计时器重置 reason={reason}")
@@ -6411,100 +7170,174 @@ class DecisionEngine:
         except Exception:
             logger.exception("[multi-decision] 投递失败回填请求记录异常（已吞掉）")
 
-    def _reply_model_clients(self, sid: str) -> list:
-        """这一轮回复该用哪些模型（用户 m06995 第 2 项）。
-
-        跟决策链同一套语义：主模型连续失败到「连续失败切换」次就换备用，
-        用备用撑过「切回主模型等待」再试回主模型。
-
-        用户 m13272：这里只放一个模型。以前把主模型和备用一起塞进 model_group，
-        框架在同一轮里就会立刻试备用——主模型报的错被备用的错盖掉（记录里写着
-        DS，错误却是备用的 404），也跟设置页写的「连错 2 次才切备用」对不上。
-        现在主模型失败就如实报主模型的错，由插件自己的重试累计失败次数，
-        到 2 次才换备用。取不到客户端就返回空，让框架按默认模型走。
-        """
-        # 用户 m06215：先清空，取不到模型时记录页就显示「—」，别留上一轮的值。
-        self._reply_effort[sid] = ""
-        primary = str(self._c("reply_model", sid) or "").strip()
-        fallback = str(self._c("reply_fallback_model", sid) or "").strip()
-        if not primary and not fallback:
-            return []
+    def _reply_model_clients(self, sid: str, *, event=None, preview=False, default=None) -> list:
+        """每次只交给框架一个客户端，工具步骤沿用它，整轮结算时才推进队列。"""
         ctx = getattr(self.plugin, "ctx", None)
+        if not preview:
+            self._reply_effort[sid] = ""
+            self._reply_choices.pop(sid, None)
+            self._reply_retry_next.pop(sid, None)
         if ctx is None:
             return []
-        now = time.time()
-        # 用户 m08153：连续失败切换改成开关，阈值固定 2——第一次失败算 1，
-        # 重试第一次失败算 2，第二次重试（第三次尝试）就直接走备用模型。
-        switch_on = bool(self._c("reply_fail_switch", sid))
-        # 用户 m10202：冷却默认 30 分钟（1800 秒），下界 60 秒。
-        cooldown = max(60.0, float(self._c("reply_fallback_cooldown", sid) or 1800.0))
-        streak = int(self._reply_fail_streak.get(sid, 0) or 0)
-        until = float(self._reply_fallback_until.get(sid, 0.0) or 0.0)
-        tripped = bool(fallback) and switch_on and streak >= 2
-        cooling = tripped and until > 0 and now < until
-        if tripped and not cooling and until > 0:
-            # 冷却结束后的这一轮先试主模型；再失败就继续用备用撑一个冷却期。
-            self._reply_fallback_until[sid] = now + cooldown
-        # 用户 m08153：0 次重试时强制补的那一次，直接走备用模型。
-        forced = bool(self._reply_force_fallback.pop(sid, False))
-        if (forced or cooling) and fallback:
-            key = fallback
-        elif primary:
-            key = primary
-        else:
-            key = fallback
-        clients = []
-        if key:
+
+        def get(key, fallback):
+            value = self._c(key, sid)
+            return fallback if value is None else value
+
+        def identity(key):
+            return key or client_identity(default)
+
+        plan = plan_for(self.plugin, "reply", sid, get, identity, preview=preview)
+        forced = not preview and self._reply_force_fallback.pop(sid, False)
+        order = plan.order
+        if forced and plan.switch and len(order) > 1 and order[0].index == 1:
+            order = order[1:] + order[:1]
+        if not order:
+            raise NoReplyModel("本轮回复模型均在冷却中，未提交给框架")
+        for index, slot in enumerate(order):
+            if not slot.key:
+                # 未点名时宿主依据持久化会话取默认模型，不能用全局值代替。
+                if not preview and default is not None:
+                    self._reply_choices[sid] = (plan, slot)
+                    self._reply_effort[sid] = slot.effort
+                    if slot.effort:
+                        return [_effort_client(default, slot.effort)]
+                return []
             try:
-                client = ctx.get_llm_client(key)
+                client = ctx.get_llm_client(slot.key)
             except Exception as exc:
-                logger.warning("[multi-decision] 取回复模型失败（%s）：%s", key, exc)
+                logger.warning("[multi-decision] 取回复模型失败（%s）：%s", slot.key, exc)
                 client = None
-            if client is not None:
-                # 用户 m19024：回复请求的 provider 超时按这个会话的看门狗现算（看门狗 - 30 秒）。
+            if client is None:
+                continue
+            if index and event is not None:
+                event._mdp_reply_model_reason = ("备用模型不可用，改用主模型" if slot.index == 1
+                                                 else "前序模型不可用，改用备用模型")
+            if not preview:
+                self._reply_choices[sid] = (plan, slot)
+                self._reply_effort[sid] = slot.effort
                 try:
                     self.plugin.apply_reply_provider_timeout(client, sid)
                 except Exception:
-                    logger.debug("[multi-decision] 按会话同步回复模型超时失败（已忽略）", exc_info=True)
-                # 用户 m7217：主模型和备用模型各用自己那一档思考等级，不共用。
-                effort = (self._c("reply_fallback_reasoning_effort", sid)
-                          if fallback and key == fallback
-                          else self._c("reply_reasoning_effort", sid))
-                self._reply_effort[sid] = str(effort or "").strip().lower()
-                clients.append(_effort_client(client, effort))
-        return clients
+                    logger.debug("[multi-decision] 按会话同步回复模型超时失败", exc_info=True)
+            return [_effort_client(client, slot.effort)]
 
-    def _apply_reply_models(self, sid: str, event) -> None:
-        """把这一轮回复要用的模型挂到批次事件上（用户 m13272：只挂一个，主备由插件自己按连续失败次数切）。"""
+        # 配置失效（并非一次真实的请求错误）仍按旧规则交还框架；不能绕过冷却。
+        if any(not plan.available(slot) for slot in plan.slots):
+            raise NoReplyModel("剩余回复模型不可用，其他模型仍在冷却中")
+        backup = str(get("reply_fallback_model", "") or "").strip()
+        reason = ("失败切换已关闭" if not plan.switch else "未配置备用模型" if not backup
+                  else "备用模型与主模型相同" if backup == plan.slots[0].key else "备用模型也不可用")
+        if event is not None:
+            event._mdp_reply_model_reason = f"主模型不可用，{reason}，交给框架选择模型"
+        return []
+
+    async def _reply_default(self, sid, raw_sid):
+        """只读会话快照，不新建会话、不拉取聊天内容。"""
+        if self._c("reply_model", sid) or self._c("reply_fallback_model", sid):
+            return None
+        ctx = self.ctx
+        mgr = getattr(ctx, "session_mgr", None) or getattr(ctx, "session_manager", None)
+        load = getattr(mgr, "get_session", None)
+        # 旧框架有时仅在请求装配阶段才知道会话模型。无会话感知接口时不能猜全局。
+        if not compat.has_session_llm() or not callable(load):
+            return None
         try:
-            clients = self._reply_model_clients(sid)
+            flags = {"include_content": False} if compat.accepts_kwarg(load, "include_content") else {}
+            session = await load(raw_sid, **flags)
+        except Exception:
+            logger.debug("[multi-decision] 取会话默认模型失败，交由宿主选模", exc_info=True)
+            return None
+        return compat.default_llm_client(ctx, session)[0] if session is not None else None
+
+    def _apply_reply_models(self, sid: str, event, *, default=None) -> None:
+        try:
+            clients = self._reply_model_clients(sid, event=event, default=default)
+            event._mdp_reply_effort = self._reply_effort.get(sid, "")
+            if clients:
+                event.model_group = clients
+        except NoReplyModel:
+            self._stop_reply_event(event)
+            raise
         except Exception:
             logger.exception("[multi-decision] 回复模型选择异常（这一轮用框架默认模型）")
-            return
-        if not clients:
-            return
-        try:
-            event.model_group = clients
-        except Exception:
-            logger.exception("[multi-decision] 回复模型组写入失败（这一轮用框架默认模型）")
 
-    def _note_reply_model_result(self, sid: str, ok: bool) -> None:
-        """回复模型这一轮成没成：连续失败到 2 次就切备用，成功就清零。"""
+    async def adopt_foreign_batch(self, event) -> None:
+        """别的插件 force 触发的批次（如生图插件的结果通知）也按本插件的回复模型来。
+
+        这类插件自己把消息事件 trigger(force=True) 发布出去，进不了本插件的待发
+        （事件已被锁成 trigger，buffer 改不动），框架就直接按批次起回复——那条路
+        不会读本插件设置的回复模型顺序，只能用框架默认模型。这里在批次送进请求装配
+        之前把回复模型挂上去，只认本插件管着、且还没人挂过模型的批次。
+        """
+        try:
+            if not self.plugin.enabled or not self.plugin.decision_enabled:
+                return
+            if getattr(event, "model_group", None):
+                return
+            sid = normalize_sid(getattr(event, "sid", "") or "")
+            if not sid or self._c("session_enabled", sid) is False:
+                return
+            raw = str(getattr(getattr(event, "session", None), "sid", "") or "")
+            default = await self._reply_default(sid, raw)
+            self._apply_reply_models(sid, event, default=default)
+            _mg = getattr(event, "model_group", None) or []
+            if _mg:
+                def _label(_c):
+                    if isinstance(_c, str):
+                        return _c
+                    _name = self._model_name_of(_c)
+                    _prov = self._provider_name_of(_c)
+                    if not _name:
+                        _name = str(getattr(_c, "model_name", "") or "").strip()
+                    if not _prov:
+                        _prov = str(getattr(_c, "provider_name", "") or "").strip()
+                    if _name or _prov:
+                        return f"{_name}（{_prov}）" if _name and _prov else (_name or _prov)
+                    return str(getattr(_c, "model_id", "") or type(_c).__name__)
+
+                logger.info("[multi-decision] %s 外部触发的批次已挂本插件回复模型：%s", sid,
+                            [_label(_c) for _c in _mg[:4]])
+        except NoReplyModel:
+            logger.info("[multi-decision] %s 别的插件触发的一轮没有可用回复模型，本轮不回复", getattr(event, "sid", ""))
+        except Exception:
+            logger.exception("[multi-decision] 给外部触发的批次挂回复模型失败（沿用框架默认）")
+
+    def _note_reply_model_result(self, sid: str, ok: bool, *, exhausted=False) -> None:
+        choice = self._reply_choices.pop(sid, None)
+        self._reply_retry_next.pop(sid, None)
         if ok:
-            if self._reply_fail_streak.pop(sid, None) is not None:
-                self._reply_fallback_until.pop(sid, None)
+            if choice:
+                plan, slot = choice
+                plan.success(slot)
+            self._reply_fail_streak.pop(sid, None)
+            self._reply_failed_key.pop(sid, None)
             self._reply_force_fallback.pop(sid, None)
             return
-        streak = int(self._reply_fail_streak.get(sid, 0) or 0) + 1
-        self._reply_fail_streak[sid] = streak
-        try:
-            switch_on = bool(self._c("reply_fail_switch", sid))
-            cooldown = max(60.0, float(self._c("reply_fallback_cooldown", sid) or 1800.0))
-        except Exception:
-            switch_on, cooldown = True, 1800.0
-        # 用户 m08153：阈值固定 2——第一次失败算 1，重试第一次失败算 2。
-        if switch_on and streak >= 2:
-            self._reply_fallback_until[sid] = time.time() + cooldown
+        if not choice or self._round_partial.get(sid):
+            # QQ 已送出一部分，附件发送故障不应让其他群的正常模型停用。
+            return
+        plan, slot = choice
+        if self._reply_failed_key.get(sid) != slot.identity:
+            self._reply_fail_streak[sid] = 0
+        self._reply_failed_key[sid] = slot.identity
+        streak = self._reply_fail_streak[sid] = self._reply_fail_streak.get(sid, 0) + 1
+        # 首选至多重试一次再换；零次重试时直接切。单模型按原重试次数。
+        retries = max(0, int(self._c("retry_max", sid) or 0))
+        if float(self._c("retry_delay", sid) or 0) <= 0:
+            retries = 0
+        st = self.state(sid)
+        tries = retries + 1
+        if plan.switch and len(plan.slots) > 1:
+            tries = min(2, tries) if slot == plan.order[0] and (plan.rotate or slot.index == 1) else 1
+            if st.retry_count and streak == 1:
+                tries = 1
+        if not exhausted and streak < tries and st.retry_count < retries:
+            self._reply_retry_next[sid] = True
+            return
+        plan.failure(slot)
+        self._reply_retry_next[sid] = plan.switch and any(
+            candidate != slot and plan.available(candidate) for candidate in plan.order)
 
     async def _with_reply_publication(self, sid, operation):
         flow = self._input_flow(sid)
@@ -6530,12 +7363,17 @@ class DecisionEngine:
                 st.last_error_at = 0.0
                 self._round_sent.pop(sid, None)
                 self._round_sent_ids.pop(sid, None)
+                self._round_partial.pop(sid, None)
                 self._round_sent_texts.pop(sid, None)
             self._active_rounds[sid] = eid
             flow.event_id = eid
             # 用户 m06995 第 2 项：回复模型 / 备用模型在这里挂上去——这是框架真正
             # 拿去跑 agent 的那个批次事件，晚一步 request.py 就已经取过 model_group 了。
-            self._apply_reply_models(sid, event)
+            default = await self._reply_default(sid, event.sid)
+            if self._closed or flow.epoch != epoch or flow.phase != "active" or not st.busy:
+                self._stop_reply_event(event)
+                raise asyncio.CancelledError("reply discarded while resolving default model")
+            self._apply_reply_models(sid, event, default=default)
             self._capture_retry_events(sid, event)
             self._bind_reply_attempt(sid, eid, epoch, event, None, claim_task=False)
             if asyncio.get_running_loop().time() >= self._reply_attempts[sid].deadline:
@@ -6545,6 +7383,7 @@ class DecisionEngine:
                         # its cancellation propagate after timeout cleanup finishes.
                         await self._expire_reply_locked(sid, flow, st, cancel_runner=False)
                 raise asyncio.CancelledError("reply publication exceeded its deadline")
+            return True
 
         token = REPLY_PUBLICATION.set(claim)
         try:
@@ -6563,7 +7402,7 @@ class DecisionEngine:
         timeout = 30.0
         try:
             return bool(await self._with_reply_publication(sid, asyncio.wait_for(
-                self.ctx.flush_session_messages(raw_sid, filter_fn=filter_fn),
+                self._reply_publication.flush(raw_sid, filter_fn=filter_fn),
                 timeout=timeout)))
         except asyncio.TimeoutError:
             logger.warning(
@@ -6577,7 +7416,7 @@ class DecisionEngine:
         # a call after TypeError since publication may already have side effects.
         if len(events) == 1 and compat.accepts_kwarg(flush, "extra_event"):
             return await self._with_reply_publication(normalize_sid(raw_sid),
-                flush(raw_sid, extra_event=events[0]))
+                self._reply_publication.flush(raw_sid, extra_event=events[0]))
         buffer = self.ctx.get_buffer(raw_sid)
         replays = [copy.copy(event) for event in events]
         identities = {id(event) for event in replays}
@@ -6587,7 +7426,7 @@ class DecisionEngine:
                 buffer.add(event)
         try:
             return await self._with_reply_publication(normalize_sid(raw_sid),
-                flush(raw_sid, filter_fn=selected))
+                self._reply_publication.flush(raw_sid, filter_fn=selected))
         finally:
             # On failed/empty publication remove only our injected events.
             # Real hosts drain these on success; concurrent new messages stay.
@@ -6596,18 +7435,39 @@ class DecisionEngine:
                 if callable(drain):
                     drain(filter_fn=selected)
 
+    async def _discard_subagent_input(self, sid, flow) -> None:
+        events = [flow.subagent_notice, *flow.active, *(ev for ev, _ in flow.deferred)]
+        flow.subagent_notice = None
+        for event in events:
+            if _is_subagent_return(getattr(event, "message", None)):
+                event.stop()
+                await self._discard_active_input(sid, [event])
+
     @staticmethod
     def _input_selector(events):
         originals = tuple(events)
         mids = set()
         for ev in events:
-            mid = getattr(getattr(ev, "message", None), "message_id", None)
+            message = getattr(ev, "message", None)
+            if _is_subagent_return(message):
+                continue  # Native notices share the same synthetic message ID.
+            mid = getattr(message, "message_id", None)
             if mid is not None and str(mid):
                 mids.add(str(mid))
         def selected(ev):
-            mid = getattr(getattr(ev, "message", None), "message_id", None)
-            return any(ev is original for original in originals) or (mid is not None and str(mid) in mids)
+            if any(ev is original for original in originals):
+                return True
+            message = getattr(ev, "message", None)
+            mid = getattr(message, "message_id", None)
+            return not _is_subagent_return(message) and mid is not None and str(mid) in mids
         return selected
+
+    def _input_raw_sid(self, sid: str, events) -> str:
+        for event in events:
+            if _is_subagent_return(getattr(event, "message", None)):
+                # A normalized ID can be shared by different host adapters.
+                return event.session.sid
+        return self._raw_sids.get(sid) or sid
 
     @staticmethod
     def _buffer_events(buffer):
@@ -6621,22 +7481,88 @@ class DecisionEngine:
                     return list(events)
         return None
 
-    async def _wait_input_buffered(self, sid, flow, epoch) -> bool:
+    async def _wait_input_buffered(self, sid, flow, epoch) -> str:
+        """等「这一轮要回的那批消息」真的进缓冲区：ok 走 / timeout 等超了 / stale 这轮已作废。
+
+        用户 m38360：这里以前只靠看门狗兜底——那一批要是被别处先拿走（上一轮
+        结算时清掉，或宿主压根没提交），就每 10 毫秒看一次地等到 200 秒被掐，
+        这期间一条请求都没发出去，记录里也一个字都不留。给它自己的截止时间，
+        等不到就当作「这轮没有可投递的输入」立刻收场，不再白占一整轮。
+        """
         # buffer(force=True) chooses policy; the host may add AFTER this hook
         # returns and may yield before doing so. Do not copy/re-buffer the event.
         await asyncio.sleep(0)
         getter = getattr(self.ctx, "get_buffer", None)
         if not callable(getter) or not flow.active:
-            return True
-        buffer = getter(self._raw_sids.get(sid) or sid)
+            return "ok"
+        buffer = getter(self._input_raw_sid(sid, flow.active))
+        loop = asyncio.get_running_loop()
+        try:
+            limit = max(0.0, float(getattr(self, "_WAIT_INPUT_LIMIT", 15.0)))
+        except (TypeError, ValueError):
+            limit = 15.0
+        deadline = loop.time() + limit
         while not self._closed and flow.epoch == epoch and flow.phase == "active":
             async with buffer.lock:
                 current = self._buffer_events(buffer)
             if current is None or all(any(self._input_selector([ev])(item)
                                          for item in current) for ev in flow.active):
-                return True
+                return "ok"
+            if loop.time() >= deadline:
+                logger.warning(
+                    "[multi-decision] %s 等了 %.0f 秒，本轮要回的 %d 条还没进缓冲区，"
+                    "这一轮不再等", sid, limit, len(flow.active))
+                return "timeout"
             await asyncio.sleep(0.01)  # watchdog bounds a host that never commits
-        return False
+        return "stale"
+
+    async def _abort_wait_timeout(self, sid, flow, epoch) -> None:
+        """「等消息就绪」超时：先留一条失败记录，再把这一轮干净收掉（用户 m38360）。
+
+        为什么单独写一条：这时请求还没发出去，event_id 是空的，决策也还没开始
+        （pending_decision 为空），_expire_reply_locked 那两条记失败的路都走不到。
+        不补这一条，这一轮在请求记录、账本、决策记录里全都查不到。
+        """
+        st = self._states.get(sid)
+        if st is not None:
+            waiting = len(flow.active or ())
+            try:
+                limit = max(0.0, float(getattr(self, "_WAIT_INPUT_LIMIT", 15.0)))
+            except (TypeError, ValueError):
+                limit = 15.0
+            st.last_error = ("等消息就绪超过 %g 秒：这一轮要回的 %d 条一直没进缓冲区，"
+                             "本轮作废" % (limit, waiting))
+            st.last_error_at = time.time()
+            self._note_fail(sid, st)
+            self._record_orphan_failure(sid, st, prefix="wait-timeout",
+                                        extra={"pending": waiting})
+        await self._settle_input(sid, epoch=epoch)
+
+    def _record_orphan_failure(self, sid, st, prefix="orphan", extra=None) -> None:
+        """把「这一轮连请求都没发出去」的失败写进请求记录（用户 m38360）。
+
+        这种轮没有真实 event_id（轮一开始就清空，等请求发出去才绑定），
+        所以给一个能看懂的临时号，账本按它去重；记录里带 no_request 标记，
+        一眼能看出这轮没发过请求。
+        """
+        if self.request_log is None:
+            return
+        try:
+            now = time.time()
+            rec = {
+                "ts": now,
+                "event_id": "%s-%d" % (str(prefix or "orphan"), int(now * 1000)),
+                "replied": False, "failed": True, "outcome": "failed",
+                "error": (getattr(st, "last_error", "") or "请求失败"),
+                "reason": str(getattr(st, "last_trigger_reason", "") or ""),
+                "no_request": True,
+            }
+            if isinstance(extra, dict):
+                rec.update(extra)
+            self.request_log.write_orphan_failure(sid, rec)
+        except Exception:
+            logger.exception(
+                "[multi-decision] %s 无编号轮的失败记录落盘失败（继续结算）", sid)
 
     async def _discard_active_input(self, sid: str, events) -> None:
         if not events:
@@ -6644,7 +7570,7 @@ class DecisionEngine:
         getter = getattr(self.ctx, "get_buffer", None)
         if not callable(getter):
             return
-        buffer = getter(self._raw_sids.get(sid) or sid)
+        buffer = getter(self._input_raw_sid(sid, events))
         selected = self._input_selector(events)
         async with buffer.lock:
             drain = getattr(buffer, "flush", None)
@@ -6692,15 +7618,30 @@ class DecisionEngine:
                and flow.phase == "idle" and not st.busy):
             if st.debounce_deadline > 0:
                 break
+            if st.debounce_first > 0 and _is_subagent_return(flow.deferred[0][0].message):
+                break  # The debounce runner may already be waiting for this lock.
             event, arrived = flow.deferred.popleft()
             before = st.total_triggers
             await self._admit_message(event, sid, st, arrived, flow)
             if st.total_triggers != before:
                 break  # The triggering item belongs to the next frozen batch.
 
+    def _settle_trim_snapshots(self, sid, snapshots, cut=None) -> None:
+        while snapshots:
+            source, event_id, path = snapshots.pop()
+            try:
+                self.request_log.settle_trim(sid, source, event_id, path, cut)
+            except Exception:
+                logger.exception("[multi-decision] 回填本轮裁切判断失败（继续结算）")
+
     async def _settle_input_locked(self, sid: str, flow, *, trigger="idle_check",
-                                   trim=True, drain=True, discard=True) -> None:
+                                   trim=True, drain=True, discard=True,
+                                   completed_reply=False, reply_vote=False) -> None:
         flow.phase = "settling"
+        flow.pending_decision = None
+        flow.pending_timing = None
+        decision_id, flow.trim_decision_id = flow.trim_decision_id, ""
+        decision_finished, flow.decision_finished = flow.decision_finished, False
         st = self._states.get(sid)
         eid = flow.event_id or self._active_rounds.get(sid, "")
         if eid:
@@ -6710,22 +7651,30 @@ class DecisionEngine:
             self._reply_attempts.pop(sid, None)
         # Keep the boundary closed until all output is durable in the window and
         # trimming has finished. Deferred input is absent from both operations.
-        if self.window is not None:
+        cut = None
+        if self.window is not None and not flow.subagent_active:
             folded = True
             try:
                 self.window.fold_pending(sid)
             except Exception:
                 folded = False
                 logger.exception("[multi-decision] 收束输出入窗失败（保留待发，跳过裁切并释放隔离）")
-            # 不管这次收束裁不裁，这一轮欠的「判要回后再裁」都得先取走，免得漏到下一轮。
-            _deferred_trim = bool(self._trim_after.pop(sid, 0.0))
+            deferred_trim = bool(self._trim_after.pop(sid, 0.0))
             if trim and folded:
-                _trig = "decision" if _deferred_trim else trigger
+                trig = "decision" if decision_finished or deferred_trim else trigger
+                cut_eid = eid
+                signal = {}
+                if decision_id and (decision_finished or completed_reply):
+                    signal = {"smart_source": "decision", "signal_event_id": decision_id}
+                    cut_eid = eid if completed_reply else decision_id
+                elif completed_reply and reply_vote and summary_task_kind(self.plugin, sid) == "reply":
+                    signal = {"smart_source": "reply", "signal_event_id": eid}
                 try:
-                    self.window.maybe_trim(
-                        sid, trigger=_trig, event_id=eid, deferred=_deferred_trim)
+                    cut = self.window.maybe_trim(sid, trigger=trig, event_id=cut_eid,
+                                                 deferred=deferred_trim or bool(eid and signal), **signal)
                 except Exception:
                     logger.exception("[multi-decision] 收束裁切失败（继续释放隔离）")
+        self._settle_trim_snapshots(sid, flow.trim_snapshots, cut)
         # 用户 m05550：重试轮摘下的待发在这里放回，顺序不丢，等它自己的轮次。
         self._release_held_pending(sid, flow)
         if discard:
@@ -6734,6 +7683,7 @@ class DecisionEngine:
             except Exception:
                 logger.exception("[multi-decision] 收束清理已接纳buffer失败（继续释放隔离）")
         flow.active = []
+        flow.subagent_active = False
         flow.event_id = ""
         flow.runner = None
         flow.sent_ids.clear()
@@ -6791,8 +7741,14 @@ class DecisionEngine:
                 # New arrivals are not counted yet, so they cannot queue a round.
                 st.queued = bool(flow.ready)
                 return
+            if retry and flow.subagent_notice is not None:
+                return  # A claimed completion has priority over a scheduled retry.
+            completion = flow.subagent_notice if not retry else None
+            retry_events = self._retry_events.get(sid, []) if retry else []
+            subagent = completion is not None or any(
+                _is_subagent_return(getattr(ev, "message", None)) for ev in retry_events)
             take_pending = False
-            if retry and flow.ready:
+            if retry and flow.ready and not subagent:
                 # 用户 m05550：以前这里一声不响地把重试撤掉，指望「新消息的下一轮」接住
                 # 回复；可那批新消息只是被接纳、没掷中任何触发（11-14 11:24:52 那次 7 条
                 # 全没掷中），于是这一轮回复彻底丢了。现在重试照常跑，开关只决定带不带
@@ -6814,7 +7770,13 @@ class DecisionEngine:
             flow.event_id = ""
             flow.sent_ids.clear()
             flow.runner = asyncio.current_task()
-            if retry and flow.ready and not take_pending:
+            flow.subagent_active = subagent
+            if completion is not None:
+                flow.active = [completion]
+                flow.subagent_notice = None
+                # Freeze before publication: pre-enqueue failures must not replay the user input.
+                self._retry_events[sid] = [completion]
+            elif retry and (subagent or (flow.ready and not take_pending)):
                 # 待发留给它自己的轮次：不动 flow.ready，也别让结算把它们从 buffer 里抹掉。
                 flow.active = []
             else:
@@ -6845,14 +7807,23 @@ class DecisionEngine:
             st.debounce_first = 0.0
             st.debounce_jitter = 0.0
             st.debounce_spent = 0.0
+            self._reply_choices.pop(sid, None)
+            self._reply_retry_next.pop(sid, None)
+            if not retry:
+                self._reply_failed_key.pop(sid, None)
+                self._reply_fail_streak.pop(sid, None)
             self._active_rounds[sid] = ""  # reject late finals until request binding
             # Cover decide and publication too, not just the already-published agent.
             self._arm_watchdog(sid, st)
-        raw_sid = self._raw_sids.get(sid) or sid
+        raw_sid = self._input_raw_sid(sid, flow.active or retry_events)
         root = self._retry_roots.get(sid, "")
         try:
-            if not retry and not await self._wait_input_buffered(sid, flow, epoch):
-                return
+            if not retry:
+                verdict = await self._wait_input_buffered(sid, flow, epoch)
+                if verdict != "ok":
+                    if verdict == "timeout":
+                        await self._abort_wait_timeout(sid, flow, epoch)
+                    return
             # v4.6x（用户 m00954）：定时轮没有新消息，全靠「上一条事件」伪造投递。
             # 模板没有（典型是刚热重载过）就别再往下判「要回」了——判了也发不出去。
             # 2026-11-03 20:14:55 就是这么丢的：判要回 → 投递失败 → 重试静默取消。
@@ -6870,13 +7841,23 @@ class DecisionEngine:
                     return
             # 用户 m06706：闸门认「有效模式」——普通决策与 JEV 都从这里进，
             # 只开 JEV 时老口径（只看 advanced_enabled）会把它挡在门外。
-            if not retry and self._decision_mode(sid) != "off":
+            if not retry and not subagent and self._decision_mode(sid) != "off":
                 try:
-                    if await self._decision_gate(sid, st):
-                        await self._settle_input(sid, epoch=epoch, trim=False)
+                    if await self._decision_gate(sid, st, raw_sid=raw_sid):
+                        await self._settle_input(sid, epoch=epoch)
                         return
-                except Exception:
-                    logger.exception("[multi-decision] 决策闸门异常，按没开进阶模式继续")
+                except Exception as exc:
+                    # 用户 m24453：闸门自己出错不能只写日志——卡片一直是绿的，
+                    # 看着「开着」，实际每轮都退回普通模式。摘要写进 last_error，
+                    # 设置页那张卡才会亮红「上次出错」。
+                    if flow.sticker_epoch == epoch:
+                        logger.exception("[multi-decision] 直发后结算异常，不再请求普通回复")
+                        await self._settle_input(sid, epoch=epoch)
+                        return
+                    st.last_error = f"决策闸门异常：{type(exc).__name__}: {exc}"[:500]
+                    st.last_error_at = time.time()
+                    logger.exception("[multi-decision] 决策闸门异常（%s: %s），按没开进阶模式继续",
+                                     type(exc).__name__, exc)
             if self._closed or flow.epoch != epoch or flow.phase != "active":
                 return
             if retry:
@@ -6902,12 +7883,16 @@ class DecisionEngine:
                     events = self._tag_retry_events(sid, root, token, events)
                 ok = await self._publish_retry(raw_sid, events)
             else:
-                if not await self._wait_input_buffered(sid, flow, epoch):
-                    # v4.63（用户 m36670）：这一行以前是空 return，日志里什么都不留，
-                    # 看着就像「决策判了要回，然后插件凭空消失」。
-                    logger.warning(
-                        "[multi-decision] %s 投递前被掐断（phase=%s，epoch=%s/%s），这一轮不再往下跑",
-                        sid, flow.phase, epoch, flow.epoch)
+                verdict = await self._wait_input_buffered(sid, flow, epoch)
+                if verdict != "ok":
+                    if verdict == "timeout":
+                        await self._abort_wait_timeout(sid, flow, epoch)
+                    else:
+                        # v4.63（用户 m36670）：这一行以前是空 return，日志里什么都不留，
+                        # 看着就像「决策判了要回，然后插件凭空消失」。
+                        logger.warning(
+                            "[multi-decision] %s 投递前被掐断（phase=%s，epoch=%s/%s），这一轮不再往下跑",
+                            sid, flow.phase, epoch, flow.epoch)
                     return
                 ok = await self._flush_guarded(
                     raw_sid, self._input_selector(flow.active), sid)
@@ -6963,6 +7948,14 @@ class DecisionEngine:
                 st.debounce_deadline = 0.0
             await self._settle_input(sid, epoch=epoch, drain=not self._closed)
             raise
+        except NoReplyModel as exc:
+            if flow.epoch == epoch and flow.phase == "active":
+                st.last_error, st.last_error_at = str(exc), time.time()
+                st.retry_at = 0.0
+                self._retry_status(sid, root, "failed")
+                self._note_delivery_failed(sid, st.last_error)
+                self._note_fail(sid, st)
+                await self._settle_input(sid, epoch=epoch)
         except Exception as exc:
             logger.exception(f"[multi-decision] 执行失败 sid={sid}")
             if flow.epoch == epoch and flow.phase == "active":
@@ -6998,7 +7991,17 @@ class DecisionEngine:
         except Exception:
             logger.exception("[multi-decision] 决策快照虚线定位失败（保留原样）")
 
-    async def _decision_gate(self, sid: str, st) -> bool:
+    async def _direct_sticker(self, raw_sid, decision_id, emotion, incoming):
+        messages = [SimpleNamespace(message_str=str(_field.get("content") or "")[:1000])
+                    for _field in incoming[-8:] if isinstance(_field, dict) and _field.get("role") == "user"]
+        event = SimpleNamespace(sid=raw_sid, event_id=decision_id, messages=messages)
+        try:
+            return await send_decision_sticker(self.plugin.ctx, event, emotion)
+        except Exception:
+            logger.exception("[multi-decision] 决策直发表情结果未知，不再补发")
+            return "unknown", "投递结果未确认"
+
+    async def _decision_gate(self, sid: str, st, *, raw_sid="") -> bool:
         """进阶模式的第一段：让模型读一遍实时窗口，判「这一轮要不要开口」。
 
         只接管模式判定（计数 / 概率 / 曲线 / 动态调整）与两套兜底（静默兜底、
@@ -7055,9 +8058,11 @@ class DecisionEngine:
             except Exception:
                 logger.exception("[multi-decision] 取决策配置失败，按没装进阶模式继续")
                 return False
-        # v3.95（用户 m09171）：决策接管的是「这一轮要不要开口」，读的必须是这一轮
-        # 真正的那批消息——包括还挂在待发里、框架记忆里还没有的那些。只读窗口本体
-        # 时窗口一空就判出「没人说话」。
+        trim_eligible = False
+        try:
+            trim_eligible = self.window.smart_trim_due(sid)
+        except (AttributeError, TypeError, ValueError):
+            pass
         try:
             msgs = self.window.decision_snapshot(sid)
         except Exception:
@@ -7079,6 +8084,7 @@ class DecisionEngine:
         flow = self._input_flows.get(sid)
         epoch = flow.epoch if flow is not None and flow.phase == "active" else None
         started = time.time()
+        decision_id = "dec-%d" % int(started * 1000)
         # v4.39（用户 m20816）：决策也要能看图。v4.40（用户 m21305）：不再自己
         # 定张数——跟回复那条同一个口径，窗口里留几张原图（history_images，
         # 默认 128）就带几张；开关关掉才退回纯文字。
@@ -7095,13 +8101,33 @@ class DecisionEngine:
         except Exception:
             logger.exception("[multi-decision] 决策取图失败（这一轮按纯文字判）")
             dec_imgs = []
-        if mode == "jev":
-            # 转交用的普通决策配置由上面预先取好；allow_transfer 只在「不确定 + 设置里选
-            # 交给决策模型」时才真的会用到，其余分支根本不调它。
-            got = await phase.decide(
-                sid, msgs, opt, normal_opt=normal_opt, images=dec_imgs, allow_transfer=True)
-        else:
-            got = await phase.decide(sid, msgs, opt, images=dec_imgs)
+        pending_decision = None
+        if epoch is not None:
+            # 决策通常返回后才写快照；先保留这次实际输入，外层取消时也能单独记失败。
+            pending_decision = {
+                "ts": started,
+                "messages": list(hist or []),
+                "incoming": list(incoming or []),
+                "decision_mode": mode,
+                "trigger_reason": reason,
+                "trigger_probability": float(getattr(st, "last_trigger_prob", 0.0) or 0.0),
+                "debounce": round(float(self._round_jitter.get(sid, 0.0) or 0.0), 2),
+                "trim_eligible": trim_eligible,
+                "trim_status": "not_requested",
+            }
+            flow.pending_decision = pending_decision
+        try:
+            if mode == "jev":
+                # 转交用的普通决策配置由上面预先取好；allow_transfer 只在「不确定 + 设置里选
+                # 交给决策模型」时才真的会用到，其余分支根本不调它。
+                got = await phase.decide(
+                    sid, msgs, opt, normal_opt=normal_opt, images=dec_imgs, allow_transfer=True)
+            else:
+                got = await phase.decide(sid, msgs, opt, images=dec_imgs, raw_sid=raw_sid)
+        finally:
+            # 旧协程即使无视取消，也不能清掉下一轮正在用的记录。
+            if pending_decision is not None and flow.pending_decision is pending_decision:
+                flow.pending_decision = None
         if self._closed or (epoch is not None and
                 (flow.epoch != epoch or flow.phase != "active")):
             return True  # A timed-out/cancelled decision may not mutate a later window.
@@ -7116,6 +8142,7 @@ class DecisionEngine:
         rec = {
             "ts": started,
             "sid": sid,
+            "event_id": decision_id,
             "debounce": round(_jit, 2),
             "reply": bool(got.get("reply")),
             "reason": str(got.get("reason") or ""),
@@ -7128,6 +8155,7 @@ class DecisionEngine:
             "effort": str(got.get("effort") or ""),
             "attempts": int(got.get("attempts") or 0),
             "elapsed": float(got.get("elapsed") or 0.0),
+            "request_elapsed": got.get("request_elapsed", got.get("elapsed")),
             "tools_used": list(got.get("tools_used") or []),
             "system_parts": list(got.get("system_parts") or []),
             "transcript": str(got.get("transcript") or ""),
@@ -7173,7 +8201,22 @@ class DecisionEngine:
             # 用户 m32048 第 1 条：这一轮被挡在上下文之外的消息也落进决策快照，
             # 事后翻记录还能看到「这条收到了但没给模型看」。
             "skipped": (self.window.skipped_of(sid) if self.window is not None else []),
+            "trim_requested": got.get("trim_requested") is True,
+            "trim_signal": got.get("trim_signal") if got.get("trim_requested") is True else None,
         }
+        # JEV owns its probability output, not the delegated decision JSON. Prefer
+        # the phase classification (before truncation) and the accepted sticker vote.
+        if not rec["trim_requested"]:
+            rec["trim_status"] = "not_requested"
+        elif type(rec["trim_signal"]) is bool:
+            rec["trim_status"] = "approved" if rec["trim_signal"] else "declined"
+        else:
+            rec["trim_status"] = got.get("trim_status") or decision_trim_status(
+                got.get("raw") if mode != "jev" else "", True)
+        approved = (trim_eligible and not rec["failed"] and got.get("ok") is True
+                    and rec["trim_signal"] is True)
+        if approved and (epoch is not None or not rec["reply"]):
+            rec["trim_status"] = "pending"
         # v4.12（用户 m18246/m18275）：决策快照的 ②③ 跟回复快照走同一套投影。
         # 以前 display_messages 直接存原始窗口消息（纯文本、没有 media），转发消息
         # 里的图片在决策记录里永远不显示；回复记录用的是 view_of 投影，所以能显示。
@@ -7194,11 +8237,46 @@ class DecisionEngine:
             )
         except Exception:
             logger.exception("[multi-decision] 决策快照投影失败（退回原始消息）")
+        emotion = got.get("sticker_plus")
+        if (emotion and got.get("ok") and not rec["reply"] and not rec["failed"]
+                and mode == "llm" and self._decision_mode(sid) == "llm"):
+            if epoch is not None:
+                if flow.sticker_epoch == epoch:
+                    return True
+                flow.sticker_epoch = epoch
+            address = raw_sid or self._raw_sids.get(sid) or _raw_sid
+            status, detail = "failed", "会话不可用"
+            if address and normalize_sid(address) == sid:
+                try:
+                    self.window.fold_pending(sid)
+                except Exception:
+                    logger.exception("[multi-decision] 决策直发前入窗失败，取消发送")
+                    status, detail = "failed", "消息入窗失败"
+                else:
+                    status, detail = await self._direct_sticker(address, decision_id, emotion, incoming)
+            if self._closed or (epoch is not None and
+                    (flow.epoch != epoch or flow.phase != "active")):
+                return True
+            rec.update(sticker_status=status, sticker_detail=detail)
+            if status == "sent":
+                st.reject_streak = 0
+                st.last_reply_ts = time.time()
         self._place_skipped(rec)
         # 两份账：一份落成快照（和请求记录同一套模板），一份进窗口当聊天记录。
+        # 只绑定本轮实际返回的观察副本，不写入账本。
+        observation = getattr(phase, "_pending_views", {}).pop(sid, None)
+        views = getattr(self.window, "_decision_views", None)
+        if views is not None and observation and observation[0] is got.get("chat_comparison"):
+            views[sid] = (decision_id, observation[1])
+        trim_snapshots = flow.trim_snapshots if epoch is not None else []
         if self.request_log is not None:
             try:
-                self.request_log.write_decision_snapshot(sid, rec)
+                _timing = decision_timing_fields(rec)
+                if _timing:
+                    rec["decision_timing"] = _timing
+                saved = self.request_log.write_decision_snapshot(sid, rec)
+                if saved and rec["trim_status"] == "pending":
+                    trim_snapshots.append(("decision", decision_id, saved))
             except Exception:
                 logger.exception("[multi-decision] 写决策快照失败（已忽略）")
         try:
@@ -7231,6 +8309,7 @@ class DecisionEngine:
             st.last_error = "决策后入窗失败，待发已保留，本轮不再回复"
             st.last_error_at = time.time()
             if epoch is None:  # Managed rounds release through _settle_input.
+                self._settle_trim_snapshots(sid, trim_snapshots)
                 st.busy = False
                 st.busy_since = 0.0
                 st.queued = False
@@ -7246,7 +8325,11 @@ class DecisionEngine:
             # 当场 append 到窗口末尾（本轮消息之后、下面这轮回复之前），之后没
             # 人再动它：不合并、不搬位置、裁切时也不特殊照顾。
             try:
-                self.window.commit_decision(sid)
+                note = self.window.commit_decision(sid)
+                if epoch is not None and isinstance(note, dict) and note.get("decision_timing"):
+                    flow.pending_timing = (epoch, note["decision_timing"])
+                if approved and epoch is not None:
+                    flow.trim_decision_id = decision_id
             except Exception:
                 logger.exception("[multi-decision] 判定要回的消息落地失败（已忽略）")
             self._write_log(sid, "decision_reply")
@@ -7279,14 +8362,26 @@ class DecisionEngine:
             self.window.commit_decision(sid)
         except Exception:
             logger.exception("[multi-decision] 判不回注记落地失败（已忽略）")
-        # v4.12（用户 m18224 第 1 条）：判不回也要在「判定的那一刻」按阈值裁切。
-        # 用户原话：「决策判定不回也要触发裁切（判定的那一刻整个上下文 user 满设置
-        # 数量就裁）」。以前这里走 idle_check，要攒到「阈值 + 缓冲」（60+10=70）才动，
-        # 判不回的轮次常常等不到那一刻；trigger="decision" 与判要回那条同口径（60）。
-        try:
-            self.window.maybe_trim(sid, trigger="decision")
-        except Exception:
-            logger.exception("[multi-decision] 判不回后裁切异常（已吞掉）")
+            approved = False
+        if rec.get("sticker_status") == "sent":
+            self._record_stickers(sid, "", [rec["sticker_detail"]])
+            if epoch is None:
+                self.window.fold_pending(sid)
+        if epoch is not None:
+            # Managed rounds must close the same frozen input before a cut.
+            flow.decision_finished = True
+            if approved:
+                flow.trim_decision_id = decision_id
+        else:
+            # Direct gate callers have no published reply or deferred input to release.
+            cut = None
+            try:
+                signal = {"smart_source": "decision", "signal_event_id": decision_id,
+                          "event_id": decision_id} if approved else {}
+                cut = self.window.maybe_trim(sid, trigger="decision", **signal)
+            except Exception:
+                logger.exception("[multi-decision] 判不回后裁切异常（已吞掉）")
+            self._settle_trim_snapshots(sid, trim_snapshots, cut)
         if rec["failed"] and rec["error"]:
             st.last_error = str(rec["error"])[:500]
             st.last_error_at = time.time()
@@ -7294,8 +8389,9 @@ class DecisionEngine:
             st.last_error = ""
             st.last_error_at = 0.0
         logger.info(
-            "[multi-decision] %s 进阶决策判定不回：%s（%.1fs）",
-            sid, rec["reason"][:60], rec["elapsed"],
+            "[multi-decision] %s 进阶决策%s：%s（%.1fs）",
+            sid, ("直发表情 " + rec["sticker_status"]) if rec.get("sticker_status") else "判定不回",
+            rec["reason"][:60], rec["elapsed"],
         )
         return True
 
@@ -7429,6 +8525,10 @@ class DecisionEngine:
         try:
             eid = str(self._active_rounds.get(sid, "") or "")
             if not eid:
+                # 用户 m38360：这一轮还没拿到编号就被强释放（请求压根没发出去，
+                # 或卡在决策前的等待里）。以前这里直接 return，于是整轮在请求
+                # 记录、账本、决策记录里全都查不到，页面上看着「什么都没发生」。
+                self._record_orphan_failure(sid, st, prefix="watchdog")
                 return
             # 这一轮不会再有 final 了，round_end 只能在这里补，否则统计里它凭空消失
             self._log_failed_round(sid, eid, st, st.last_error or "请求失败")
@@ -7571,7 +8671,7 @@ class DecisionEngine:
             logger.exception("[multi-decision] 关闭时保存现有待发失败")
         for event, arrived in waiting:
             message = getattr(event, "message", None)
-            if message is None:
+            if message is None or _is_subagent_return(message):
                 continue
             try:
                 sender = sender_id_of(message)
@@ -7611,6 +8711,10 @@ class DecisionEngine:
             for task in pending:
                 task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         for sid, flow in list(self._input_flows.items()):
+            try:
+                await self._discard_subagent_input(sid, flow)
+            except Exception:
+                logger.exception("[multi-decision] 清理未投递的子代理回传失败")
             if flow.phase != "idle":
                 # Teardown is exclusive (_closed + invalidated epochs). Do not wait
                 # on a media/host lock held by a cancellation-resistant coroutine.
@@ -7667,3 +8771,7 @@ class DecisionEngine:
                 task.cancel()
         self._tasks.clear()
         self._states.clear()
+
+    def _should_trigger(self, st: SessionState) -> bool:
+        """这条消息该不该触发（只问结果，不管口径）。"""
+        return self._judge(st)[0]

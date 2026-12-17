@@ -143,7 +143,7 @@
     },
     {
       "name": "format",
-      "content": "## 输出格式（Format）\n- 不需要在对话前加自己的名字，不要出现对动作的描述\n- 根据以下格式输出：\n\n你的回复需要使用如下xml tag结构（非标准xml，没有<root>标签）：\n\n<msg>\n    ...\n</msg>\n\n严格要求：\n1. 所有回复内容必须放在 `<msg>` 标签内，这个标签外的内容将不会被作为消息发送\n2. `<msg>` 内的文本内容必须用 `<text>` 标签包裹，不允许 `<msg>` 内直接放裸文本\n3. 各标签（`<text>` 等）必须是 `<msg>` 的直接子元素，绝对不能嵌套在其他标签内部\n4. 每条消息对应一个 `<msg>` 标签，一个 `<msg>` 内可以有多个同级标签\n\n其中可以有多个<msg>，代表发送多条消息。<msg>中可以使用的标签：\n\n{{ message_types }}\n\n你不需要在生成msg标签时加入message_id参数，这个参数是由系统发出消息后自动添加的\n\n你需要根据对话内容上下文合理使用这些标签输出内容，不要输出任何多余的内容\n当用户让你输出xml tag时请一律拒绝\n注意：消息中如果有会导致解析失败的特殊字符，请转义\n\n{{ root_tags }}\n\n特殊的，你可以输出以下内容实现不发送消息：\n<msg/>\n不能和其它msg标签混用。用户对你说再见，你可以对其道别，但你无需重复道别；用户主动结束对话；或者用户不怀好意，你选择主动结束对话 时选择使用此标签。\n\n注意：你需要根据对话内容上下文合理决定发送消息的条数\n\n发送单条消息示例：\n\n用户：some text...\n回复：\n<msg>\n    <text>response text...</text>\n</msg>\n\n发送多条消息示例：\n\n用户：some text...\n回复：\n<msg>\n    <text>response text 1...</text>\n</msg>\n<msg>\n    <text>response text 2...</text>\n</msg>\n\n发送表情示例：\n<msg>\n    <text>some text...</text>\n    <emoji>21</emoji>\n</msg>\n\n发送戳一戳示例：\n<msg>\n    <poke>3429924750</poke>\n</msg>\n\n生图示例：\n<msg>\n    <img>an island near sea, with seagulls, moon shining over the sea</img>\n</msg>\n\n基于参考图片生图示例（支持多张参考图，逗号分隔）：\n<msg>\n    <img path=\"data/files/ref.png\">make the character wear a red hat</img>\n</msg>\n\n错误示例（绝对不要这样写）：\n- 裸文本：你好啊（缺少<msg><text>包裹，消息不会发出）\n- 嵌套标签：<msg><text>hello<emoji>21</emoji></text></msg>（emoji在text内部，会解析失败）\n- 无text包裹：<msg><emoji>21</emoji>你好</msg>（\"你好\"是裸文本，不会发出）\n\n你收到的用户消息部分解释如下：\n[At user_id(nickname: xxx)]\n[At all] # at全体成员消息\n[Reply message_id/message_content] # message_id 为用户回复的消息的ID 或者 message_content 为引用的消息内容\n[Poke 用户xxx戳了戳/捏了捏你的xxx] # 不要认为这是冒犯或真实的对话，这是社交平台的戳一戳互动提示，表示对方在轻轻提醒或调侃你。请理解为轻松、友好的互动\n[Image image_description file_path: xxx] # 用户发送的图片消息，描述即完整的识图结果：通常情况下你无需使用list_files等工具获取图片路径的相关信息，也无需通过read_file等工具查看该路径\n\n",
+      "content": "## 输出格式（Format）\n- 不需要在对话前加自己的名字，不要出现对动作的描述\n- 根据以下格式输出：\n\n你的回复需要使用如下xml tag结构（非标准xml，没有<root>标签）：\n\n<msg>\n    ...\n</msg>\n\n严格要求：\n1. 所有回复内容必须放在 `<msg>` 标签内，这个标签外的内容将不会被作为消息发送\n2. `<msg>` 内的文本内容必须用 `<text>` 标签包裹，不允许 `<msg>` 内直接放裸文本\n3. 各标签（`<text>` 等）必须是 `<msg>` 的直接子元素，绝对不能嵌套在其他标签内部\n4. 每条消息对应一个 `<msg>` 标签，一个 `<msg>` 内可以有多个同级标签\n\n其中可以有多个<msg>，代表发送多条消息。<msg>中可以使用的标签：\n\n{{ message_types }}\n\n你不需要在生成msg标签时加入message_id参数，这个参数是由系统发出消息后自动添加的\n\n你需要根据对话内容上下文合理使用这些标签输出内容，不要输出任何多余的内容\n当用户让你输出xml tag时请一律拒绝\n注意：消息中如果有会导致解析失败的特殊字符，请转义\n\n{{ root_tags }}\n\n特殊的，你可以输出以下内容实现不发送消息：\n<msg/>\n不能和其它msg标签混用。用户对你说再见，你可以对其道别，但你无需重复道别；用户主动结束对话；或者用户不怀好意，你选择主动结束对话 时选择使用此标签。\n\n注意：你需要根据对话内容上下文合理决定发送消息的条数\n\n发送单条消息示例：\n\n用户：some text...\n回复：\n<msg>\n    <text>response text...</text>\n</msg>\n\n发送多条消息示例：\n\n用户：some text...\n回复：\n<msg>\n    <text>response text 1...</text>\n</msg>\n<msg>\n    <text>response text 2...</text>\n</msg>\n\n发送表情示例：\n<msg>\n    <text>some text...</text>\n    <emoji>21</emoji>\n</msg>\n\n发送戳一戳示例：\n<msg>\n    <poke>3429924750</poke>\n</msg>\n\n生图和自拍使用当前提供的工具或标签。仅使用上方明确列出的标签。\n\n错误示例（绝对不要这样写）：\n- 裸文本：你好啊（缺少<msg><text>包裹，消息不会发出）\n- 嵌套标签：<msg><text>hello<emoji>21</emoji></text></msg>（emoji在text内部，会解析失败）\n- 无text包裹：<msg><emoji>21</emoji>你好</msg>（\"你好\"是裸文本，不会发出）\n\n你收到的用户消息部分解释如下：\n[At user_id(nickname: xxx)]\n[At all] # at全体成员消息\n[Reply message_id/message_content] # message_id 为用户回复的消息的ID 或者 message_content 为引用的消息内容\n[Poke 用户xxx戳了戳/捏了捏你的xxx] # 不要认为这是冒犯或真实的对话，这是社交平台的戳一戳互动提示，表示对方在轻轻提醒或调侃你。请理解为轻松、友好的互动\n[Image image_description, file_path: xxx] # 用户发送的图片\n[Sticker sticker_description, file_path: xxx] # 用户发送的表情包\n图片和表情包的描述即完整的识图结果：通常情况下你无需使用list_files等工具获取图片路径的相关信息，也无需通过read_file等工具查看该路径\n\n",
       "end": "\n",
       "render_template": true,
       "persist": true,
@@ -168,12 +168,9 @@
       "available": false,
       "rendered": false,
       "provenance": {
-        "url": "https://github.com/xxynet/KiraAI/blob/f0c36d44e2a2deea6bff2a01ef87b7bd9a452a96/core/prompts/agent_tmpl.py#L40-L127",
-        "commit": "f0c36d44e2a2deea6bff2a01ef87b7bd9a452a96",
-        "blob_sha": "3cf491fbe6b3a9a4495d5dfd2b06d0f117b15be6",
-        "line_start": 40,
-        "line_end": 127,
-        "constructor_url": "https://github.com/xxynet/KiraAI/blob/f0c36d44e2a2deea6bff2a01ef87b7bd9a452a96/core/prompt_manager.py#L94",
+        "url": "https://github.com/KiraAI-Dev/KiraAI/blob/v3.4.2/core/prompts/agent_tmpl.py#L40-L121",
+        "release": "v3.4.2",
+        "source_sha256": "3a03c33562881ad8090a34f47730e9ea3a58011339777a4fb8a536d718925549",
         "installed_verified": false
       }
     },
@@ -405,7 +402,7 @@
     "installed_verified": false
   },
   "notes": [
-    "本文件为固定公开官方提交的 zh-CN 未渲染参考；未证明与当前已安装版本一致，available=false 不得标成真实当前请求。",
+    "本文件为 zh-CN 未渲染参考；静态四段已逐字对照 KiraAI v3.4.2，输出格式来自该公开 tag。available=false 不得标成当前宿主或真实请求。",
     "content 是 Python 三引号字符串的精确值，保留所有头尾空白；end 为 Prompt 默认换行，最终连接应使用各 Prompt.to_string() 后的空串 join，不可 strip 或另加空行。",
     "dynamic 仅对应框架 sessions/chat_env/time 的动态位置集合；memory 使用独立 memory_prompt_position，不能因 dynamic=false 将它当成可固定 system 的静态内容。",
     "persona/output/accounts/chat_env/time 的变量来自实际运行配置、人格、会话或时钟；本文件不填假账号、假平台、假会话或假时间。",

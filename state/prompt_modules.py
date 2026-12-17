@@ -26,6 +26,10 @@ class PromptModule:
     max_chars = 0
     #: 老布局里没有这块时自动补一块（地基阶段不注册模块，页面看不到变化）。
     auto_block = True
+    # Dynamic is the existing default. System modules own their reply system slot.
+    location = "dynamic"
+    # An empty list of kinds leaves an existing module available to every chain.
+    kinds = ()
 
     def render(self, ctx):
         """返回要注入的正文。ctx 只有 sid / kind / sample / request 四个字段。"""
@@ -65,6 +69,14 @@ class PromptModuleRegistry:
     def label(self, name):
         module = self.get(name)
         return str(getattr(module, "label", "") or "") if module is not None else ""
+
+    def supports(self, name, kind):
+        module = self.get(name)
+        kinds = getattr(module, "kinds", ())
+        return module is not None and (not kinds or kind in kinds)
+
+    def location(self, name):
+        return "system" if getattr(self.get(name), "location", "dynamic") == "system" else "dynamic"
 
     def blocks(self):
         """要自动补进布局的模块名，按注册顺序。"""

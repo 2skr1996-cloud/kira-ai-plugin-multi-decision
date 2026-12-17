@@ -12,12 +12,21 @@ def _digest(value) -> str:
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def build_fingerprints(messages, dynamic="") -> dict:
+# 决策聊天正文格式：1 = 旧版精简（[时间] 昵称：正文）；2 = 与回复请求同一份窗口原文
+# （时间、message_id、昵称/user_id、原始标签、正文）。摘要必须与正文格式成对，
+# 不同版本的摘要不能互相比较前缀，旧记录回看仍按版本 1 回放。
+CHAT_FORMAT_VERSION = 2
+CHAT_FORMAT_VERSIONS = (1, 2)
+
+
+def build_fingerprints(messages, dynamic="", version: int = CHAT_FORMAT_VERSION) -> dict:
     """Hash the already-built base chat, removing only the final injected suffix.
 
     Part/role order, detail and the complete data URL participate in the digest.
     Inputs are not mutated and only hexadecimal digests leave this helper.
     """
+    if version not in CHAT_FORMAT_VERSIONS:
+        raise ValueError("unsupported chat format version: %r" % (version,))
     rows = copy.deepcopy(list(messages or []))
     if dynamic:
         for row in reversed(rows):
@@ -32,8 +41,15 @@ def build_fingerprints(messages, dynamic="") -> dict:
             elif isinstance(content, str) and content.endswith("\n\n" + dynamic):
                 row["content"] = content[:-len("\n\n" + dynamic)]
             break
-    return {"version": 1, "scope": "base_chat_pre_dynamic",
+    return {"version": version, "scope": "base_chat_pre_dynamic",
             "message_hashes": [_digest(row) for row in rows]}
+
+
+def fingerprint_version(record):
+    """Return the captured chat format version, or 0 when it is unusable."""
+    value = record.get("chat_comparison") if isinstance(record, dict) else None
+    version = value.get("version") if isinstance(value, dict) else None
+    return version if type(version) is int and version in CHAT_FORMAT_VERSIONS else 0
 
 
 def valid_fingerprints(record, count):
@@ -42,7 +58,8 @@ def valid_fingerprints(record, count):
     if not isinstance(value, dict):
         return None
     hashes = value.get("message_hashes")
-    if (type(value.get("version")) is not int or value["version"] != 1
+    if (type(value.get("version")) is not int
+            or value["version"] not in CHAT_FORMAT_VERSIONS
             or value.get("scope") != "base_chat_pre_dynamic"
             or not isinstance(hashes, list) or len(hashes) != count
             or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h)
@@ -58,8 +75,18 @@ _USER = re.compile(
     r"(?P<body>[\s\S]*)$")
 _BOT = re.compile(r"<msg\b[^>]*>([\s\S]*?)</msg>", re.S)
 _BOT_TEXT = re.compile(r"<text>([\s\S]*?)</text>", re.S)
-_MID = re.compile(r'\[message_id:\s*(-?\d+)\]|<msg\b[^>]*\bmessage_id="?(-?\d+)"?', re.I)
+_MID = re.compile(
+    r"^\s*(?:\[[^\]\r\n]*?\d{1,2}:\d{2}[^\]\r\n]*\]\s*)?"
+    r"(?:\[message_id:[ \t]*([^\]\r\n]{1,200})\]"
+    r'''|<msg\b[^>]*?\smessage_id\s*=\s*["']?([^\s"'/>]+))''', re.I
+)
 _IMAGE_TYPES = ("kira_image_ref", "image_url", "image", "input_image")
+
+
+def message_id_of_text(text) -> str:
+    """只看消息头，不把正文引用的编号当成这条消息的来源。"""
+    match = _MID.match(str(text or ""))
+    return (match.group(1) or match.group(2)).strip() if match else ""
 
 
 def _text_of(value):
@@ -154,8 +181,7 @@ def legacy_record_estimate(record, series):
             transcript_rows.extend("【我】" + line for line in _clean_bot(raw))
         else:
             transcript_rows.append(body)
-        match = _MID.search(raw)
-        mid = str(match.group(1) or match.group(2)) if match else ""
+        mid = message_id_of_text(raw)
         got = by_mid.pop(mid, []) if mid else []
         inline = isinstance(content, (list, tuple)) and any(
             isinstance(p, dict) and p.get("type") in _IMAGE_TYPES for p in content)
@@ -237,7 +263,10 @@ def comparison_pair(previous, current, previous_series, current_series):
     a = valid_fingerprints(previous, len(previous_series))
     b = valid_fingerprints(current, len(current_series))
     if a is not None and b is not None:
-        return a, b, "base_chat_pre_dynamic", []
+        if fingerprint_version(previous) == fingerprint_version(current):
+            return a, b, "base_chat_pre_dynamic", []
+        # 正文格式换了：两种摘要不是同一套消息文本，不能拿来互当前缀。
+        return [], [], "unknown", ["chat_format_version_mismatch"]
     a = legacy_record_estimate(previous, previous_series)
     b = legacy_record_estimate(current, current_series)
     reasons = sorted(set(a["reasons"] + b["reasons"]))

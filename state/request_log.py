@@ -21,8 +21,10 @@ from typing import Any, Optional
 
 from core.logging_manager import get_logger
 
+from .image_labels import ImageLabel
+from .subagent_handoff import WAIT_NOTE_NAME, is_handoff_note_text
 from .prefix_projection import comparison_pair, legacy_record_estimate, valid_fingerprints
-from .tracer import (IMAGE_TOKENS, _approx_tokens, _est_from_parts, _flat_of,
+from .tracer import (_approx_tokens, _est_from_parts, _flat_of,
                       _prompt_tokens_est, _record_model, usage_event)
 
 try:  # 同包内的计数口径，测试桩里没有就退回「数组长度」
@@ -30,6 +32,52 @@ try:  # 同包内的计数口径，测试桩里没有就退回「数组长度」
 except Exception:  # pragma: no cover
     def _count_messages(ms):
         return len(ms or [])
+
+
+def _count_summary_rows(ms) -> int:
+    """数窗口里有几条【中期摘要】注入行（按消息条数，不是按字符）。
+
+    用户 m05832 图1：快照标题的「用户 N 条」本来就扣掉了这些注入行，走势柱要跟它
+    同一个口径——否则柱高会凭空高出一整段摘要，看着像「59 条却顶到 90」。
+    """
+    total = 0
+    for m in ms or []:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("role") or "") != "user":
+            continue
+        text = m.get("content")
+        if text is None:
+            text = m.get("text")
+        if isinstance(text, list):
+            text = "".join(str(part.get("text") if isinstance(part, dict) else part)
+                           for part in text)
+        if isinstance(text, str) and text.lstrip().startswith("【中期摘要"):
+            total += 1
+    return total
+
+
+def _count_chat_user_rows(ms) -> int:
+    """数「真正的用户消息」：user 行去掉【中期摘要】注入行。
+
+    用户 m19791：回复快照的 window_user 本来就不含摘要，走势柱再减一次摘要
+    就被压矮了（21:27 那根只剩 1）；这里统一给两条链一个不含摘要的用户条数。
+    """
+    total = 0
+    for m in ms or []:
+        if isinstance(m, dict) and str(m.get("role") or "") == "user":
+            total += 1
+    return max(0, total - _count_summary_rows(ms))
+
+
+def _chat_user_of(data) -> int:
+    """老记录兜底：有 messages 就现数，没有就按 window_user 减摘要条数。"""
+    ms = data.get("messages") or []
+    if ms:
+        return _count_chat_user_rows(ms)
+    wu = int(data.get("window_user") or 0)
+    sn = int(data.get("window_summary_n") or 0) if "window_summary_n" in data else 0
+    return max(0, wu - sn)
 
 logger = get_logger("multi_decision", "orange")
 
@@ -81,6 +129,83 @@ def _outcome_of(data: dict) -> str:
     if d.get('failed'):
         return 'failed'
     return 'replied' if d.get('replied') else 'no_reply'
+
+
+_SUBAGENT_FLOW_OUTCOME = "subagent"
+
+
+def is_subagent_flow_record(data: dict) -> bool:
+    """这份快照是不是「子代理流程」那条独立记录（用户 m53816）。
+
+    子代理的完整过程不再塞进回传轮那份记录里，而是自己落一份文件；文件名仍是
+    毫秒时间戳，所以按名字排序天然排在派发那次调用与回传轮之间。它跟回复/决策/
+    裁切同目录，靠 kind / outcome 两个标记认出来。
+    """
+    if not isinstance(data, dict):
+        return False
+    return (str(data.get("kind") or "") == "subagent_flow"
+            or str(data.get("outcome") or "") == _SUBAGENT_FLOW_OUTCOME)
+
+
+def _flow_summary(flow) -> dict:
+    """列表行要的那几项：名字、第几轮、状态、步数、结果摘要与用量估算。
+
+    完整过程（每条最多 3000 字、最多 200 步）只在详情里给，列表行不带，否则
+    一页 100 行会把几十万字塞进 /requests 的响应。
+    """
+    if not isinstance(flow, dict):
+        return {}
+    steps = flow.get("steps")
+    result = str(flow.get("result") or "")
+    usage = flow.get("usage") if isinstance(flow.get("usage"), dict) else {}
+    rounds = 0
+    tool_calls = 0
+    if isinstance(steps, list):
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            if st.get("role") == "assistant":
+                rounds += 1
+            tool_calls += len(st.get("tool_calls") or [])
+    input_tokens = int(usage.get("input_tokens") or 0)
+    output_tokens = int(usage.get("output_tokens") or 0)
+    cached = usage.get("cached_tokens")
+    cached_tokens = int(cached) if cached is not None else None
+    cache_hit = usage.get("cache_hit")
+    if cache_hit is None and input_tokens and cached_tokens is not None:
+        cache_hit = round(cached_tokens * 100.0 / input_tokens, 1)
+    effort = flow.get("reasoning_effort")
+    if effort is None:
+        effort = usage.get("reasoning_effort")
+    if effort is None:
+        effort = flow.get("effort")
+    if effort is None:
+        effort = usage.get("effort")
+    return {
+        "title": str(flow.get("title") or ""),
+        "turn": flow.get("turn"),
+        "status": str(flow.get("status") or ""),
+        "steps": len(steps) if isinstance(steps, list) else 0,
+        "rounds": rounds,
+        "tool_calls": tool_calls,
+        "result": result[:200],
+        "error": str(flow.get("error") or "")[:200],
+        "agent_id": str(flow.get("id") or ""),
+        "captured_at": flow.get("captured_at") or 0,
+        "started_at": int(flow.get("started_at") or 0),
+        "finished_at": int(flow.get("finished_at") or 0),
+        "elapsed_ms": int(flow.get("elapsed_ms") or 0),
+        "payload_bytes": int(flow.get("payload_bytes") or 0),
+        "model": str(usage.get("model") or ""),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit": cache_hit,
+        "reasoning_effort": effort,
+        "usage_calls": int(usage.get("calls") or 0),
+        "usage_estimated": bool(usage.get("estimated")),
+        "usage_ambiguous": bool(usage.get("ambiguous")),
+    }
 
 
 _NOTICE_HEAD_RE = re.compile(
@@ -138,7 +263,7 @@ def _safe_sid(sid: str) -> str:
 
 
 # 框架 assemble_prompt 会把这几段挪到最后一条 user 消息（见 core/provider/llm_model.py）
-DYNAMIC_PROMPT_NAMES = ("sessions", "chat_env", "time")
+DYNAMIC_PROMPT_NAMES = ("sessions", "chat_env", "time", WAIT_NOTE_NAME)
 MEMORY_PROMPT_NAME = "memory"
 #: 插件把动态段挪到本轮消息之后时，用它包住那几段（dynamic_to_tail）
 TAIL_MARK_NAMES = ("dynamic_context_start", "dynamic_context_end")
@@ -168,6 +293,91 @@ _TS_HEAD_RE = re.compile(
     r"|\[[A-Za-z]{3}\s+\d{1,2}\s+\d{4}[^\]]*\]"
     r"|\[\d{4}-\d{2}-\d{2}[^\]]*\])\s*"
 )
+
+
+_ROUND_HEAD_ID = re.compile(r"^[ \t]*\[message_id:[ \t]*([A-Za-z0-9_-]{1,200})[ \t]*\]")
+_ROUND_NOTE_NAMES = {"对当前聊天消息的决策建议", "对以上聊天记录的决策建议"}
+
+
+def _round_head_id(row) -> str:
+    if not isinstance(row, dict) or row.get("role") != "user":
+        return ""
+    content = row.get("content")
+    if isinstance(content, list):
+        first = content[0] if content else None
+        content = first.get("text") if isinstance(first, dict) and first.get("type") == "text" else None
+    if not isinstance(content, str):
+        return ""
+    hit = _ROUND_HEAD_ID.match(_TS_HEAD_RE.sub("", content, count=1))
+    return hit.group(1) if hit else ""
+
+
+def _seen_reply_ids(record):
+    """Only top-level incoming IDs count, never references inside another message."""
+    rows = record.get("assembled") or record.get("messages") or []
+    return {mid for row in (*rows, *(record.get("incoming_messages") or []))
+            if (mid := _round_head_id(row))}
+
+
+def _return_bound(messages, seen):
+    """A contiguous window tail, never a second copy of a user or a tool group."""
+    bound = len(messages)
+    for i in range(bound - 1, -1, -1):
+        row = messages[i]
+        if not isinstance(row, dict):
+            break
+        if (row.get("role") == "assistant" and not row.get("tool_calls")
+                and row.get("name") in _ROUND_NOTE_NAMES):
+            continue
+        mid = _round_head_id(row)
+        if not mid or mid in seen:
+            break
+        bound = i
+    return bound
+
+
+def _confirmed_round_input(origin, messages, window_rows, prompt_parts, *, return_seen=None):
+    """Only emit an explicit boundary when actual in-batch ownership is provable."""
+    native = [{"role": "user", "content": text} for name, text in prompt_parts
+              if name == "message" and isinstance(text, str) and text.strip()
+              and not is_handoff_note_text(text)]
+    if origin == "subagent_return":
+        if len(native) == 1:
+            bound = len(messages) if return_seen is None else _return_bound(messages, return_seen)
+            return {"version": 1, "kind": origin, "history_bound": bound, "window_checked": True}, native
+        return None
+    if not isinstance(origin, tuple) or not origin:
+        return None
+    wanted = set(origin)
+    current_at = [i for i, row in enumerate(messages) if _round_head_id(row) in wanted]
+    bound = current_at[0] if current_at else len(messages)
+    embedded = [_round_head_id(messages[i]) for i in current_at]
+    if len(embedded) != len(set(embedded)):
+        return None
+    if current_at:
+        # A non-current row after the split may be a real tool result or old reply.
+        # Accept only an exact current-window note alongside the proven user rows.
+        exact = {(r.get("name"), r.get("ts"), _row_body(r.get("content"))) for r in window_rows
+                 if r.get("name") in _ROUND_NOTE_NAMES and isinstance(r.get("ts"), (int, float)) and r["ts"] > 0}
+        for row in messages[bound:]:
+            if _round_head_id(row) in wanted:
+                continue
+            if (not isinstance(row, dict) or row.get("role") != "assistant"
+                    or (row.get("name"), row.get("ts"), _row_body(row.get("content"))) not in exact):
+                return None
+    available = {}
+    for row in native:
+        mid = _round_head_id(row)
+        if mid not in wanted or mid in available:
+            return None
+        available[mid] = row
+    # Rows already in request.messages stay there; only real external native input
+    # belongs in incoming_messages. Coverage needs proof for every event in the batch.
+    # A retained native anchor can deliberately duplicate a window row. The
+    # legacy view owns its media overlay until both sources are unambiguous.
+    if set(embedded) & available.keys() or wanted != set(embedded) | set(available):
+        return None
+    return {"version": 1, "kind": "chat", "history_bound": bound}, list(available.values())
 
 
 def _row_ids(value: Any) -> list[str]:
@@ -590,6 +800,61 @@ def _unwrapped_reply(trace: Any) -> bool:
     text = text.strip()
     return bool(text) and "<msg" not in text.lower()
 
+
+def _subagent_spawn_names(trace: Any) -> list[str]:
+    """这一轮调用子代理工具时，返回派出/继续过的名称；用于列表「派子代理」徽标。
+
+    spawn_agent 是新建子代理，followup_task 是子代理回传后继续派活；两者都算
+    「派子代理」。以前只认 spawn_agent，后者就被误画成「工具回调」。
+    """
+    if not isinstance(trace, dict):
+        return []
+    names: list[str] = []
+    for step in trace.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        for call in step.get("tool_calls") or []:
+            if not isinstance(call, dict) or str(call.get("name") or "") not in ("spawn_agent", "followup_task"):
+                continue
+            args = call.get("args")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    args = {}
+            if not isinstance(args, dict):
+                args = {}
+            label = str(args.get("preset_name") or args.get("name") or "子代理").strip()
+            if label and label not in names:
+                names.append(label)
+    return names
+
+
+def _reply_choice_state(trace: Any) -> str:
+    """模型主动不说话（只有空 <msg> 壳）→ no_reply；完全没有文本 → empty。
+
+    用户 m42463 图1：回复模型本来就可以选择这一轮不说话；这跟「跑了但什么都没
+    产出」不是一回事。记录层先分清，前端才能只写「建议回复」而不误报「空回复」。
+    """
+    if not isinstance(trace, dict):
+        return ""
+    text = ""
+    for step in trace.get("steps") or []:
+        if isinstance(step, dict) and step.get("text"):
+            text += str(step["text"])
+    text = text.strip()
+    if not text:
+        return "empty"
+    if "<msg" not in text.lower():
+        return ""
+    outside = re.sub(r"<msg\b[^>]*>.*?</msg>|<msg\b[^>]*/>", "", text, flags=re.I | re.S).strip()
+    bodies = re.findall(r"<msg\b[^>]*>(.*?)</msg>", text, flags=re.I | re.S)
+    self_closing = bool(re.search(r"<msg\b[^>]*/>", text, flags=re.I))
+    if not outside and not any(str(body).strip() for body in bodies) and (bodies or self_closing):
+        return "no_reply"
+    return ""
+
+
 # ---------------------------------------------------------------- 命中预估（token 份额）
 #
 # v5.x（2026-11-12 用户 m12441「每条都尽量精准」）：命中预估不再拿 JSON 字符公共
@@ -737,6 +1002,7 @@ class RequestLog:
                  trim_keep: int = 0, trim_keep_of=None):
         self.enabled = bool(enabled)
         self.dir = Path(data_dir) / "requests"
+        self.on_snapshot_saved = None
         # 用户 m18435 第 1 条：在飞记录目录。stage() 把整份 record 另存一份到这里，
         # flush() 时内存里没有就从这里捞回来。插件热重载（部署、改设置、手动重载）
         # 会清空 _pending，没有这份兜底那一轮永远没有快照——走势图上就是一根红柱
@@ -827,6 +1093,7 @@ class RequestLog:
         # prefix-v2 按同类请求的记录投影比较连续前缀，不跨模型推断缓存共享。
         # (sid, "decision") 只跟上一次决策比，(sid, "reply") 只跟上一次回复请求比。
         self._prev_cache: dict[tuple[str, str], tuple] = {}
+        self._reply_seen: dict[str, set[str]] = {}
 
     # ------------------------------------------------------------------ 采集
 
@@ -944,7 +1211,7 @@ class RequestLog:
             if key[1] == "decision":
                 if oc != "decision":
                     continue
-            elif oc in ("decision", "trim"):
+            elif oc in ("decision", "trim") or is_subagent_flow_record(data):
                 continue
             arr = self._series_of(data)
             if not isinstance(arr, list):
@@ -1012,7 +1279,37 @@ class RequestLog:
                 tail = list(inc)
         return self._prefix_info(sid, cur_msgs, tail, prev_name, prev_ser, name, oc)
 
-    def _basis_before(self, sid: str, kind: str, name: str) -> tuple:
+    def _last_reply_ids(self, sid: str) -> set[str]:
+        if sid not in self._reply_seen:
+            # The first verified return after a reload may follow a silent reply.
+            # Use IDs only: no archived rows are put back in the live window.
+            _, prev = self._basis_before(sid, "reply", "", main_only=True)
+            self._reply_seen[sid] = _seen_reply_ids(prev) if prev else set()
+        return self._reply_seen[sid]
+
+    def restore_return_split(self, sid: str, name: str, rec: dict) -> None:
+        """Repair only the old detail projection. Never rewrite the stored request."""
+        meta = rec.get("round_input") or {}
+        messages = rec.get("messages") or []
+        if (not isinstance(meta, dict) or meta.get("version") != 1 or meta.get("window_checked")
+                or meta.get("kind") != "subagent_return" or meta.get("history_bound") != len(messages)
+                or len(rec.get("incoming_messages") or []) != 1):
+            return
+        _, previous = self._basis_before(sid, "reply", name, main_only=True)
+        if not previous or previous.get("sid") != sid:
+            return
+        bound = _return_bound(messages, _seen_reply_ids(previous))
+        if bound == len(messages):
+            return
+        rec["round_input"] = dict(meta, history_bound=bound, window_checked=True)
+        rec["history_messages"] = messages[:bound]
+        for section in rec.get("sections") or []:
+            if section.get("key") == "history":
+                section["chars"] = sum(_msg_chars(m) for m in messages[:bound])
+            elif section.get("key") == "incoming":
+                section["chars"] = sum(_msg_chars(m) for m in messages[bound:] + rec["incoming_messages"])
+
+    def _basis_before(self, sid: str, kind: str, name: str, *, main_only=False) -> tuple:
         """只看 name 之前的上一份同类记录；无可比基准返回 ("", None)。"""
         folder = self.dir / _safe_sid(sid)
         try:
@@ -1020,7 +1317,7 @@ class RequestLog:
         except Exception:
             return ("", None)
         use_kind = "decision" if str(kind or "") == "decision" else "reply"
-        seen_self = False
+        seen_self = main_only and not name
         for f in files:
             if f.name == name:
                 seen_self = True
@@ -1033,6 +1330,10 @@ class RequestLog:
                 continue
             o = _outcome_of(pd)
             if o == "trim" or (o == "decision") != (use_kind == "decision"):
+                continue
+            if main_only and (pd.get("sid") != sid or is_subagent_flow_record(pd)
+                              or pd.get("trim_only") or pd.get("decision_only")
+                              or (pd.get("failed") and not pd.get("late_bound"))):
                 continue
             return (f.name, pd)
         return ("", None)
@@ -1246,30 +1547,60 @@ class RequestLog:
 
     @staticmethod
     def _late_merge_text(content, text):
-        """把新正文塞回多模态 content，保留图片等非文本 part。"""
-        if isinstance(content, str):
+        """只回填 Prompt 提供的文字，不改动原生图片、编号和随图说明。"""
+        if not isinstance(content, (list, tuple)):
             return text
-        if isinstance(content, (list, tuple)):
-            out = []
-            placed = False
-            for part in content:
-                if isinstance(part, dict) and str(part.get("type") or "") == "text":
-                    if not placed:
-                        item = dict(part)
-                        item["text"] = text
-                        out.append(item)
-                        placed = True
+        chunks = []
+        for i, part in enumerate(content):
+            if isinstance(part, ImageLabel):
+                continue
+            if isinstance(part, str):
+                value = part
+            elif isinstance(part, dict) and part.get("type") == "text":
+                value = str(part.get("text") or "")
+                # 窗口生成的 [图号, 图片, 说明] 不属于原始 Prompt。
+                if i >= 2 and isinstance(content[i - 2], ImageLabel) and content[i - 2].note == value and value:
                     continue
-                if isinstance(part, str):
-                    if not placed:
-                        out.append(text)
-                        placed = True
-                    continue
-                out.append(part)
-            if not placed:
-                out.insert(0, {"type": "text", "text": text})
+            else:
+                continue
+            chunks.append((i, value))
+
+        # 只更新 system 时仍会走到这里；原文一致就连分段也不改。
+        if "".join(value for _, value in chunks) == text:
+            return content
+        out = list(content)
+        # 按完整片段保留未变化的前缀、尾段。新增的后置提示放在图片之后。
+        left, right = 0, len(chunks)
+        start, end = 0, len(text)
+        while left < right and text.startswith(chunks[left][1], start):
+            start += len(chunks[left][1])
+            left += 1
+        if left == right:
+            out.insert(len(out) if chunks else 0, {"type": "text", "text": text[start:]})
             return out
-        return text
+        while right > left + 1 and text.endswith(chunks[right - 1][1], start, end):
+            right -= 1
+            end -= len(chunks[right][1])
+        first = chunks[left][0]
+        for index, _ in reversed(chunks[left + 1:right]):
+            del out[index]
+        part = out[first]
+        out[first] = text[start:end] if isinstance(part, str) else {**part, "text": text[start:end]}
+        return out
+
+    @staticmethod
+    def _prepared_rows(record, mark):
+        """Keep the exact sent batch, never re-append a suppressed anchor after its note."""
+        if record.get("reply_projection") != "prepared_reply_forecast" or not isinstance(mark, dict):
+            return None
+        count, sent = mark.get("projection_count"), mark.get("sent_parts")
+        original = record.get("assembled")
+        if (not isinstance(original, list) or not isinstance(sent, list)
+                or type(count) is not int or not 0 <= count <= len(original)):
+            return None
+        # The number of final rows can differ from the forecast (e.g. late memory).
+        prefix = original[:len(original) - count]
+        return prefix + [copy.deepcopy(_to_dict(m)) for m in sent]
 
     @staticmethod
     def _late_patch_rows(rows, system_text, incoming_text=None, native=False):
@@ -1330,6 +1661,9 @@ class RequestLog:
         decision_passed: bool = False,
         notice_only: bool = False,
         skipped_rows: Optional[list] = None,
+        round_origin=None,
+        observation_root: str = "",
+        return_window: bool = False,
     ) -> None:
         """ON_LLM_REQUEST 时暂存，等结算时补上 replied 再落盘。
 
@@ -1488,7 +1822,8 @@ class RequestLog:
         # 把本轮从历史里切出去（跟上面 incoming_rows 那条路一个结果）。
         if not tail_split:
             cand = [{"role": "user", "content": t} for nm, t in up_parts
-                    if str(t or "").strip() and nm not in TAIL_MARK_NAMES]
+                    if nm == "message" and str(t or "").strip()
+                    and not (round_origin == "subagent_return" and is_handoff_note_text(t))]
             if cand:
                 round_rows = cand
                 hist_messages = messages
@@ -1528,7 +1863,15 @@ class RequestLog:
                             cut = len(messages) - k
                 if cut is not None:
                     hist_messages = messages[:cut]
-                tail_split = hist_messages is not messages
+                # Native input can be external to the history, including unnumbered private messages.
+                tail_split = True
+        confirmed = _confirmed_round_input(
+            round_origin, messages, request_round_rows, up_parts,
+            return_seen=self._last_reply_ids(sid) if return_window else None)
+        if confirmed is not None:
+            round_input, round_rows = confirmed
+            hist_messages = messages[:round_input["history_bound"]]
+            tail_split = True
         tail_dynamic = bool(up_dynamic)
         # 挪过来的动态段：标签（<system_reminder>）不算内容，正文补进动态段统计
         tail_body = [(nm, t) for nm, t in up_dynamic if nm not in TAIL_MARK_NAMES]
@@ -1545,6 +1888,8 @@ class RequestLog:
             [t for _, t in tail_body] + list(relocated_parts))
         incoming_chars = (sum(_msg_chars(r) for r in round_rows) if tail_split
                           else sum(len(t) for _, t in up_parts))
+        if confirmed is not None:
+            incoming_chars += sum(_msg_chars(r) for r in messages[round_input["history_bound"]:])
         history_chars = 0
         for m in hist_messages:
             try:
@@ -1690,6 +2035,10 @@ class RequestLog:
             "ts": now,
             "sid": sid,
             "event_id": str(event_id or ""),
+            "trim_source": "reply",
+            "trim_status": ("missing" if getattr(request, "_mdp_trim_request", False)
+                            and getattr(request, "_mdp_reply_trim_injected", False) else "not_requested"),
+            **({"observation_root": observation_root} if observation_root and observation_root != event_id else {}),
             "trigger_reason": trigger_reason,
             # v4.11（用户 m17596 第 6 条）：这一轮是先过进阶决策、判定要回才发的。
             # 触发列就写「决策触发」，原来的触发原因降成副标。
@@ -1749,6 +2098,8 @@ class RequestLog:
                     ]
                 )
             ),
+            # 用户 m19791：不含摘要的真实用户条数，走势柱与快照标题都按它站高。
+            "window_user_chat": _count_chat_user_rows(messages),
             "assembled": assembled,
             **({"reply_projection": "prepared_reply_forecast"} if has_prepared_projection else
                {"reply_projection": "retained_round_forecast"} if retained_ready else {}),
@@ -1759,6 +2110,7 @@ class RequestLog:
                                  else "native_projection")} if has_native_context else {}),
             **({"incoming_messages": round_rows,
                 "history_messages": hist_messages} if tail_split else {}),
+            **({"round_input": round_input} if confirmed is not None else {}),
             **prefix_info,
             "sections": sections,
             "total_chars": sum(s["chars"] for s in sections),
@@ -1766,6 +2118,12 @@ class RequestLog:
             **metrics,
             "system_parts": sys_parts,
         }
+        try:
+            from ..window.observations import capture
+            capture(record, request, up_seq, set(TAIL_MARK_NAMES) | set(DYNAMIC_PROMPT_NAMES)
+                    | {MEMORY_PROMPT_NAME, DYNAMIC_TAIL_NAME})
+        except Exception:
+            logger.warning("[multi-decision] 未能保存本轮注入位置", exc_info=True)
         self._pending[(sid, str(event_id or ""))] = record
         # 用户 m18435 第 1 条：同时落一份在飞记录，热重载后 flush 能捞回来。
         self._save_inflight(sid, event_id, record)
@@ -1777,6 +2135,7 @@ class RequestLog:
                 "ts": now,
                 # 用户 m04433：响应时要按最终 request 重建 user 段，不能只留 system 的 Prompt 列表。
                 "request": request,
+                "media": getattr(request, "_mdp_prepared_reply_media", None),
                 "prompts": list(raw_list),
                 "dynamic_position": dynamic_position,
                 "memory_position": memory_position,
@@ -1786,6 +2145,13 @@ class RequestLog:
             logger.exception("[multi-decision] 记录待补渲染的提示词失败（不影响本轮请求）")
 
     # ------------------------------------------------------------------ 落盘
+
+    def note_reply_trim(self, sid: str, event_id: str, status: str) -> None:
+        """Only update the staged request that actually carried the task."""
+        record = self._pending.get((sid, event_id))
+        if (record and record.get("trim_source") == "reply"
+                and record.get("trim_status") != "not_requested"):
+            record["trim_status"] = status
 
     def flush(
         self,
@@ -1822,7 +2188,6 @@ class RequestLog:
         record["replied"] = bool(replied)
         record["reply_bubbles"] = int(reply_bubbles)
         record["event_id"] = event_id
-        record["summary_present"] = False
         record["failed"] = False
         record["outcome"] = "replied" if replied else "no_reply"
         record["error"] = ""
@@ -1994,7 +2359,12 @@ class RequestLog:
         old_system = str(record.get("system_prompt") or "")
         old_user = str(record.get("user_prompt") or "")
         new_user = user_prompt if user_ready else old_user
-        if system_text == old_system and new_user == old_user:
+        # A response is proof of delivery even when prompt text did not change.
+        self._reply_seen[sid] = _seen_reply_ids(record)
+        if (system_text == old_system and new_user == old_user
+                and relocated_text == record.get("system_relocated", "")
+                and not (user_ready and isinstance(late.get("media"), dict)
+                         and late["media"].get("sent_parts") is not None)):
             return False
 
         record["system_prompt"] = system_text
@@ -2014,7 +2384,13 @@ class RequestLog:
                 pos["actual"] = "tail" if up_dynamic else "head"
 
         incoming_text = None
-        if user_ready:
+        sent = self._prepared_rows(record, late.get("media"))
+        if sent is not None:
+            # Keep the raw prompt parts above separate from the projected model input.
+            record["assembled"] = self._late_patch_rows(sent, system_text)
+            if isinstance(record.get("assembled_with_native"), list):
+                record["assembled_with_native"] = copy.deepcopy(record["assembled"])
+        elif user_ready:
             new_assembled = self._assemble(
                 static_text, record.get("messages") or [], relocated_text,
                 up_parts, bool(up_dynamic), up_seq)
@@ -2046,6 +2422,9 @@ class RequestLog:
                 incoming_msgs = record.get("incoming_messages")
                 if isinstance(incoming_msgs, list) and record.get("history_messages") is not None:
                     incoming_chars = sum(_msg_chars(r) for r in incoming_msgs)
+                    provenance = record.get("round_input")
+                    if isinstance(provenance, dict) and provenance.get("version") == 1:
+                        incoming_chars += sum(_msg_chars(r) for r in record["messages"][provenance["history_bound"]:])
                 else:
                     incoming_chars = sum(len(t) for _, t in up_parts)
             for sec in sections:
@@ -2060,8 +2439,17 @@ class RequestLog:
             record["total_chars"] = sum(
                 int(s.get("chars") or 0) for s in sections if isinstance(s, dict))
 
+        if user_ready:
+            try:
+                from ..window.observations import capture
+                capture(record, req, up_seq, set(TAIL_MARK_NAMES) | set(DYNAMIC_PROMPT_NAMES)
+                        | {MEMORY_PROMPT_NAME, DYNAMIC_TAIL_NAME})
+            except Exception:
+                logger.warning("[multi-decision] 未能保存本轮注入位置", exc_info=True)
         record["late_bound"] = True
         record["late_bound_at"] = time.time()
+        if sent is not None:
+            self._reply_seen[sid] = _seen_reply_ids(record)
         try:
             record["payload_bytes"] = len(json.dumps(
                 [{"role": a.get("role"), "content": a.get("content")}
@@ -2160,6 +2548,59 @@ class RequestLog:
                 except OSError:
                     pass
 
+    def write_subagent_flow(self, sid: str, flow: dict) -> str:
+        """把子代理这一轮的过程单独落成一条记录（用户 m53816）。
+
+        以前它被塞进回传轮那份记录里，页面画在「② 历史消息」和「③ 本轮消息」
+        中间；用户要的是记录列表里独立的一条，夹在派发那次调用与回传之间。
+        所以这里自己落一份文件：ts 取过程抄下来的那一刻（子代理完成时），文件名
+        仍是毫秒时间戳，按名字排序天然落在两条记录中间。
+
+        它没有请求投影，所以不进账本（ledger=False），也不当下一轮的前缀基准；
+        份数仍跟窗口快照共用一条线，轮转时一起走。返回文件名，写失败返回空串。
+        """
+        if not self.enabled or not isinstance(flow, dict):
+            return ""
+        try:
+            ts = float(flow.get("captured_at") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts <= 0:
+            ts = time.time()
+        record = {
+            "ts": ts,
+            "sid": str(sid or ""),
+            # 没有事件号：它不是一次请求，重试链/事件号索引都不该认它。
+            "event_id": "",
+            "kind": "subagent_flow",
+            "outcome": _SUBAGENT_FLOW_OUTCOME,
+            "trigger_reason": "subagent_flow",
+            "notice_only": False,
+            "decision_only": False,
+            "trim_only": False,
+            "failed": False,
+            "replied": False,
+            "error": "",
+            "reply_text": "",
+            "reply_bubbles": 0,
+            "messages": [],
+            "window_size": 0,
+            "window_counted": 0,
+            "window_total": 0,
+            "window_user": 0,
+            "window_user_chat": 0,
+            "total_chars": 0,
+            "payload_bytes": 0,
+            "subagent_flow": flow,
+        }
+        try:
+            # 返回文件名（跟 name_of 同一口径），调用方拿去当这条记录的名字。
+            path = self._save_round(sid, record, ledger=False) or ""
+            return Path(path).name if path else ""
+        except Exception:
+            logger.exception("[multi-decision] 写子代理流程记录失败")
+            return ""
+
     def _save_round(self, sid: str, record: dict, ledger: bool = True) -> Optional[str]:
         """把一份快照记录落盘。flush 与「裁切快照」（write_trim_snapshot）共用。
 
@@ -2184,6 +2625,11 @@ class RequestLog:
         except Exception:
             logger.exception("[multi-decision] 写请求上下文记录失败")
             return None
+        if getattr(self, "on_snapshot_saved", None) is not None:
+            try:
+                self.on_snapshot_saved(sid, record)
+            except Exception:
+                logger.debug("[multi-decision] 无法确认快照提醒来源", exc_info=True)
         # 到这里文件已经落盘。下面的索引/清理/账本失败只记日志，不能反过来
         # 让调用方以为这一轮没写成——那会让同一轮被重写、账本记两次。
         try:
@@ -2191,7 +2637,8 @@ class RequestLog:
             # v4.10（用户 m17328）：这份落盘了，它就是下一轮的「上一次」。
             # 不在这里刷新的话，下一轮算前缀时读到的还是上上次那份。
             oc = str(record.get("outcome") or "")
-            if oc != "trim":
+            # 子代理流程那条记录没有请求投影，不能当下一轮的前缀基准（用户 m53816）。
+            if oc != "trim" and not is_subagent_flow_record(record):
                 kind = "decision" if oc == "decision" else "reply"
                 arr = self._series_of(record)
                 if isinstance(arr, list):
@@ -2253,6 +2700,8 @@ class RequestLog:
             "count_threshold": 0,
             "trigger_prob": 0.0,
             "messages": msgs,
+            "observations": list(cut.get("observations") or []),
+            "skipped": list(cut.get("skipped") or []),
             # v3.89（用户 m05321）：前端渲染用这份（带 pending 标记）；老快照没有这个
             # 键，前端会退回按 messages 逐个拼
             "display_messages": disp,
@@ -2274,6 +2723,7 @@ class RequestLog:
             "window_user": _count_messages(
                 [m for m in msgs if str((m or {}).get("role") or "") == "user"]
             ),
+            "window_user_chat": _count_chat_user_rows(msgs),
             "assembled": [],
             "sections": [],
             "total_chars": _chars_of(msgs) or int(cut.get("after_chars") or 0),
@@ -2283,7 +2733,6 @@ class RequestLog:
             "failed": False,
             "outcome": "trim",
             "error": "",
-            "summary_present": False,
             # 裁切前后的条数，页面悬停能直接读到
             "trim_before": int(cut.get("before") or 0),
             "trim_after": int(cut.get("after") or 0),
@@ -2312,6 +2761,32 @@ class RequestLog:
             "trim_only": True,
         }
         return self._save_round(sid, record, ledger=False) or ""
+
+    @staticmethod
+    def trim_applied(sid: str, record: dict, cut: dict | None) -> bool:
+        """A deferred cut can run on a reply while its signal belongs to the decision."""
+        source = "decision" if record.get("decision_only") else "reply"
+        if (not isinstance(cut, dict) or cut.get("sid") != sid or cut.get("trim_timing") != "model"
+                or record.get("trim_source") != source or cut.get("trim_signal_source") != source
+                or not record.get("event_id") or record["event_id"] != cut.get("trim_signal_event_id")):
+            return False
+        try:
+            return float(cut.get("ts") or 0) >= float(record.get("ts") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def settle_trim(self, sid: str, source: str, event_id: str, path: str, cut: dict | None) -> None:
+        """Settle the exact pending snapshot returned by this round, never a nearby file."""
+        saved = Path(path)
+        if saved.parent != self.dir / _safe_sid(sid):
+            return
+        record = self.read_round(sid, saved.name)
+        if (not isinstance(record, dict) or record.get("sid") != sid
+                or record.get("event_id") != event_id or record.get("trim_source") != source
+                or record.get("trim_status") != "pending"):
+            return
+        record["trim_status"] = "applied" if self.trim_applied(sid, record, cut) else "approved"
+        _atomic_write_text(saved, json.dumps(record, ensure_ascii=False, indent=2))
 
     def patch_round(self, path: str, fields: dict) -> bool:
         """回填一份已落盘快照的几个键（v4.52，用户 m28586 第 6 项）。
@@ -2438,7 +2913,8 @@ class RequestLog:
         reported = (all(bool(item.get("cached_reported")) for item in stats_usage)
                     if stats_usage else None)
         elapsed = float(data.get("elapsed") or 0.0)
-        cache_hit = round(cached * 100.0 / in_tok, 1) if (in_tok and cached) else None
+        # 上游已回报 cached_tokens 时，0 也是实测值；不能因为 cached 为 0 就丢掉百分比。
+        cache_hit = round(cached * 100.0 / in_tok, 1) if (in_tok and (cached or reported)) else None
         dec_trace = {
             "steps": [{
                 "index": 1,
@@ -2468,6 +2944,9 @@ class RequestLog:
                                "ts": item["ts"], "usage_ts": item["ts"],
                                "input_tokens": item["input"], "output_tokens": item["output"],
                                "cached_tokens": item["cached"],
+                               "cache_hit": (round(item["cached"] * 100.0 / item["input"], 1)
+                                             if (item["input"] and (item["cached"] or item.get("cached_reported")))
+                                             else None),
                                "text": step_template["text"] if index == len(stats_usage) else ""}
                               for index, item in enumerate(stats_usage, 1)]
         # v4.41（用户 m21541）：决策的体积估算以前只算 system + 本轮文字，图上花的
@@ -2481,7 +2960,7 @@ class RequestLog:
         record = {
             "ts": now,
             "sid": sid,
-            "event_id": "dec-%d" % int(now * 1000),
+            "event_id": str(data.get("event_id") or ("dec-%d" % int(now * 1000))),
             "trigger_reason": "decision",
             "trigger_count": _count_messages(body),
             "count_threshold": 0,
@@ -2531,6 +3010,7 @@ class RequestLog:
             "window_pending_user": _count_messages(
                 [m for m in inc if str((m or {}).get("role") or "") == "user"]
             ),
+            "window_user_chat": _count_chat_user_rows(msgs),
             "window_user_src": "window",
             "assembled": [
                 {"role": "system", "content": system_text, "tag": "system"},
@@ -2560,10 +3040,13 @@ class RequestLog:
             "failed": bool(data.get("failed")),
             "outcome": "decision",
             "error": str(data.get("error") or ""),
-            "summary_present": False,
             # ---- 决策自己的结论与用量
             "decision_only": True,
             "decision_reply": bool(data.get("reply")),
+            **({"sticker_status": data["sticker_status"],
+                "sticker_detail": str(data.get("sticker_detail") or "")[:500]}
+               if data.get("sticker_status") in ("sent", "failed", "unknown") else {}),
+            "smart_trim_forced": data.get("smart_trim_forced") is True,
             "decision_reason": str(data.get("reason") or "")[:200],
             "decision_say": str(data.get("say") or "")[:200],
             # v4.01（用户 m11166 图3）：决策表末列从「触发概率」改叫「触发类型」。
@@ -2571,6 +3054,10 @@ class RequestLog:
             # 概率类再配 trigger_prob 一起显示，@、叫昵称这种没有概率就写来源。
             "decision_source": str(data.get("trigger_reason") or ""),
             "decision_raw": str(data.get("raw") or "")[:4000],
+            "trim_requested": data.get("trim_requested") is True,
+            "trim_signal": data.get("trim_signal") if data.get("trim_requested") is True else None,
+            **({"trim_status": data["trim_status"], "trim_source": "decision"}
+               if data.get("trim_status") else {}),
             "decision_model": str(data.get("model") or ""),
             # 用户 m06215：这一轮决策实际带的思考等级（空串 = 跟随模型自己的设置）。
             "decision_effort": str(data.get("effort") or ""),
@@ -2608,6 +3095,8 @@ class RequestLog:
             # 页面 traceChips / traceHtml / traceRawText 都认这套键。
             "trace": dec_trace,
         }
+        from ..window.observations import groups
+        record["observations"] = groups(record)
         if "chat_comparison" in data:
             record["chat_comparison"] = copy.deepcopy(data["chat_comparison"])
         record.update(self._prefix_of(sid, "decision", msgs, inc, record=record,
@@ -2678,22 +3167,6 @@ class RequestLog:
                 logger.debug("[multi-decision] 取会话决策快照保留份数失败", exc_info=True)
         return self.dec_keep or self.keep
 
-    def trim_keep_for(self, sid: str = "") -> int:
-        """这个会话该留几份裁切快照（v4.78，用户 2026-11-07 第 3 条）。
-
-        裁切快照不动决策、也不调回复，它只是「窗口被裁掉那一下」的存档，属于窗口
-        快照那一类，所以份数线跟窗口日志共用 windows_keep（main.py 传回调进来）。
-        回调没给或取不到就退回实例值；实例值也没给（0）就跟回复快照用同一个数。
-        口径与 keep_for / dec_keep_for 一致：单群覆盖 > 全局默认。
-        """
-        if self._trim_keep_of is not None:
-            try:
-                value = int(self._trim_keep_of(sid) or 0)
-                if value > 0:
-                    return value
-            except Exception:
-                logger.debug("[multi-decision] 取会话裁切快照保留份数失败", exc_info=True)
-        return self.trim_keep or self.keep
 
     def snap_keep_for(self, sid: str = "") -> int:
         """这个会话最多留几份窗口快照（v4.90，用户 m01133 第 2 条）。
@@ -2887,9 +3360,6 @@ class RequestLog:
             slot["newest"] = names[0]
         return slot["map"]
 
-    def _find_name(self, sid: str, event_id: str, scan: int = 300) -> str:
-        """按事件号找文件名（用户 m26664：改走整目录索引，scan 只为兼容旧调用）。"""
-        return str(self._name_index(sid).get(str(event_id or ""), ""))
 
     # 注意：请求记录一律只读。原错误轮那份文件停在 failed 那一刻是**证据**，
     # 不能被后来的重试改写（v3.04 契约 test_original_message_and_request_files_remain_unchanged）。
@@ -2981,6 +3451,40 @@ class RequestLog:
         for key in [k for k in self._names
                     if not (self.dir / _safe_sid(k[0]) / self._names[k]).is_file()]:
             self._names.pop(key, None)
+
+    def clear_session_snapshots(self, sid: str, cutoff: float | None = None) -> tuple[int, int]:
+        """只清本会话的快照。目录名可能碰撞，逐份验证正文归属，绝不整目录删除。"""
+        if not sid or not _safe_sid(sid):
+            raise ValueError("缺少会话编号")
+        folder = self.dir / _safe_sid(sid)
+        if folder.is_symlink() or folder.resolve().parent != self.dir.resolve():
+            raise ValueError("无效的会话目录")
+        removed = skipped = 0
+        if not folder.is_dir():
+            return removed, skipped
+        try:
+            for path in folder.iterdir():
+                if path.suffix != ".json" or path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    item = json.loads(path.read_bytes())
+                    if not isinstance(item, dict) or item.get("sid") != sid:
+                        skipped += 1
+                        continue
+                    if cutoff is not None:
+                        ts = float(item.get("ts") or 0)
+                        if not 0 < ts < cutoff:
+                            continue
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    skipped += 1
+                    continue
+                path.unlink()
+                removed += 1
+        finally:
+            if removed:
+                self._forget_missing_names()
+                self._name_idx.pop(sid, None)
+        return removed, skipped
 
     def clear_all(self, only_reply: bool = False, decisions_only: bool = False,
                   trims_only: bool = False) -> int:
@@ -3224,6 +3728,11 @@ class RequestLog:
 
             "name": path.name,
             "ts": data.get("ts") or 0,
+            # 用户 m53816：子代理流程是记录列表里独立的一条，行上带标记，页面据此
+            # 画成另一种行；摘要只带名字/轮次/状态/步数/结果，完整过程留在它自己的详情里。
+            "kind": ("subagent_flow" if is_subagent_flow_record(data) else ""),
+            "subagent_flow_summary": (_flow_summary(data.get("subagent_flow"))
+                                      if is_subagent_flow_record(data) else None),
             "replied": bool(data.get("replied")),
             "failed": bool(data.get("failed")),
             "outcome": data.get("outcome") or ("failed" if data.get("failed") else "replied" if data.get("replied") else "no_reply"),
@@ -3245,6 +3754,8 @@ class RequestLog:
             # v4.85（用户 m10425 第 8 条）：回复表的「回复内容」列。老快照没有这个
             # 键，给空串，前端显示「—」。
             "reply_text": str(data.get("reply_text") or ""),
+            "reply_state": _reply_choice_state(data.get("trace")),
+            "subagent_spawn": _subagent_spawn_names(data.get("trace")),
             "window_size": data.get("window_size") or 0,
             "window_counted": data.get("window_counted") or 0,
             "window_total": data.get("window_total") or 0,
@@ -3261,6 +3772,10 @@ class RequestLog:
                             else (int(data.get("trim_after_user") or 0)
                                   if (data.get("trim_only") and data.get("trim_after_user"))
                                   else self._user_count_with_incoming(data))),
+            # 用户 m05832 图1：柱子跟快照标题同一个口径，扣掉【中期摘要】注入行。
+            # 新记录写好了这个键；老记录没有，就从它自己的 messages 现数一遍。
+            # 用户 m19791：回复快照的 window_user 已不含摘要，别再减一次。
+            "window_user_chat": _chat_user_of(data),
             # v4.57（用户 m29312）：决策读的是「窗口 + 待发」。列表要能把待发那批
             # 一起报给走势柱，否则这一轮写 14、下一轮并窗后写 20，看着像中间被吞了。
             # 只有决策轮才有「窗口之外」的待发；回复轮的 incoming 已经在窗口里了，
@@ -3283,6 +3798,7 @@ class RequestLog:
             # v3.87（用户 m04715 第 1 条）：裁切快照的前后条数要带给前端，
             # 走势柱的悬停说明要用；trim_only 用来认「这不是一轮请求」。
             "trim_only": bool(data.get("trim_only")),
+            **{key: data[key] for key in ("trim_status", "trim_source") if key in data},
             "trim_before": int(data.get("trim_before") or 0),
             "trim_after": int(data.get("trim_after") or 0),
             # v3.89（用户 m05321 第 1 条）：快照里有多少条是待发（悬停要写出来）
@@ -3338,6 +3854,10 @@ class RequestLog:
             # 要单独开一个「决策记录」页签，所以把结论与用量一并带出去。
             "decision_only": bool(data.get("decision_only")),
             "decision_reply": bool(data.get("decision_reply")),
+            **({"sticker_status": data["sticker_status"],
+                "sticker_detail": str(data.get("sticker_detail") or "")[:500]}
+               if data.get("sticker_status") in ("sent", "failed", "unknown") else {}),
+            "smart_trim_forced": data.get("smart_trim_forced") is True,
             "decision_reason": data.get("decision_reason") or "",
             # v4.11（用户 m17596 第 6 条）：这一轮是不是决策判出来的。前端
             # 触发列靠它把标签换成「决策触发」，原来只写进快照、没带到
@@ -3472,6 +3992,7 @@ class RequestLog:
             "flat": cur_flat,
             "ts": data.get("ts") or 0,
             "outcome": cur_outcome,
+            "flow": is_subagent_flow_record(data),
             # 有没有找到「同类」的上一轮。只找到兜底那一份时，窗口一变深就可能
             # 冒出真正的同类，所以这种行下次要重算。
             "same": prev is not None and prev[1].get("outcome") == cur_outcome,
@@ -3516,8 +4037,13 @@ class RequestLog:
                 except Exception:
                     continue
                 meta = {"flat": _flat_of(data), "ts": data.get("ts") or 0,
-                        "outcome": _outcome_of(data)}
+                        "outcome": _outcome_of(data),
+                        "flow": is_subagent_flow_record(data)}
                 metas[key] = meta
+            # 子代理流程那条记录不是一轮请求：既不当同类，也不当兜底基准，
+            # 否则下一轮的命中预估会拿它的空投影去比，算出 0%（用户 m53816）。
+            if meta.get("flow"):
+                continue
             if fallback is None:
                 fallback = (name, meta)
             if meta.get("outcome") == cur_outcome:
@@ -3642,11 +4168,12 @@ class RequestLog:
             logger.exception("[multi-decision] 读取请求记录失败")
             return None
 
-    def last_snapshot(self, sid: str) -> Optional[dict]:
+    def last_snapshot(self, sid: str, *, skip_trim: bool = False) -> Optional[dict]:
         """最近一轮请求时发给模型的历史快照。
 
-        热重载后窗口状态是空的（只在内存里），但请求记录还在盘上，
-        用它兜底才能让上下文页一打开就有东西看。
+        仅供既有行校对和记录查询，不用于恢复空窗口。
+        skip_trim=True 时跳过裁切快照（trim_only）：裁切记录不是一次请求，
+        实时窗要用最近一次真实请求核对回复组装，不能被它顶替。
         """
         folder = self.dir / _safe_sid(sid)
         try:
@@ -3655,17 +4182,25 @@ class RequestLog:
             return None
         if not files:
             return None
-        try:
-            data = json.loads(files[0].read_text(encoding="utf-8"))
-        except Exception:
-            return None
-        return {
-            "name": files[0].name,
-            "ts": data.get("ts") or 0,
-            "messages": data.get("messages") or [],
-            "window_size": data.get("window_size") or 0,
-            "window_total": data.get("window_total") or 0,
-        }
+        for path in files:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            # 用户 m53816：子代理流程那条记录不是一次请求，不能顶替「最近一轮」——
+            # 它没有 messages，顶上去上下文页一打开就是空的。
+            if is_subagent_flow_record(data):
+                continue
+            if skip_trim and data.get("trim_only") is True:
+                continue
+            return {
+                "name": path.name,
+                "ts": data.get("ts") or 0,
+                "messages": data.get("messages") or [],
+                "window_size": data.get("window_size") or 0,
+                "window_total": data.get("window_total") or 0,
+            }
+        return None
 
     def discard(self, sid: str) -> None:
         for key in list(self._pending):
@@ -3690,6 +4225,26 @@ class RequestLog:
             return (str(sid or ""), "ts:%.3f" % float(ts or 0.0))
         except (TypeError, ValueError):
             return (str(sid or ""), "ts:0.000")
+
+    def write_orphan_failure(self, sid: str, record: dict) -> str:
+        """写一条「这一轮连请求都没发出去」的失败记录（用户 m38360）。
+
+        看门狗超时和「等消息就绪超时」这两条路上，event_id 还是空的：轮一开始
+        就把它清空了（防上一轮的号串进来），要等请求真正发出去才绑定。以前
+        _watchdog_record_failure 见 eid 为空直接 return、flush 又要求先 stage 过，
+        于是这种轮在请求记录、账本、决策记录里全都不存在，页面上看着「什么都没
+        发生」，实际白占了一整轮。这里绕过 stage 直接落一份最小记录：
+        outcome=failed 加 no_request 标记，账本照常算一轮（成功率要算上它）。
+        """
+        sid = str(sid or "")
+        rec = dict(record or {})
+        if not isinstance(rec.get("ts"), (int, float)):
+            rec["ts"] = time.time()
+        rec["sid"] = sid
+        rec["failed"] = True
+        rec["outcome"] = "failed"
+        rec.setdefault("event_id", "")
+        return str(self._save_round(sid, rec, ledger=True) or "")
 
     def _append_ledger(self, sid: str, record: dict) -> None:
         """把这一轮的计数追加进账本。写不进去只记日志：卡片不能因为账本坏掉就报错。"""

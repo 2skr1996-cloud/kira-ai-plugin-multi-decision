@@ -83,9 +83,9 @@
   var FN_PLUGIN = {};
   // 全名 = 插件名 + 功能名。后端给的 label 一般已经带了插件名（"Alife 长期记忆·Z 排序"），
   // 带了就不再重复拼；只给了功能名（或还是本地默认值）时用 FN_PLUGIN 补上插件名。
-  function fnFullName(k){
-    var lab = String(FN_LABELS[k] || FN_SHORT[k] || k);
-    var pn = String(FN_PLUGIN[k] || "");
+  function fnFullName(k, extra){
+    var lab = String(extra ? extra.label : (FN_LABELS[k] || FN_SHORT[k] || k));
+    var pn = String((extra ? extra.plugin_name : FN_PLUGIN[k]) || "");
     if(pn && lab.indexOf(pn) !== 0){ return pn + " " + lab; }
     return lab;
   }
@@ -877,8 +877,8 @@
         ? "<span class='pbl'><i class='pbl-s' style='background:" + BAR_SIMPLE_COLOR + "'></i>合计</span>"
         : FN_KEYS.map(function(k){
             var off = hidKeys.indexOf(k) >= 0;
-            return "<span class='pbl" + (off ? " off" : "") + "' data-fnkey='" + k + "' title='点一下隐藏 / 显示'>" +
-              "<i class='pbl-s' style='background:" + FN_COLORS[k] + "'></i>" + FN_LABELS[k] + "</span>";
+            return "<span class='pbl" + (off ? " off" : "") + "' data-fnkey='" + esc(k) + "' title='点一下隐藏 / 显示'>" +
+              "<i class='pbl-s' style='background:" + FN_COLORS[k] + "'></i>" + esc(FN_LABELS[k]) + "</span>";
           }).join("")) +
       "<span class='pbl-sep'></span>" +
       "<span class='pbl'><i class='pbl-l'></i>花费（右轴）</span>" +
@@ -1174,7 +1174,7 @@
       var pct = sumOut > 0 ? p.value / sumOut * 100 : 0;
       return "<div class='pleg' style='height:" + rowH + "px'>" +
         "<i style='background:" + (p.color || PIE_MODEL_COLORS[i % PIE_MODEL_COLORS.length]) + "'></i>" +
-        "<span class='pleg-n'>" + esc(String(p.name || "")) + "</span>" +
+        "<span class='pleg-n' title='" + esc(p.name) + "'>" + esc(p.name) + "</span>" +
         "<span class='pleg-v'>" + esc(p.valueText) + "</span>" +
         "<span class='pleg-p'>" + pct.toFixed(1) + "%</span></div>";
     }).join("");
@@ -1205,7 +1205,6 @@
   // 快捷区间：今天 / 昨天 / 本周 / 上周 / 本月 / 上月（按真实日历，周一开始）。
   function pricingQuickRange(kind){
     var today = pdToday();
-    var monday = function(d){ return pdAdd(d, -((d.getDay() + 6) % 7)); };
     if(kind === "today") return { start: pdFmt(today), end: pdFmt(today) };
     if(kind === "yesterday"){ var y = pdAdd(today, -1); return { start: pdFmt(y), end: pdFmt(y) }; }
     // 用户 m29973：本周 / 上周 都按「最近 7 天」算，不再取自然周——
@@ -1224,29 +1223,37 @@
   var FN_SHORT = { decision: "决策", jev: "JEV", reply: "回复" };
   // 用户第 ⑦ 条：新加进来的类也要有饼图内圈的名字（左图例超过 4 字会截断，short 尽量给 2-4 字）。
   FN_EXTRA.forEach(function(x){ FN_SHORT[x.key] = x.short || x.label; });
-  // 用户 m12780 第 ⑦ 条：后端 extra_kinds 才是权威清单——探针按真实调用过的插件和模型种类
-  // 生成，插件没装或没调用过就不该多一根空柱子。就地改数组和对象，别整体重新赋值：
-  // FN_KEYS / FN_COLORS / FN_LABELS / FN_SEG / FN_SHORT 都被上面的闭包按引用拿着。
-  function fnSyncExtra(list){
-    if(Object.prototype.toString.call(list) !== "[object Array]"){ return false; }
-    var known = {};
+  // 每张饼都能单选日期，不能让最后返回的区间替其他饼（或柱图）决定有哪些分类。
+  // 只有旧版接口缺少清单时，才回退到已有分类；明确的 [] 表示这段时间没有额外类别。
+  function pricingExtraKinds(list){
+    if(!Array.isArray(list)) return null;
+    var known = Object.create(null), seen = Object.create(null);
     FN_EXTRA.forEach(function(x){ known[x.key] = x; });
     var want = [];
     list.forEach(function(x){
       if(!x || !x.key){ return; }
       var key = String(x.key);
+      if(seen[key] || FN_BASE_KEYS.indexOf(key) >= 0) return;
+      seen[key] = true;
       var old = known[key];
+      var agent = x.subagent ? (String(x.plugin_name || x.label || "").trim() || "未命名子代理") : "";
       want.push({
         key: key,
-        // 用户本轮第 ④ 条：名字先按后端自动命名（extra_kinds 的 label / short，后端已经把
-        // 插件名和「联动的插件单独调整」的 override 合进去了），本地默认值只当兜底；
-        // 颜色是本地样式，老 key 仍然保留本地那份（现有行为不变）。
-        label: String(x.label || (old && old.label) || key),
-        short: String(x.short || (old && old.short) || x.label || key),
+        label: agent || String(x.label || (old && old.label) || key),
+        short: agent || String(x.short || (old && old.short) || x.label || key),
         color: String((old && old.color) || x.color || "#64748b"),
-        plugin_name: String(x.plugin_name || (old && old.plugin_name) || "")
+        plugin_name: agent || String(x.plugin_name || (old && old.plugin_name) || "")
       });
     });
+    return want;
+  }
+
+  // 用户 m12780 第 ⑦ 条：后端 extra_kinds 才是权威清单——探针按真实调用过的插件和模型种类
+  // 生成，插件没装或没调用过就不该多一根空柱子。就地改数组和对象，别整体重新赋值：
+  // FN_KEYS / FN_COLORS / FN_LABELS / FN_SEG / FN_SHORT 都被上面的闭包按引用拿着。
+  function fnSyncExtra(list){
+    var want = pricingExtraKinds(list);
+    if(!want) return false;
     var sig = function(arr){
       return arr.map(function(x){ return x.key + "|" + x.label + "|" + x.short + "|" + x.color + "|" + (x.plugin_name || ""); }).join(",");
     };
@@ -1284,26 +1291,24 @@
     var kinds = d.kinds || {}, parts = d.parts || [], total = d.total || {};
     var money = function(v){ return priceMoneyText(v) + (d.currency ? " " + d.currency : ""); };
     // 用户 m08100：右图例的数值要带单位（元 / 轮），跟饼心一致。
-    var moneyShort = function(v){ return priceMoneyText(v); };
-    // 内圈：三个功能块，颜色沿用柱图那三根柱子，两张图一眼能对上。
+    // 左环：基础类和所选区间里的插件、子代理一类一块，按本图的指标统一计算占比。
     var fnItems = function(metric, fmt){
       var out = [];
-      FN_KEYS.forEach(function(k){
+      function add(k, extra){
         var v = Number((kinds[k] || {})[metric]) || 0;
-        if(v > 0){
-          // 用户本轮第 ② 条：name 仍是短名（右图例和别处都按它显示），
-          // full 是左图例要写的「插件名 + 功能名」，title 是完整名字（插件名兜底）。
-          var base = FN_BASE_KEYS.indexOf(k) >= 0;
-          out.push({
-            name: FN_SHORT[k],
-            full: base ? FN_SHORT[k] : String(FN_LABELS[k] || FN_SHORT[k]),
-            title: fnFullName(k),
-            value: v,
-            valueText: fmt(v),
-            color: FN_COLORS[k]
-          });
-        }
-      });
+        if(v <= 0) return;
+        out.push({
+          name: extra ? extra.short : FN_SHORT[k],
+          full: extra ? extra.label : (FN_BASE_KEYS.indexOf(k) >= 0 ? FN_SHORT[k] : FN_LABELS[k]),
+          title: fnFullName(k, extra),
+          value: v,
+          valueText: fmt(v),
+          color: extra ? extra.color : FN_COLORS[k]
+        });
+      }
+      var extras = pricingExtraKinds(d.extra_kinds);
+      (extras ? FN_BASE_KEYS : FN_KEYS).forEach(function(k){ add(k); });
+      if(extras) extras.forEach(function(x){ add(x.key, x); });
       out.sort(function(a, b){ return b.value - a.value; });
       return out;
     };
@@ -1345,11 +1350,12 @@
     var byCost = totalCost > 0;
     var unsetCount = parts.filter(function(p){
       var t = Number(p.tokens) || ((Number(p.input) || 0) + (Number(p.output) || 0));
-      return !!p.unset && t > 0;
+      return (p.unset || p.has_unpriced) && t > 0;
     }).length;
     var note = "";
-    if(!byCost) note = "还没填单价，先按 token 占比画。";
-    else if(unsetCount) note = "另有 " + unsetCount + " 个模型没填单价，没算进占比。";
+    var unpricedText = unsetCount + " 个模型有未定价用量";
+    if(!byCost) note = (unsetCount ? unpricedText : "花费为 0") + "，先按 token 占比画。";
+    else if(unsetCount) note = "另有 " + unpricedText + "，这部分不计费用。";
     return { inner: fnItems(byCost ? "cost" : "tokens", byCost ? money : fmtBig),
              outer: modelItems(byCost ? "cost" : "tokens", byCost ? money : fmtBig, ""),
              center: byCost ? priceMoneyText(totalCost) : fmtBig(Number(total.tokens) || 0),
@@ -1574,7 +1580,6 @@
     return job.then(function(d){
       if(seq !== pie.seq) return;
       pie.data = (d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" };
-      fnSyncExtra(d && d.extra_kinds);
       pie.tag = tag; pie.at = Date.now(); pie.anim = 1;
       paintPricingPies();
     }).catch(function(e){
@@ -1587,6 +1592,12 @@
 
   function loadPricingPies(force){
     pricingPies.forEach(function(p){ loadPricingPie(p.id, force); });
+  }
+
+  // 图表统计所选日期内所有账期，不跟随单价表切换。
+  function setPricingTrend(data){
+    pricingTrend = data;
+    fnSyncExtra(data && data.extra_kinds);
   }
 
   // 用户本轮第 4 条：设置页改了插件命名以后，价目页的图和图例要按新名字重画——
@@ -1904,6 +1915,7 @@
   function pricingTrendSlice(start, end){
     var c = pricingTrendPad;
     if(!c) return null;
+
     var pts = [];
     (c.points || []).forEach(function(p){
       var k = String((p && (p.key || p.label)) || "");
@@ -1929,8 +1941,7 @@
     if(!d) return false;
     // 用户 m18000：翻页前把上一帧的数据点留一份，重画时用来挑出离开窗口的那几天。
     pricingPrevPoints = (pricingTrend && pricingTrend.points) || null;
-    pricingTrend = d;
-    fnSyncExtra(d.extra_kinds);
+    setPricingTrend(d);
     pricingTrendAt = Date.now();
     pricingTrendRangeLoaded = "window:" + start + ":" + end;
     paintPricingTrend();
@@ -1965,10 +1976,7 @@
   function pricingTrendRefreshPad(padR){
     var padTag = padR.start + ":" + padR.end;
     if(pricingTrendPadLoading && pricingTrendPadLoading.tag === padTag){
-      return pricingTrendPadLoading.p.then(function(){
-        var cur = pricingWinRange();
-        pricingTrendApplyWindow(cur.start, cur.end);
-      });
+      return pricingTrendPadLoading.p;
     }
     var seq = ++pricingTrendSeq;
     var task = get(API + "/pricing/trend?range_key=window&start=" + padR.start + "&end=" + padR.end).then(function(d){
@@ -1978,14 +1986,13 @@
           start: padR.start, end: padR.end, points: d.points || [],
           range: d.range, kinds: d.kinds, extra_kinds: d.extra_kinds,
           unit: d.unit, currency: d.currency, timezone: d.timezone,
-          prev: d.prev, next: d.next, at: Date.now()
+          prev: d.prev, next: d.next, history: d.history, at: Date.now()
         };
       }
       if(pricingTrendApplyWhenIdle() !== "failed") return;
       var cur = pricingWinRange();
       pricingPrevPoints = (pricingTrend && pricingTrend.points) || null;
-      pricingTrend = (d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" };
-      fnSyncExtra(d && d.extra_kinds);
+      setPricingTrend((d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" });
       pricingTrendAt = Date.now();
       pricingTrendRangeLoaded = "window:" + cur.start + ":" + cur.end;
       paintPricingTrend();
@@ -1993,7 +2000,7 @@
       if(seq !== pricingTrendSeq) return;
       if(pricingTrendApplyWhenIdle() !== "failed") return;
       var cur = pricingWinRange();
-      pricingTrend = { points: [], parts: [], total: {}, error: String((e && e.message) || e) };
+      setPricingTrend({ points: [], parts: [], total: {}, error: String((e && e.message) || e) });
       pricingTrendAt = Date.now();
       pricingTrendRangeLoaded = "window:" + cur.start + ":" + cur.end;
       paintPricingTrend();
@@ -2027,6 +2034,8 @@
       return pricingTrendRefreshPad(padR);
     }
     var url = "/pricing/trend?range_key=" + m;
+    clearTimeout(pricingTrendIdleTimer);
+    pricingTrendPadLoading = null;
     var tag = m;
     if(!force && pricingTrend && pricingTrendRangeLoaded === tag && Date.now() - pricingTrendAt < 20000){
       paintPricingTrend();
@@ -2037,14 +2046,13 @@
       if(seq2 !== pricingTrendSeq) return;
       // 用户 m18000：翻页前把上一帧的数据点留一份，重画时用来挑出离开窗口的那几天。
       pricingPrevPoints = (pricingTrend && pricingTrend.points) || null;
-      pricingTrend = (d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" };
-      fnSyncExtra(d && d.extra_kinds);
+      setPricingTrend((d && d.ok) ? d : { points: [], parts: [], total: {}, error: "接口没返回数据" });
       pricingTrendAt = Date.now();
       pricingTrendRangeLoaded = tag;
       paintPricingTrend();
     }).catch(function(e){
       if(seq2 !== pricingTrendSeq) return;
-      pricingTrend = { points: [], parts: [], total: {}, error: String((e && e.message) || e) };
+      setPricingTrend({ points: [], parts: [], total: {}, error: String((e && e.message) || e) });
       pricingTrendAt = Date.now();
       pricingTrendRangeLoaded = tag;
       paintPricingTrend();
@@ -2076,6 +2084,9 @@
         return el && el.type === "checkbox" ? !!el.checked : String(el && el.value || "").trim();
       };
       var a=value("in"), b=value("out"), c=value("cache"), prov=value("provider");
+      // 用户 m14209：按次计价由「高峰价左边」的开关控制；开关关着就不按次算
+      // （关掉时前端已经把单价框清空，这里再兜一层，避免旧 DOM 残留值被当成按次计费）。
+      var pc = value("per_call_on") ? value("per_call") : "";
       var p=pricingPeak();
       ["in","out","cache"].forEach(function(k){ var v=value("peak."+k); p[k]=v === "" ? null : Number(v); });
       p.enabled=value("peak.enabled"); p.weekends=!value("peak.weekends");
@@ -2084,8 +2095,8 @@
       // Keep legacy all-unset ordinary rows out of the persisted table. A peak
       // schedule/override itself is meaningful, including an explicit free 0.
       // 用户 m23442：weekends 的默认值翻过来了（true = 周末按高峰算），所以「没改过」的判据也跟着翻。
-    if(a === "" && b === "" && c === "" && !prov && !p.enabled && p.weekends && !p.periods.length && p.in === null && p.out === null && p.cache === null) return;
-      models[name]={in:a === "" ? 0 : Number(a), out:b === "" ? 0 : Number(b), cache:c === "" ? 0 : Number(c), provider:prov, peak:p};
+    if(a === "" && b === "" && c === "" && pc === "" && !prov && !p.enabled && p.weekends && !p.periods.length && p.in === null && p.out === null && p.cache === null) return;
+      models[name]={in:a === "" ? 0 : Number(a), out:b === "" ? 0 : Number(b), cache:c === "" ? 0 : Number(c), per_call:pc === "" ? 0 : Number(pc), provider:prov, peak:p};
     });
     return models;
   }
@@ -2094,7 +2105,7 @@
     var names=Object.keys(models);
     for(var i=0;i<names.length;i++){
       var m=models[names[i]], p=m.peak;
-      var prices=[m.in,m.out,m.cache,p.in,p.out,p.cache];
+      var prices=[m.in,m.out,m.cache,m.per_call,p.in,p.out,p.cache];
       for(var j=0;j<prices.length;j++){
         if(prices[j] !== null && (!isFinite(prices[j]) || prices[j] < 0)) return "单价必须是非负数；高峰价可留空继承";
       }
@@ -2126,7 +2137,8 @@
     // 原来「动态调整」列标题上的那个开关（切 trigger_mode=adaptive）随整组撤掉，
     // 挪到这一行最前面——不然页面上再没有入口能切到动态模式。
     var h = "<span class='ad-item ad-mode' data-arow='dynamic'><span class='ad-lb'>动态调整</span>" +
-            "<label class='sw2'><input type='checkbox' data-adtrg='1'><span class='tr' data-on='开启' data-off='关闭'></span></label></span>";
+            "<label class='sw2'><input type='checkbox' data-adtrg='1' aria-label='动态调整'" +
+            (ADAPTIVE_PAUSED ? " disabled" : "") + " /><span class='tr' data-on='开启' data-off='关闭'></span></label></span>";
     ADAPTIVE_ROWS.forEach(function(it){
       var f = schemaCache[it.k];
       if(!f) return;
@@ -2147,7 +2159,7 @@
       var wv = (configCache && configCache["adaptive_weekday_window_weeks"] != null) ? configCache["adaptive_weekday_window_weeks"] : 8;
       // v3.74（用户 m00024 第 4-d 条）：「使用星期数据」是另一个功能（按星期分桶统计），
       // 前面加一道竖线跟「每轮调整 / 数据使用」分开。
-    h += "<span class='ad-item ad-sep' data-arow='adaptive_weekday_bucket'" + (fb.hint ? " title='" + esc(fb.hint) + "'" : "") + ">" +
+    h += "<span class='ad-item ad-sep' data-arow='adaptive_weekday_bucket'>" +
            "<span class='ad-lb'>" + esc(nameOf("adaptive_weekday_bucket", fb)) + "</span>" +
            "<span class='ad-ctl" + (onW ? "" : " dimv") + "' data-adwk='1'>" +
              (fw ? fieldControl("adaptive_weekday_window_weeks", fw, wv, "周",
@@ -2155,10 +2167,9 @@
            "</span>" +
            swPill("adaptive_weekday_bucket", onW, "开启", "关闭", fb.hint || "") + "</span>";
     }
-    // v3.84（用户 m04162）：这一行最后加一句实话——现在的动态调整只按固定公式慢慢挪概率，
-    // 收益不高，用户自己也说以后可能整块重做；写在页面上，别让人白花力气调。
-    h += "<span class='ad-warn' title='现在的动态调整只按固定公式慢慢挪概率，收益不高；以后可能整块重做'>" +
-         "⚠ 当前模式收益较低，不建议花精力调整，以后可能会重做</span>";
+    h += "<span class='ad-warn'>" +
+         (ADAPTIVE_PAUSED ? "动态调整已暂停，保留原设置，曲线按手动概率执行" :
+          "⚠ 当前模式收益较低，不建议花精力调整，以后可能会重做") + "</span>";
     return h;
   }
   function paintAdaptiveRow(){
@@ -2174,16 +2185,19 @@
       it.classList.toggle("dimv", !dyn && it.getAttribute("data-arow") !== "dynamic");
     });
     box.classList.toggle("dim", !on);
+    if(ADAPTIVE_PAUSED){
+      box.querySelectorAll("input[data-k]").forEach(function(input){ input.disabled = true; });
+    }
     var sw = box.querySelector("input[data-adtrg]");
     if(sw){
       sw.checked = dyn;
-      sw.disabled = !on;
+      sw.disabled = ADAPTIVE_PAUSED || !on;
     }
   }
-  var bandStatsData = null;
+  var bandStatsData = null, bandStatsSeq = 0, bandStatsAfterSave = null;
   function bandStatOf(b){
     var st = bandStatsData;
-    if(!st || !st.bands || !st.bands.length) return null;
+    if(!st || st.sid !== scopeSid || !st.bands || !st.bands.length) return null;
     var i, x;
     for(i = 0; i < st.bands.length; i++){
       x = st.bands[i];
@@ -2196,9 +2210,16 @@
     }
     return null;
   }
-  function bandShownP(b){
+  function bandShownP(b, dynamic){
+    if(b.rest) return bandRestProb();
+    if(ADAPTIVE_PAUSED) return b.v;
+    if(dynamic == null) dynamic = trgVal() === "adaptive" && bandsActive();
+    if(!dynamic) return b.v;
+    // 近似匹配可以借用历史计数，不能套用另一段或上次设置的调参值。
     var st = bandStatOf(b);
-    var p = st ? Number(st.p) : NaN;
+    if(!st || !st.tuned || st.rest || st.p == null || Number(st.s) !== b.s ||
+       Number(st.e) !== b.e || Number(st.v) !== b.v) return b.v;
+    var p = Number(st.p);
     return isFinite(p) ? Math.round(p) : b.v;
   }
   // 用户 m03323：开了「使用星期数据」之后，动态调整面板要一天一行地看数据。
@@ -2259,16 +2280,22 @@
     });
   }
   function loadBandStats(){
-    var wantWk = !!(configCache && configCache["adaptive_weekday_bucket"]);
+    var seq = ++bandStatsSeq, sid = scopeSid;
+    var wantWk = !ADAPTIVE_PAUSED && !!(configCache && configCache["adaptive_weekday_bucket"]);
     var q = [];
     if(scopeSid) q.push("sid=" + encodeURIComponent(scopeSid));
     if(wantWk) q.push("week=1");
     var url = API + "/band-stats" + (q.length ? ("?" + q.join("&")) : "");
     get(url).then(function(d){
+      if(seq !== bandStatsSeq || sid !== scopeSid) return;
       bandStatsData = (d && d.ok) ? d : null;
       refreshBandBox();
       refreshWeekCells();
-    }).catch(function(){ bandStatsData = null; });
+    }).catch(function(){
+      if(seq !== bandStatsSeq || sid !== scopeSid) return;
+      bandStatsData = null;
+      refreshBandBox();
+    });
   }
   // v3.73（用户 m24640 第 5 条）：曲线模式的休息时段改成「段上的月亮标记」——
   // 不再有开关与起止时间，只剩一个「休息概率」（点了月亮的段按这个概率掷骰）。
@@ -2293,7 +2320,7 @@
            "改完自动保存。</div>" +
            // v3.75（用户本轮第 2 条）：右边一列两个控件——「曲线」下拉（勾哪条画哪条，默认全勾）
            // 摆在「隐藏划分」开关左边，顺序就是用户要的「下拉 → 隐藏划分」。
-           "<div class='bd-curves'>" +
+           "<div class='bd-head-actions'><div class='bd-curves'>" +
              "<button type='button' class='bd-cbtn' id='bd-cur-btn' title='这张图要画哪几条曲线'>曲线 ▾</button>" +
              "<div class='bd-cmenu' id='bd-cur-menu' hidden>" +
                "<label><input type='checkbox' data-cur='u'" + (bandShow.u ? " checked" : "") +
@@ -2303,65 +2330,94 @@
              "</div>" +
            "</div>" +
            "<label class='sw2 bd-hide' title='只留曲线：藏起时间段色块、分界线与月亮'>" +
-             "<span class='ad-lb'>隐藏划分</span>" +
+             "<span class='bd-hide-label'>隐藏划分</span>" +
              "<input type='checkbox' id='bd-hide-seg'><span class='tr' data-on='开启' data-off='关闭'></span></label>" +
-           "</div>" +
-           "<div class='bd-chart' id='bd-chart'></div>" +
-           "<div class='bd-axis' id='bd-axis'></div>" +
+           "</div></div>" +
+           "<div class='bd-scroll' id='bd-scroll'><div id='bd-track'>" +
+             "<div class='bd-chart' id='bd-chart'></div>" +
+             "<div class='bd-axis' id='bd-axis'></div>" +
+           "</div></div>" +
            "<div class='bd-list' id='bd-list'></div>" +
            // v3.71（用户第 7 条）：动态调整那几项平铺在曲线说明下面一行
            "<div class='bd-adaptive' id='bd-adaptive'></div>" +
            "</div>";
   }
-  // 每次改动都写回隐藏 input —— 走既有的自动保存通道（collectSettings 只扫 [data-k]）
+  function bandRestButton(band, idx){
+    var state = band.rest ? "休息开启" : "休息关闭";
+    var label = slotTime(band.s) + "–" + slotTime(band.e) + " " + state;
+    var icon = band.rest
+      ? "<path d='M19.8 14.2A8.7 8.7 0 0 1 9.8 4.2a8.7 8.7 0 1 0 10 10Z' fill='currentColor'/>"
+      : "<circle cx='12' cy='12' r='4'/><path d='M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5'/>";
+    return "<button type='button' class='bd-moon' data-moon='" + idx +
+      "' title='" + label + "' aria-label='" + label + "' aria-pressed='" + !!band.rest + "'>" +
+      "<svg class='bd-moon-icon' aria-hidden='true' viewBox='0 0 24 24' width='16' height='16' " +
+      "fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>" +
+      icon + "</svg><span>" + state + "</span></button>";
+  }
+  function layoutBandRest(chart){
+    // 先还原完整内容，避免缩放回来时量到上一轮隐藏的按钮或胶囊。
+    var buttons = Array.from(chart.querySelectorAll(".bd-seg .bd-moon"));
+    var widths = buttons.map(function(button){ return button.parentElement.getBoundingClientRect().width; });
+    buttons.forEach(function(button, idx){
+      var seg = button.parentElement;
+      button.classList.remove("compact");
+      seg.classList.remove("tiny", "no-tag");
+      seg.classList.toggle("no-times", widths[idx] < 88);
+    });
+    var sizes = buttons.map(function(button){
+      return {full:button.offsetWidth + 8, pill:button.parentElement.querySelector(".bd-tag").offsetWidth + 8};
+    });
+    buttons.forEach(function(button, idx){
+      var width = widths[idx], size = sizes[idx], compact = width < size.full;
+      var tiny = width < 40; // 32px 图标按钮，左右各留 4px
+      button.classList.toggle("compact", compact);
+      button.classList.toggle("below-scale", idx === 0 && !tiny && width < (compact ? 40 : size.full) + 38);
+      button.parentElement.classList.toggle("tiny", tiny);
+      button.parentElement.classList.toggle("no-tag", tiny || width < size.pill);
+    });
+  }
   function spreadBandTags(chart){
     if(!chart) return;
     // 这块图在没切到「聊天决策」时是 display:none，量出来全是 0——等它第一次有宽度
-    // 再错开一次（ResizeObserver 在 0 → 有宽度时正好触发）。
+    // 再量一次（ResizeObserver 在 0 → 有宽度时正好触发）。
     if(!chart._bdRo && typeof ResizeObserver === "function"){
       chart._bdRo = new ResizeObserver(function(){ spreadBandTags(chart); });
       chart._bdRo.observe(chart);
     }
     if(!chart.offsetWidth) return;
-    var tags = [].slice.call(chart.querySelectorAll(".bd-tag"));
-    var dels = [].slice.call(chart.querySelectorAll(".bd-del"));
-    // 先把上一次挪过的位置还原，重复调用不会越挪越下
-    tags.concat(dels).forEach(function(el){
-      if(el.hasAttribute("data-bdtop")) el.style.top = el.getAttribute("data-bdtop");
-    });
-    var placed = [];
-    tags.forEach(function(el){
-      if(!el.hasAttribute("data-bdtop")) el.setAttribute("data-bdtop", el.style.top || "");
-      var idx = el.getAttribute("data-seg");
-      var del = (idx === null) ? null : chart.querySelector(".bd-del[data-del='" + idx + "']");
-      if(del && !del.hasAttribute("data-bdtop")) del.setAttribute("data-bdtop", del.style.top || "");
-      var w = el.offsetWidth || 0, h = el.offsetHeight || 0;
-      if(!w || !h) return;
-      var l = el.offsetLeft - w / 2;
-      var t0 = el.offsetTop, t = t0;
-      var guard = 0;
-      while(guard++ < 8){
-        var hit = false;
-        for(var i = 0; i < placed.length; i++){
-          var p = placed[i];
-          if(l < p.r && p.l < l + w && t < p.b && p.t < t + h){ hit = true; break; }
-        }
-        if(!hit) break;
-        t += h + 4;
-      }
-      if(t !== t0){
-        el.style.top = t + "px";
-        if(del) del.style.top = (del.offsetTop + (t - t0)) + "px";
-      }
-      placed.push({l:l, r:l + w, t:t, b:t + h});
-    });
+    layoutBandRest(chart);
+  }
+  function bandSegmentTools(b, idx, count, yMax, dynTag){
+    var range = slotTime(b.s) + "–" + slotTime(b.e);
+    var state = b.rest ? "休息开启" : "休息关闭";
+    var y = (100 - b.v / yMax * 100).toFixed(1);
+    var color = b.rest ? "#6366f1" : bandTint(idx);
+    var cls = b.rest ? " rest" : (dynTag ? " dyn" : "");
+    var tip = b.rest ? " title='" + esc("休息时段：只按 " + b.v + "% 回，跟段概率无关；点一下改休息概率") + "'" : "";
+    return bandRestButton(b, idx) +
+      "<button type='button' class='bd-edit' data-edit='" + idx + "' aria-haspopup='dialog'" +
+        " aria-label='编辑 " + range + "，" + state + "，概率 " + b.v + "%'></button>" +
+      "<div class='bd-pair' style='--prob-y:" + y + "%'>" +
+        "<button type='button' class='bd-del' data-del='" + idx + "' aria-label='删除 " + range + "'" +
+          (count > 1 ? "" : " disabled") + ">" +
+          "<svg viewBox='0 0 16 16' width='12' height='12' aria-hidden='true'>" +
+          "<path d='M3.2 4.6h9.6M6.4 4.6V3.1h3.2v1.5M4.7 4.6l.55 8.1h5.5l.55-8.1' " +
+          "fill='none' stroke='currentColor' stroke-width='1.3' stroke-linecap='round' " +
+          "stroke-linejoin='round'/></svg></button>" +
+        "<div class='bd-tag" + cls + "' data-seg='" + idx + "'" + tip +
+          " style='color:" + color + ";border-color:" + color + "'>" + (b.rest ? "☾ " : "") + b.v + "%</div>" +
+      "</div>";
   }
   function paintBandChart(){
     var chart = document.getElementById("bd-chart");
     if(!chart || !bandBands) return;
     var axis = document.getElementById("bd-axis");
     var list = document.getElementById("bd-list");
-    var bands = bandBands;
+    var dynTag = (trgVal() === "adaptive") && bandsActive();
+    // 曲线、胶囊和悬停共用当前概率，不能把休息值或调参值写回原始段。
+    var bands = bandBands.map(function(b){
+      return Object.assign({}, b, {v: bandShownP(b, dynTag)});
+    });
     var yMax = bandsYMax(bands);
     // v3.74（用户 m00024 第 4-e 条）：隐藏划分时只留曲线（消息量折线 + 概率阶梯线 + 刻度），
     // 色块 / 分界手柄 / 概率胶囊全部由 .no-seg 藏起来。
@@ -2373,7 +2429,7 @@
     (bandBotSlots || []).forEach(function(n){ if(n > bMax) bMax = n; });
     var sMax = Math.max(1, bandShow.u ? uMax : 1, bandShow.b ? bMax : 1);
     var html = "<div class='bd-grid'>";
-    for(var i = 0; i <= BAND_SLOTS; i += 2){
+    for(var i = 0; i < BAND_SLOTS; i += 2){
       html += "<span style='left:" + (i / BAND_SLOTS * 100) + "%'></span>";
     }
     html += "</div>";
@@ -2382,15 +2438,13 @@
     for(var k = 0; k <= 4; k++){
       var kv = Math.round(sMax * k / 4);
       var ky = 100 - kv * 94 / sMax;
-      if(k > 0) hgHtml += "<span style='top:" + ky.toFixed(2) + "%'></span>";
+      if(kv > 0) hgHtml += "<span style='top:" + ky.toFixed(2) + "%'></span>";
       ysHtml += "<span style='top:" + Math.min(97.5, ky).toFixed(2) + "%'>" + kv + "</span>";
     }
     html += "<div class='bd-hgrid'>" + hgHtml + "</div>";
     if(bandShow.u) html += bandsLineSvg(bandSlots, "bd-line", sMax);
     if(bandShow.b && bandBotSlots) html += bandsLineSvg(bandBotSlots, "bd-line bot", sMax);
-    // v3.69（用户 m21003 第 6/7 条）：段本身就是一个淡色块，里面放三样东西——
-    // 右上角的月亮（休息时段开关，平时藏着，鼠标停上来才出）、
-    // 选中时左右两角的时间、以及叠在上面的概率胶囊（下面那段）。
+    // 每段自带操作区；最短时段不能撑开全天的 48 格。
     bands.forEach(function(b, idx){
       var l = b.s / BAND_SLOTS * 100, wd = (b.e - b.s) / BAND_SLOTS * 100;
       // v3.73（用户 m24640 第 5 条）：休息段在段右上角挂一个月亮（点一下切换）
@@ -2398,8 +2452,7 @@
       html += "<div class='" + cls + "' data-seg='" + idx +
               "' style='left:" + l + "%;width:" + wd + "%'>" +
               "<i class='bd-fill2' style='background:" + bandTint(idx) + "'></i>" +
-              "<button type='button' class='bd-moon' data-moon='" + idx + "' title='" +
-                (b.rest ? "这一段是休息时段，点一下取消" : "把这一段标成休息时段") + "'>☾</button>" +
+              bandSegmentTools(b, idx, bands.length, yMax, dynTag) +
               "<span class='bd-time' style='left:2px'>" + slotTime(b.s) + "</span>" +
               "<span class='bd-time' style='right:2px'>" + slotTime(b.e) + "</span>" +
               "</div>";
@@ -2408,47 +2461,6 @@
     bands.forEach(function(b, idx){
       if(idx > 0) html += "<div class='bd-handle' data-edge='" + idx + "' style='left:" +
                           (b.s / BAND_SLOTS * 100) + "%'></div>";
-    });
-    // v3.71（用户第 6 条）：动态调整开着时，胶囊显示「目前概率」（band-stats 给的 p），
-    // 配置值留在 title 里——「配置 10% → 现在 14%」。
-    var dynTag = (trgVal() === "adaptive") && bandsActive();
-    bands.forEach(function(b, idx){
-      var l = b.s / BAND_SLOTS * 100, wd = (b.e - b.s) / BAND_SLOTS * 100;
-      var ty = 1 - b.v / yMax;
-      var tp = (ty * 252 < 44) ? ("calc(" + (ty * 100).toFixed(1) + "% + 9px)")
-                               : ("calc(" + (ty * 100).toFixed(1) + "% - 30px)");
-      // v4.90（用户 m01875 第 2 条）：概率胶囊头顶挂一个垃圾桶——切多了的段点它删掉
-      // （并进前一段；第一段并进后一段）。只剩一段时禁用，全天至少要有一段。
-      // 胶囊贴到图顶时上面没地方，就挪到胶囊下面。
-      var _pillTop = (ty * 252 < 44) ? (ty * 252 + 9) : (ty * 252 - 30);
-      var _delTop = _pillTop - 21;
-      if(_delTop < 1) _delTop = _pillTop + 22;
-      html += "<button type='button' class='bd-del' data-del='" + idx + "'" +
-              (bands.length > 1 ? "" : " disabled") +
-              " title='" + esc(bands.length > 1 ? "删掉这一段（并进前一段）" : "只剩一段了，删不掉") + "'" +
-              " style='left:clamp(10px," + (l + wd / 2) + "%,calc(100% - 10px));top:" + _delTop.toFixed(1) + "px'>" +
-              "<svg viewBox='0 0 16 16' width='12' height='12' aria-hidden='true'>" +
-              "<path d='M3.2 4.6h9.6M6.4 4.6V3.1h3.2v1.5M4.7 4.6l.55 8.1h5.5l.55-8.1' " +
-              "fill='none' stroke='currentColor' stroke-width='1.3' stroke-linecap='round' " +
-              "stroke-linejoin='round'/></svg></button>";
-      // v3.81（用户 m02645 图3）：休息段那一格写的不是段概率，而是「休息概率」
-      // （band_rest_probability，默认 2%）——休息段只按它回，段概率对它完全不起作用，
-      // 写 10% 只会让人以为点进去改的是段概率。
-      if(b.rest){
-        var rp = bandRestProb();
-        html += "<div class='bd-tag rest' data-seg='" + idx +
-                "' title='" + esc("休息时段：只按 " + rp + "% 回，跟段概率无关；点一下改休息概率") +
-                "' style='left:clamp(26px," + (l + wd / 2) + "%,calc(100% - 26px));top:" + tp +
-                ";color:#6366f1;border-color:rgba(99,102,241,.6)'>☾ " + rp + "%</div>";
-        return;
-      }
-      var shown = dynTag ? bandShownP(b) : b.v;
-      var tip = dynTag ? ("配置 " + b.v + "% → 现在 " + shown + "%（按目标自动调）")
-                       : (b.v + "%：点一下改这一段的触发概率");
-      html += "<div class='bd-tag" + (dynTag ? " dyn" : "") + "' data-seg='" + idx +
-              "' title='" + esc(tip) + "'" +
-              " style='left:clamp(24px," + (l + wd / 2) + "%,calc(100% - 24px));top:" + tp + ";color:" + bandTint(idx) +
-              ";border-color:" + bandTint(idx) + "'>" + shown + "%</div>";
     });
     // v3.70（用户 m21533 第 4 条）：鼠标停在图上时显示的竖虚线（要切开的位置）
     html += "<div class='bd-cut' id='bd-cut' hidden></div>";
@@ -2460,7 +2472,8 @@
     if(axis){
       var ah = "";
       for(var h = 0; h <= 24; h += 3){
-        ah += "<span style='left:" + (h / 24 * 100) + "%'>" + (h < 10 ? "0" : "") + h + ":00</span>";
+        var pos = h === 24 ? "right:0" : "left:" + (h / 24 * 100) + "%";
+        ah += "<span style='" + pos + "'>" + slotTime(h * 2) + "</span>";
       }
       axis.innerHTML = ah;
     }
@@ -2477,12 +2490,13 @@
           "要把色块 / 分界线 / 月亮放回来，把右上角「隐藏划分」关掉。</span></div>";
       }else{
         list.innerHTML = "<div class='bd-helps'>" +
-          "<span class='bd-help'><b>✂</b>贴住格线点一下＝在那儿切开</span>" +
-          "<span class='bd-help'><b>⇔</b>拖分界上的小圆点＝移动分界（拖过头就并段）</span>" +
-          "<span class='bd-help'><b>%</b>点段上的数字＝改这一段概率</span>" +
-          "<span class='bd-help'><b>☾</b>点段右上角的月亮＝这一段是休息时段</span>" +
-          "<span class='bd-help'><b>🗑</b>点概率胶囊头顶的垃圾桶＝删掉这一段（并进前一段）</span>" +
-          "<span class='bd-help'><b>◷</b>鼠标停在段上＝看它的起止时间</span>" +
+          // 用户 m13960 图4：这一行说明精简成一句一件事，去掉重复的「点一下」「这一段」。
+          "<span class='bd-help'><b>✂</b>点格线＝切开</span>" +
+          "<span class='bd-help'><b>⇔</b>拖圆点＝移分界</span>" +
+          "<span class='bd-help'><b>%</b>点数字＝改概率</span>" +
+          "<span class='bd-help'><b>☾</b>点段内按钮＝切休息</span>" +
+          "<span class='bd-help'><b>🗑</b>点胶囊上方垃圾桶＝删这段</span>" +
+          "<span class='bd-help'><b>◷</b>悬停＝看起止</span>" +
           "</div>";
       }
     }

@@ -11,8 +11,9 @@ from pathlib import Path
 _MAX_IDS = 900  # Sid/limit plus ids stay below SQLite's legacy 999-variable limit.
 _MAX_ROWS = 4096
 _MAX_CHAIN_BYTES = 2 * 1024 * 1024
+# 摘要轮只在序列化消息最前面加 [N]；保留行首约束，不去正文或引用里找消息 ID。
 _OWNER_HEAD = re.compile(
-    r'^\s*(?:\[(?:(?:\d{4}-\d{2}-\d{2} )?\d{1,2}:\d{2}(?::\d{2})?'
+    r'^\s*(?:\[[0-9]+\] )?(?:\[(?:(?:\d{4}-\d{2}-\d{2} )?\d{1,2}:\d{2}(?::\d{2})?'
     r'|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2} \d{4} '
     r'\d{1,2}:\d{2}(?::\d{2})? (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun))\]\s*)?'
     r'(?:\[message_id:\s*([^\]\s]+)\]|<msg\b[^>]*\bmessage_id=["\']([^"\']+)["\'])',
@@ -39,18 +40,6 @@ def content_text(content) -> str:
     return ""
 
 
-def _item_text(item, text_of_content=None) -> str:
-    extract = text_of_content or content_text
-    if not isinstance(item, dict):
-        return ""
-    for key in ("text", "content", "raw"):
-        try:
-            text = extract(item.get(key))
-        except Exception:
-            continue
-        if isinstance(text, str) and text:
-            return text
-    return ""
 
 
 def message_id(item, *, text_of_content=None) -> str:
@@ -150,20 +139,53 @@ def read_native_rows(raw_sid: str, message_ids, *, db_path=None, timeout: float 
     return out
 
 
-def _unique_refs(refs) -> list:
-    out = []
-    seen = set()
-    for ref in refs if isinstance(refs, (list, tuple)) else ():
-        if not isinstance(ref, dict):
-            continue
-        key = str(ref.get("url") or ref.get("path") or "")
-        if not key and not ref.get("missing"):
-            continue
-        identity = key or ("missing", str(ref.get("mime") or ""))
-        if identity not in seen:
-            seen.add(identity)
-            out.append(dict(ref))
-    return out
+
+
+def quote_only_media_target(chain) -> str:
+    """Prove images in this native chain belong only to its single outer Reply."""
+    if not isinstance(chain, list) or not chain or len(chain) > _MAX_ROWS:
+        return ""
+    target, children = "", None
+    for part in chain:
+        if not isinstance(part, dict):
+            return ""
+        kind = part.get("type")
+        if kind == "reply":
+            mid = part.get("message_id")
+            if target or not isinstance(mid, (str, int)) or isinstance(mid, bool):
+                return ""
+            target = str(mid).strip()
+            children = part.get("chain")
+            if not target or not isinstance(children, list):
+                return ""
+        elif (not isinstance(kind, str) or kind not in _LEAF_TYPES
+                or any(key in part for key in ("chain", "chains", "children", "message_list"))
+                or (kind == "emoji" and any(part.get(key) for key in ("file", "path", "url")))):
+            return ""  # Direct attachments / Forward / unknown containers stay untouched.
+    if not target:
+        return ""
+    stack = [(children, 0)]
+    images, remaining = False, _MAX_ROWS
+    while stack:
+        parts, depth = stack.pop()
+        if depth > 8 or len(parts) > remaining:
+            return ""
+        remaining -= len(parts)
+        for part in parts:
+            if not isinstance(part, dict):
+                return ""
+            kind = part.get("type")
+            if kind == "reply" and isinstance(part.get("chain"), list):
+                stack.append((part["chain"], depth + 1))
+            elif kind in ("image", "sticker"):
+                path = part.get("file") or part.get("path") or part.get("url")
+                if not isinstance(path, str) or not path.strip():
+                    return ""
+                images = True
+            elif (not isinstance(kind, str) or kind not in _LEAF_TYPES
+                  or any(key in part for key in ("chain", "chains", "children", "message_list"))):
+                return ""
+    return target if images else ""
 
 
 def _merge_slots(*sources):
@@ -428,6 +450,7 @@ _OWNER_NICK = r"(?:\[user_nickname:[^\r\n]*?\]\s*)?"
 # 剥掉（和 window/manager.py 的 _VIEW_HINT_RE 同一口径，那边不能反向依赖本模块）。
 _VIEW_HINT_RE = re.compile(
     r"（这条转发还有 \d+ 张图没发(?:，需要看就调用 view_forward)?）"
+    r"|（这组连发图片还有 \d+ 张没发(?:，需要看就调用 view_images)?）"
     r"|（另有 \d+ 张动图按设置没有发给模型）"
     r"|（引用的那条已经不在窗口里(?:，需要看就调用 view_quote)?）"
     r"|（引用的那条是转发(?:，需要看就调用 view_forward)?）"
@@ -587,9 +610,40 @@ def _forward_cache_display(original, mid, raw_sid, chain, public_media, display_
     return (canonical, ready) if ready is not None else None
 
 
+_BURST_HIDDEN_RE = re.compile(r"这组连发图片还有\s*(\d+)\s*张没发")
+
+
+def _burst_hidden_count(text) -> int:
+    match = _BURST_HIDDEN_RE.search(str(text or ""))
+    return int(match.group(1)) if match else 0
+
+
+def _native_unavailable_count(chain) -> int:
+    """宿主消息库 chain 里源站就没下载下来的图（file_type=unavailable）。"""
+    items = chain
+    if isinstance(items, (str, bytes, bytearray)):
+        try:
+            items = json.loads(items)
+        except Exception:
+            return 0
+    if not isinstance(items, list):
+        return 0
+    count = 0
+    for el in items:
+        if not isinstance(el, dict):
+            continue
+        if str(el.get("type") or "") not in ("image", "sticker", "emoji"):
+            continue
+        if (str(el.get("file_type") or "") == "unavailable"
+                or (not str(el.get("file") or "").strip()
+                    and not str(el.get("url") or "").strip())):
+            count += 1
+    return count
+
+
 def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_of_content=None,
                   forward_media_for_mid=None, forward_proof_items=None, forward_display_proof_for_mid=None,
-                  original_media_for_mid=None, media_by_digest=None) -> list:
+                  original_media_for_mid=None, media_by_digest=None, burst_media_for_mid=None) -> list:
     """Copy API items and add display only; aggregate media/raw/text stay untouched.
 
     public_media is the injected (path, mime, raw_sid) callback. Unknown aggregate
@@ -611,6 +665,7 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
             continue
         mid = message_id(item, text_of_content=text_of_content)
         row = native_rows.get(mid) if isinstance(native_rows, dict) else None
+        _unavail = _native_unavailable_count(row.get("chain")) if isinstance(row, dict) else 0
         extract = text_of_content or content_text
         texts = []
         for key in ("text", "content", "raw"):
@@ -802,6 +857,32 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
             _own_n = len(display.get("own_media") or [])
             if _ready_orig and (not _own_n or (_now and len(_ready_orig) == _own_n)):
                 display["orig_media"] = _ready_orig
+        # 连发折叠：记录只存发给模型的几张，美化档要能看到被折叠的图。按 message_id
+        # 从消息库取回全部原图，张数必须正好等于「现有张数 + 提示的未发张数」才采用。
+        _whole = " ".join(texts)
+        try:
+            _raw_orig = extract(item.get("raw_original"))
+        except Exception:
+            _raw_orig = ""
+        if isinstance(_raw_orig, str) and _raw_orig:
+            _whole = _whole + "\n" + _raw_orig
+        _hidden_n = _burst_hidden_count(_whole)
+        if _hidden_n > 0 and mid and callable(burst_media_for_mid):
+            # 张数按模型侧那份（item.media / 正文里的图引用）核对，不用 native 全量。
+            _model_refs = [ref for ref in item.get("media") or [] if isinstance(ref, dict)]
+            if not _model_refs:
+                _model_refs = [ref for ref in _content_refs(item) or [] if isinstance(ref, dict)]
+            _own_n = len(_model_refs)
+            try:
+                _all = burst_media_for_mid(mid) or []
+            except Exception:
+                _all = []
+            _all_ready = [_public_ref(ref, raw_sid, public_media)
+                          for ref in _all if isinstance(ref, dict)]
+            _all_ready = [ref for ref in _all_ready
+                          if (ref.get("path") or ref.get("url")) and not ref.get("missing")]
+            if _own_n and len(_all_ready) == _own_n + _hidden_n:
+                display["orig_media"] = _all_ready
         # 用户 m21787 图1/图2：框架把被引用那条消息的图也挂到引用它的消息上，页面分不清
         # 归属——引用块只剩「图片」占位，外层多出一排「归属未确认的附件」。按被引用消息的
         # message_id 回索引取它自己的图，挂到 direct_reply.media 上，并从外层未确认里剔掉。
@@ -843,6 +924,22 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
                     for ref in display.get("unassigned_media") or []):
                 display.update(own_media_known=True, own_media=_lost,
                                unassigned_media=[], source="own_media_lost")
+        if _unavail > 0:
+            # 源站就没下载下来的图不是「已清理」：按宿主 chain 的 unavailable 标记出来。
+            def _mark_unavailable(refs):
+                left = _unavail
+                marked = []
+                for ref in refs or []:
+                    if (isinstance(ref, dict) and ref.get("missing")
+                            and not (ref.get("path") or ref.get("url")) and left > 0):
+                        ref = dict(ref, missing_kind="unavailable")
+                        left -= 1
+                    marked.append(ref)
+                return marked
+            if display.get("source") == "own_media_lost" and display.get("own_media"):
+                display["own_media"] = _mark_unavailable(display.get("own_media"))
+            elif display.get("own_media_lost"):
+                display["own_media_lost"] = _mark_unavailable(display.get("own_media_lost"))
         display.pop("own_media_lost", None)
         projected = dict(item)
         projected["display"] = display

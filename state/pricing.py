@@ -7,9 +7,8 @@
 v3.38 起每个模型多一个「缓存命中价」cache：命中缓存的输入 token 比普通输入便宜，
 只填 in/out 时命中部分照样按输入价算（不偷偷少算钱）。用户 m03616 第 2 条。
 
-v3.44（用户本轮第 3 条）起价目页每行左侧有删除按钮：删掉的模型记进 hidden，
-单价一起清掉——这样它既不会在价目页重新冒出来（哪怕最近 24 小时还在用），
-也不会被 summarize 拿去算钱或列进「未定价」。
+Deletion clears the rates and hides old usage until a later billable call.
+Keep its timestamp after reappearance to prevent implicit cross-channel pricing.
 """
 
 from __future__ import annotations
@@ -23,6 +22,12 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+try:
+    from core.plugin import logger
+except ImportError:  # Standalone pricing tools run without the host.
+    import logging
+    logger = logging.getLogger(__name__)
 
 # 账本行走的是哪条决策链（JEV 还是普通决策）判定在 tracer 里，这里只借用，不自己造一份。
 # 老账本行没写 mode，得按 custom:<模型> 认回 JEV，所以价目表也要用同一套口径。
@@ -46,6 +51,7 @@ _UNKNOWN_NAMES = {"", "unknown", "未记录", "未记录模型"}
 DEFAULT_FILE = "pricing.json"
 PRICE_UNIT = "元 / 百万 token"
 _CURRENCY = "元"
+_AUTO_PRICE = object()
 
 
 def _as_price(value: Any) -> float:
@@ -67,6 +73,14 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+def _timestamp(value: Any) -> float:
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return stamp if not isinstance(value, bool) and math.isfinite(stamp) and stamp > 0 else 0.0
+
+
 def _clean_hidden(value: Any) -> List[str]:
     """hidden 只收模型名：去空白、去空串、去重保序；脏数据当没有。"""
     out: List[str] = []
@@ -76,6 +90,26 @@ def _clean_hidden(value: Any) -> List[str]:
             if name and name not in out:
                 out.append(name)
     return out
+
+
+def _checked_periods(rows: Any) -> List[dict]:
+    """Reject corrupt boundaries rather than silently repricing their usage."""
+    if not isinstance(rows, list):
+        raise ValueError("invalid pricing periods")
+    periods = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid pricing period")
+        model, aliases = row.get("model"), row.get("aliases")
+        until = _timestamp(row.get("until"))
+        if (not until or not isinstance(model, str) or not model.strip()
+                or not isinstance(aliases, list) or model not in aliases
+                or any(not isinstance(a, str) or not a.strip() for a in aliases)
+                or "price" not in row or not isinstance(row["price"], (dict, type(None)))
+                or not isinstance(row.get("estimated_boundary", False), bool)):
+            raise ValueError("invalid pricing period")
+        periods.append({**row, "until": until})
+    return sorted(periods, key=lambda row: row["until"])
 
 
 def _clean_peak(value: Any) -> dict:
@@ -162,11 +196,13 @@ def _event_period(peak: dict, timestamp: Any) -> tuple:
 class Pricing:
     """价目表落盘在插件数据目录的 pricing.json。
 
-    结构：{"models": {"模型名": {"in": 输入单价, "out": 输出单价, "cache": 缓存命中单价}},
-          "hidden": ["删掉的模型名", ...], "updated": 时间戳}
+    结构：{"models": {"模型名": {"in": 输入单价, "out": 输出单价, "cache": 缓存命中单价,
+                               "per_call": 按次单价（元 / 次，0 = 关）}},
+          "hidden": ["删掉的模型名", ...], "deleted_at": {"model": timestamp}, "updated": 时间戳}
     单价单位统一「元 / 百万 token」：各家官网刊例都是这个口径，用户抄数最省事。
     cache 为 0（旧文件没有这个字段时也当 0）表示「没填缓存价」，命中部分按输入价算。
-    hidden 里的模型等于「用户从价目页删掉了」：单价比清掉，页面与统计都不再出现。
+    Only hidden keys are suppressed. A cleared key needs an explicit new price.
+    Periods are independent snapshots; entering a new price never removes them.
     """
 
     def __init__(self, data_dir: Any, filename: str = DEFAULT_FILE):
@@ -175,6 +211,11 @@ class Pricing:
         self._cache: Optional[Dict[str, dict]] = None
         # hidden 与 models 一起缓存在内存里，落盘时两份一起写
         self._hidden_cache: Optional[List[str]] = None
+        self._deleted_at: Dict[str, float] = {}
+        self._periods: List[dict] = []
+        self._legacy_bytes = None
+        self._original = {}
+        self._read_failed = False
 
     # ------------------------------------------------------------ 读写
 
@@ -187,12 +228,42 @@ class Pricing:
         hidden: List[str] = []
         try:
             if self.path.is_file():
-                raw = json.loads(self.path.read_text(encoding="utf-8")) or {}
-                if isinstance(raw, dict):
-                    hidden = _clean_hidden(raw.get("hidden"))
-                    src = raw.get("models")
-                else:
-                    src = None
+                original = self.path.read_bytes()
+                raw = json.loads(original.decode("utf-8-sig"))
+                if not isinstance(raw, dict) or not isinstance(raw.get("models", {}), dict):
+                    raise ValueError("invalid pricing table")
+                if not isinstance(raw.get("hidden", []), list) or not isinstance(raw.get("deleted_at", {}), dict):
+                    raise ValueError("invalid deletion history")
+                self._original = raw
+                if "deleted_at" not in raw or "periods" not in raw:
+                    self._legacy_bytes = original
+                hidden = _clean_hidden(raw.get("hidden"))
+                # Older versions knew only the last whole-table write, rounded to seconds.
+                # Use mtime for subsecond precision only if it matches that second.
+                updated = _timestamp(raw.get("updated"))
+                mtime = self.path.stat().st_mtime
+                if not updated or int(mtime) == updated:
+                    updated = mtime
+                self._deleted_at = {k: _timestamp(v) for k, v in raw.get("deleted_at", {}).items()}
+                estimated = set()
+                for key in hidden:
+                    if not self._deleted_at.get(key):
+                        estimated.add(key)
+                        self._deleted_at[key] = _timestamp(updated)
+                history = raw.get("periods")
+                if "periods" not in raw:
+                    # Only the last surviving cutoff is recoverable. Never attach
+                    # an old client's stale or newly entered rate to legacy usage.
+                    history = []
+                    for key, until in self._deleted_at.items():
+                        if not key.strip() or not until:
+                            continue
+                        row = {"model": key, "until": until, "price": None, "aliases": [key]}
+                        if key in estimated:
+                            row["estimated_boundary"] = True
+                        history.append(row)
+                self._periods = _checked_periods(history)
+                src = raw.get("models")
                 if isinstance(src, dict):
                     for name, item in src.items():
                         key = str(name or "").strip()
@@ -204,6 +275,11 @@ class Pricing:
                             # 旧价目文件没有 cache 字段：当 0，等于「没填缓存价」
                             "cache": _as_price(item.get("cache")),
                         }
+                        # 用户 m13945：按次计价（元 / 次）。0 = 关，不落这个键——
+                        # 旧价目行的形状（in/out/cache 三价）保持原样，老客户端存回来也不变。
+                        _call = _as_price(item.get("per_call"))
+                        if _call > 0:
+                            models[key]["per_call"] = _call
                         # 用户 m20332：框架不回报 provider 的模型（gemini-3.8-flash-high
                         # 之类）渠道一直是空的，价目表里手填一个覆盖值，优先于账本和配置。
                         _prov = str(item.get("provider") or "").strip()[:60]
@@ -215,6 +291,10 @@ class Pricing:
                             except ValueError:
                                 pass  # 旧文件中损坏的扩展不抹掉其他模型和普通三价
         except Exception:
+            logger.warning("[multi-decision] 价目读取失败，已保护原文件", exc_info=True)
+            self._read_failed = True
+            self._deleted_at = {}
+            self._periods = []
             models = {}
             hidden = []
         self._cache = models
@@ -225,23 +305,54 @@ class Pricing:
         """老名字，等同于 _read（保留给旧调用方）。"""
         return self._read()
 
-    def _write(self, models: Dict[str, dict], hidden: List[str]) -> None:
+    def _write(self, models: Dict[str, dict], hidden: List[str], deleted_at: Dict[str, float],
+               *, archive: Optional[dict] = None) -> None:
         """原子替换成功后才发布缓存；失败必须通知调用方，不能假报已保存。"""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         try:
-            tmp.write_text(json.dumps(
-                {"models": models, "hidden": list(hidden), "updated": int(time.time())},
-                ensure_ascii=False, indent=1), encoding="utf-8")
+            if self._read_failed:
+                raise ValueError("价目文件读取失败，未覆盖原文件")
+            periods = self._periods if archive is None else _checked_periods([*self._periods, archive])
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self._legacy_bytes is not None:
+                if self.path.read_bytes() != self._legacy_bytes:
+                    raise ValueError("价目文件在迁移前已变更，未覆盖原文件")
+                suffix = ".before-periods.bak" if "deleted_at" in self._original else ".before-deleted-at.bak"
+                backup = self.path.with_name(self.path.name + suffix)
+                if not backup.exists():
+                    with backup.open("xb") as dst:
+                        dst.write(self._legacy_bytes)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                if backup.read_bytes() != self._legacy_bytes or self.path.read_bytes() != self._legacy_bytes:
+                    raise ValueError("价目迁移备份与原文件不匹配，未覆盖原文件")
+            # Visibility-only writes must not normalize away unrelated price extensions.
+            previous = self._original.get("models", {})
+            stored = {k: previous[k] if k in previous and self._cache.get(k) == v else v
+                      for k, v in models.items()}
+            payload = {**self._original, "models": stored, "hidden": list(hidden),
+                       "deleted_at": deleted_at, "periods": periods, "updated": int(time.time())}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
             os.replace(tmp, self.path)
         except Exception:
+            logger.warning("[multi-decision] 价目保存或迁移失败，未覆盖原文件", exc_info=True)
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
+        self._original = payload
         self._cache = copy.deepcopy(models)
         self._hidden_cache = list(hidden)
+        self._deleted_at = dict(deleted_at)
+        self._periods = periods
+        self._legacy_bytes = None
+
+    def periods(self) -> List[dict]:
+        """Closed periods in ascending order; until is inclusive, None means unpriced."""
+        with self._lock:
+            self._read()
+            return copy.deepcopy(self._periods)
 
     def hidden(self) -> List[str]:
         """价目页删掉的模型名（按删除先后），返回副本。"""
@@ -259,10 +370,62 @@ class Pricing:
             gone = set(self._hidden_cache or [])
             return {k: copy.deepcopy(v) for k, v in models.items() if k not in gone}
 
-    def hide(self, name: Any) -> List[str]:
+    def cleared(self) -> set:
+        """Deleted rates must not be re-seeded from a different provider."""
+        with self._lock:
+            self._read()
+            return set(self._deleted_at)
+
+    def reveal_used(self, stats: dict, aliases: dict, children=()) -> None:
+        """Unhide once, on dated usage. Never infer calls from bucket bounds or totals."""
+        with self._lock:
+            models = self._read()
+            hidden = self._hidden_cache or []
+            if not hidden:
+                return
+            now = time.time()
+            # Multiple legacy keys may represent one deleted row. Use its newest cutoff.
+            waiting = set(hidden)
+            cutoffs = {}
+            for key in hidden:
+                rep = aliases.get(key, key)
+                if rep in waiting:
+                    cutoffs[rep] = max(self._deleted_at[key], cutoffs.get(rep, 0.0))
+            revived = set()
+
+            def is_new(key, event):
+                if key not in cutoffs or not isinstance(event, dict):
+                    return False
+                stamp = _timestamp(event.get("started_at", event.get("ts")))
+                return (cutoffs[key] < stamp <= now and
+                        (_as_int(event.get("input")) > 0 or _as_int(event.get("output")) > 0))
+
+            for name, bucket in stats.items():
+                rep = aliases.get(name, name)
+                if rep not in cutoffs or not isinstance(bucket, dict):
+                    continue
+                if any(is_new(rep, event) for event in bucket.get("usage") or ()):
+                    revived.add(rep)
+            for event in children:
+                rep = aliases.get(event["model"], event["model"])
+                if is_new(rep, event):
+                    revived.add(rep)
+            if not revived:
+                return
+            # A stale whole-table save from an older client may have carried deleted prices.
+            revived = {k for k in hidden if aliases.get(k, k) in revived}
+            keep = {k: v for k, v in models.items() if k not in revived}
+            try:
+                self._write(keep, [k for k in hidden if k not in revived], self._deleted_at)
+            except (OSError, ValueError):
+                # _write warned and kept the original caches; retry on the next view.
+                return
+
+    def hide(self, name: Any, aliases=(), *, price=_AUTO_PRICE) -> List[str]:
         """删掉一个模型的价目：单价清空、模型名记进 hidden。返回最新的 hidden 列表。
 
         只删价目页那一条，不动历史轨迹——已经花掉的钱还是已经花掉了。
+        Pass the effective merged price if known, or explicit None for an unpriced row.
         """
         key = str(name or "").strip()[:120]
         with self._lock:
@@ -270,10 +433,19 @@ class Pricing:
             hidden = list(self._hidden_cache or [])
             if not key:
                 return hidden
+            if isinstance(aliases, str):
+                aliases = (aliases,)
+            group = _clean_hidden([key, *aliases])
+            if price is _AUTO_PRICE:
+                price = next((models[k] for k in group if k in models and k not in hidden), None)
             if key not in hidden:
                 hidden.append(key)
-            models.pop(key, None)
-            self._write(models, hidden)
+            for item in group:
+                models.pop(item, None)
+            deleted_at = dict(self._deleted_at)
+            deleted_at[key] = time.time()
+            archive = {"model": key, "until": deleted_at[key], "aliases": group, "price": copy.deepcopy(price)}
+            self._write(models, hidden, deleted_at, archive=archive)
             return list(hidden)
 
     def save(self, models: Any) -> Dict[str, dict]:
@@ -281,6 +453,8 @@ class Pricing:
         clean: Dict[str, dict] = {}
         provided = set()
         provided_prov = set()
+        # 用户 m13945：按次价跟渠道一样，旧客户端不传这个键时按旧值补回，不能被保存抹掉。
+        provided_call = set()
         if isinstance(models, dict):
             for name, item in models.items():
                 key = str(name or "").strip()[:120]
@@ -290,6 +464,11 @@ class Pricing:
                 clean[key] = {"in": _as_price(row.get("in")),
                               "out": _as_price(row.get("out")),
                               "cache": _as_price(row.get("cache"))}
+                # 用户 m13945：按次价只在填了（> 0）时落盘，0 = 关；
+                # 这样没填按次价的模型行还是 in/out/cache 三价原样。
+                _call = _as_price(row.get("per_call"))
+                if _call > 0:
+                    clean[key]["per_call"] = _call
                 # 用户 m20332：手填的渠道跟着价目一起存；旧客户端不传这个键时
                 # 下面按 previous 补回旧值，不能因为一次保存就把渠道抹掉。
                 if "provider" in row:
@@ -297,6 +476,8 @@ class Pricing:
                     _prov = str(row.get("provider") or "").strip()[:60]
                     if _prov:
                         clean[key]["provider"] = _prov
+                if "per_call" in row:
+                    provided_call.add(key)
                 if "peak" in row:
                     provided.add(key)
                     if row["peak"] is not None:
@@ -308,6 +489,10 @@ class Pricing:
                     old_prov = previous.get(key, {}).get("provider")
                     if old_prov:
                         clean[key]["provider"] = old_prov
+                if key not in provided_call:
+                    old_call = previous.get(key, {}).get("per_call")
+                    if old_call:
+                        clean[key]["per_call"] = old_call
                 old_peak = previous.get(key, {}).get("peak")
                 if key not in provided and old_peak is not None:
                     clean[key]["peak"] = copy.deepcopy(old_peak)
@@ -321,7 +506,10 @@ class Pricing:
                     peak["periods"] = first + copy.deepcopy(remaining)
                     clean[key]["peak"] = _clean_peak(peak)
             hidden = list(self._hidden_cache or [])
-            self._write(clean, hidden)
+            for key in hidden:
+                clean.pop(key, None)
+            deleted_at = {k: v for k, v in self._deleted_at.items() if k not in clean}
+            self._write(clean, hidden, deleted_at)
             return copy.deepcopy(clean)
 
     # ------------------------------------------------------------ 算钱
@@ -360,6 +548,7 @@ class Pricing:
         # 用户 m19461 图7：命中率与花费要按插件分开记——(模型, 插件) 一份，前端在
         # 「缓存命中率」「费用」两列各写一行；我们自己的那部分用总数减掉插件部分。
         by_plugin: Dict[tuple, Dict[str, Any]] = {}
+        child_total, child_calls, child_priced = 0.0, 0, False
         # v4.68（用户 m02472）：花费卡片要把「回复 / 决策」分开显示，逐事件按 kind 再记一份。
         by_kind: Dict[str, Dict[str, Any]] = {}
 
@@ -385,6 +574,8 @@ class Pricing:
             pin = float(price.get("in") or 0)
             pout = float(price.get("out") or 0)
             pcache = float(price.get("cache") or 0)
+            # 用户 m13945：按次单价（元 / 次）。填了就不再看 token，整条按次数算。
+            pcall = float(price.get("per_call") or 0)
             peak = price.get("peak") or {}
             usage = bucket.get("usage")
             events = usage if isinstance(usage, list) else [dict(bucket, timestamp_source="legacy_round")]
@@ -408,8 +599,9 @@ class Pricing:
                 unknown_time = unknown_time or missing_time
                 # 用户 m03716：峰价没启用时，事件时间只影响能不能判断时段，
                 # 不影响单价；历史事件时间不精确不能把整行标成近似。
-                approximate = approximate or (bool(peak.get("enabled")) and (
-                    missing_time or event.get("timestamp_source") != "request_start"))
+                event_approximate = bool(peak.get("enabled")) and (
+                    missing_time or event.get("timestamp_source") != "request_start")
+                approximate = approximate or event_approximate
                 rate_in, rate_out = pin, pout
                 rate_cache = pcache if pcache > 0 else pin
                 if is_peak:
@@ -429,7 +621,8 @@ class Pricing:
                     rate_out = float(fb_price.get("out") or 0)
                     rate_cache = float(fb_price.get("cache") or 0) or rate_in
                     fb_used = True
-                cost = ((a - c) * rate_in + c * rate_cache + b * rate_out) / 1000000.0
+                cost = (pcall if pcall > 0 else
+                        ((a - c) * rate_in + c * rate_cache + b * rate_out) / 1000000.0)
                 _pl = str(event.get("plugin") or "").strip()
                 if _pl:
                     _pk = (str(name), _pl)
@@ -439,15 +632,20 @@ class Pricing:
                             "model": str(name), "plugin_id": _pl, "cost": 0.0,
                             "input": 0, "output": 0, "cached": 0, "calls": 0,
                             "unset": bool(is_unset), "approximate": False}
+                    if event.get("subagent"):
+                        _pb["subagent"] = True
+                        child_total += cost
+                        child_calls += 1
+                        child_priced = child_priced or not is_unset
                     _pb["cost"] += cost
                     _pb["input"] += a
                     _pb["output"] += b
                     _pb["cached"] += c
                     _pb["calls"] += 1
-                    _pb["approximate"] = bool(_pb["approximate"]) or approximate
+                    _pb["approximate"] = bool(_pb["approximate"]) or event_approximate
                 kb = _kind_bucket(str(event.get("kind") or "reply"))
                 kb["priced"] = bool(kb.get("priced")) or not is_unset or bool(fb_price)
-                if fb_price:
+                if fb_price or (event.get("subagent") and event_approximate):
                     kb["estimated"] = True
                 kb["cost"] += cost
                 kb["input"] += a
@@ -470,7 +668,8 @@ class Pricing:
                     peak_cost += cost
                 else:
                     normal_cost += cost
-            if not (inp or outp):
+            # 按次计价的模型可能一次 token 都没记（纯次数计费），不能因为没 token 就跳过。
+            if not (inp or outp or pcall):
                 continue
             cost = normal_cost + peak_cost
             total += cost
@@ -493,7 +692,8 @@ class Pricing:
                          "cost": round(v["cost"], 4), "input": v["input"],
                          "output": v["output"], "cached": v["cached"],
                          "calls": v["calls"], "unset": bool(v["unset"]),
-                         "approximate": bool(v["approximate"])}
+                         "approximate": bool(v["approximate"]),
+                         **({"subagent": True} if v.get("subagent") else {})}
                         for v in by_plugin.values()]
         plugin_parts.sort(key=lambda x: (-x["cost"], x["model"], x["plugin_id"]))
         kinds_out = {k: {"total": round(v["cost"], 4), "input": v["input"], "output": v["output"],
@@ -507,8 +707,8 @@ class Pricing:
         return {"total": round(total, 4), "currency": _CURRENCY, "unit": PRICE_UNIT,
                 "priced": any(p["priced"] for p in parts), "parts": parts,
                 "plugin_parts": plugin_parts,
+                "subagent": {"total": round(child_total, 4), "calls": child_calls, "priced": child_priced},
                 "by_kind": kinds_out, "by_mode": modes_out,
                 "unpriced": [], "unset": unset, "normal_cost": round(normal_total, 4),
                 "peak_cost": round(peak_total, 4), "approximate": bool(any_approximate),
                 "unknown_time": bool(any_unknown)}
-

@@ -9,6 +9,8 @@
       var t = f.type || "string";
       var node = document.querySelector("#settings [data-k='" + k.replace(/'/g, "\\'") + "']");
       if(!node) return;
+      // 暂停期间不把禁用控件的格式化值写回；下方会从 configCache 补回原值。
+      if(node.disabled && node.closest && node.closest("#bd-adaptive")) return;
       // 单群模式下输入框空着 = 跟随全局。这里必须显式提交 null：直接 return 的话
       // 后端 merge=1 会把旧覆盖并回来，清空某项永远清不掉，界面还提示「已保存」
       // （审查 bug）。null 在后端表示「把这个覆盖项删掉」。
@@ -20,6 +22,9 @@
         var dnv = String(node.value == null ? "" : node.value).trim();
         if(dnv === String(dmDefaultsCache[k])) return;
       }
+      // 模型位置与等级的空串是明确的“清空”，不能转成 null 重新继承全局备用。
+      if(node.getAttribute("data-mc-slot") === "1"){ out[k] = node.value; return; }
+      if(/^(decision|reply|jev)_rotation_count$/.test(k)){ out[k] = mcCount(node.value); return; }
       if(scopeSid && t !== "switch" && t !== "bool" && t !== "boolean" &&
          (node.value == null || String(node.value).trim() === "")){ out[k] = null; return; }
       if(t === "switch" || t === "boolean" || t === "bool") out[k] = !!node.checked;
@@ -282,6 +287,13 @@
   }
   function settingsScopeChanged(){
     saveScopeVersion += 1;
+    if(typeof mcScopeChanged === "function") mcScopeChanged();
+    // A hidden blacklist tab must reload for the new scope too.
+    ++ublkRequest;
+    ublkCache = null;
+    delete pageDataDone.blacklist;
+    closeBlkForm(document.getElementById("ublk-form"));
+    ublkPaint();
     saveAgain = false;
     if(saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
   }
@@ -411,33 +423,62 @@
     var add = inp.parentNode && inp.parentNode.querySelector(".chip-add");
     if(add) add.hidden = false;
   }
-  function ublkPost(qs){
-    // qs 可能以 ? 开头（老调用点），统一改成 & 拼在 sid 后面，别拼出第二个问号
-    var tail = String(qs || "").replace(/^\?/, "");
-    var url = API + "/user-blacklist?sid=" + encodeURIComponent(scopeSid || "") + (tail ? "&" + tail : "");
-    return fetch(url, { method: "POST", credentials: "same-origin" })
-      .then(function(r){ return r.json(); })
-      .then(function(d){
-        if(d && d.ok){
-          ublkCache = { items: Array.isArray(d.items) ? d.items : [],
-                        unblock_items: Array.isArray(d.unblock_items) ? d.unblock_items : [] };
-          ublkPaint();
-        }
-        return d;
-      });
+  function ublkBusy(busy){
+    ublkSaving = busy;
+    var editor = document.getElementById("ublk-editor");
+    if(!editor) return;
+    editor.disabled = busy;
+    editor.setAttribute("aria-busy", String(busy));
+  }
+  async function ublkPost(action, uid, name, mode, landing){
+    if(ublkSaving || !ublkCache || !uid) return;
+    var request = ++ublkRequest;
+    var url = API + "/user-blacklist?sid=" + encodeURIComponent(scopeSid || "") +
+      "&action=" + action + "&uid=" + encodeURIComponent(uid);
+    if(action === "add") url += "&name=" + encodeURIComponent(name || "") + "&mode=" + mode;
+    ublkBusy(true);
+    try{
+      var d = await post(url);
+      if(request !== ublkRequest) return;
+      ublkApply(d, landing);
+      if(mode === "pending") closeBlkForm(document.getElementById("ublk-form"));
+    }catch(err){
+      if(request === ublkRequest) mdAlert("名单未更新：" + (err.message || err));
+      return;
+    }finally{
+      ublkBusy(false);
+      // Switching scopes during a global write invalidates the old receipt.
+      if(request !== ublkRequest){
+        delete pageDataDone.blacklist;
+        if(curPage === "blacklist") loadPageData("blacklist");
+      }
+    }
+    var box = document.getElementById("ublk-chips");
+    if(!box || curPage !== "blacklist") return;
+    var chip = Array.prototype.find.call(box.querySelectorAll(".ub-user"), function(el){
+      return el.getAttribute("data-uid") === uid;
+    });
+    var status = document.getElementById("ublk-status");
+    if(status && chip && mode && chip.getAttribute("data-mode") === mode){
+      status.textContent = "已将 " + uid + " 放入「" + UBLK_LABEL[mode] + "」" +
+        (mode === "pending" ? "。" : "，全局名单已更新。");
+    }
+    if(!landing && document.activeElement === document.body){
+      var target = chip ? (chip.querySelector(".ub-pick") || chip) : box.querySelector("[data-uadd]");
+      if(target) target.focus();
+    }
   }
   function ublkCommit(){
     var frm = document.getElementById("ublk-form");
-    if(!frm) return;
-    var qq = ((frm.querySelector(".ub-qq") || {}).value || "").trim();
-    var nm = ((frm.querySelector(".ub-name") || {}).value || "").trim();
+    if(!frm || frm.hidden || ublkSaving || !ublkCache) return;
+    var qq = frm.querySelector(".ub-qq").value.trim();
+    var nm = frm.querySelector(".ub-name").value.trim();
     if(!/^\d{4,12}$/.test(qq)){ mdAlert("QQ 号要填数字（4–12 位）。", {title:"填错了"}); return; }
-    ublkPost("?uid=" + encodeURIComponent(qq) + "&name=" + encodeURIComponent(nm) + "&action=add")
-      .then(function(d){
-        if(d && d.ok){ closeBlkForm(frm); }
-        else { mdAlert("没加上：" + ((d && d.detail) || "接口没返回 ok")); }
-      })
-      .catch(function(err){ mdAlert("没加上：" + (err && err.message ? err.message : err)); });
+    var same = function(it){ return String(it.uid) === qq; };
+    if(ublkCache.unblock_items.some(same)) return mdAlert("该用户已在全局名单中。点灰色的「已解除」即可恢复本会话的拉黑。");
+    if(ublkCache.items.some(same)) return mdAlert("该用户已在名单中，请直接移动原来的用户。");
+    if(ublkCache.pending_items.some(same)) return mdAlert("该用户已在待分配列表中。");
+    return ublkPost("add", qq, nm, "pending");
   }
   function jevSliderPaint(box, lo, hi){
     box.setAttribute("data-lo", String(lo));
@@ -471,12 +512,12 @@
   // 坏值、空数组一律当「没有这一份」，前端不猜、后端那边也有同样一份解析（_band_day_target）。
   var WEEK_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
   function parseWeekList(raw, high){
-    if(!Array.isArray(raw) || raw.length !== 7) return null;
+    if(!Array.isArray(raw) || !raw.length) return null;
     var out = [], any = false;
     for(var i = 0; i < 7; i++){
-      var n = Math.round(Number(raw[i]));
+      var n = Number(raw[i]);
       if(!isFinite(n) || n <= 0){ out.push(0); continue; }
-      out.push(Math.min(high, n));
+      out.push(Math.min(high, high === 100 ? Math.round(n * 10) / 10 : Math.round(n)));
       any = true;
     }
     return any ? out : null;
@@ -496,13 +537,14 @@
       // v3.73（用户 m24640 第 5 条）：休息时段是段上的月亮标记（rest: true），
       // 解析时必须原样带回来——漏掉它，重载一次设置页月亮就全灭了，下次保存还会把配置洗掉。
       var seg = { s: s, e: e, v: v };
-      var tr = Math.round(Number(it.tr) || 0), tp = Math.round(Number(it.tp) || 0);
+      // 后台允许 10 万次目标和一位小数的目标率；暂停时编辑休息段也不能改掉它们。
+      var tr = Math.round(Number(it.tr) || 0), tp = Math.round(Number(it.tp) * 10) / 10;
       if(it.rest) seg.rest = true;
-      if(tr > 0) seg.tr = Math.min(9999, tr);
-      if(tp > 0) seg.tp = Math.max(1, Math.min(100, tp));
+      if(tr > 0) seg.tr = Math.min(100000, tr);
+      if(tp > 0) seg.tp = Math.min(100, tp);
       // v3.81（用户 m02645 图3）：开了「使用星期数据」后目标按星期分 7 份（trw / tpw），
       // 跟 tr / tp 一样原样带回来——漏掉它，切一刀作用范围就只剩统一值了。
-      var trw = parseWeekList(it.trw, 9999), tpw = parseWeekList(it.tpw, 100);
+      var trw = parseWeekList(it.trw, 100000), tpw = parseWeekList(it.tpw, 100);
       if(trw) seg.trw = trw;
       if(tpw) seg.tpw = tpw;
       out.push(seg);
@@ -529,12 +571,6 @@
     if(el) return String(el.value || "");
     return String((configCache && configCache.time_bands) || "");
   }
-  function bandsSummary(bands){
-    if(bands.length <= 1) return "整段 00:00–24:00 · " + bands[0].v + "%";
-    var lo = 100, hi = 0;
-    bands.forEach(function(b){ lo = Math.min(lo, b.v); hi = Math.max(hi, b.v); });
-    return bands.length + " 段 · " + (lo === hi ? lo + "%" : lo + "–" + hi + "%");
-  }
   function bandsYMax(bands){
     var m = 0;
     bands.forEach(function(b){ if(b.v > m) m = b.v; });
@@ -546,21 +582,6 @@
   var BAND_TINTS = ["#8b5cf6", "#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#06b6d4", "#a855f7", "#14b8a6"];
   function bandTint(idx){
     return BAND_TINTS[Math.abs(Number(idx) || 0) % BAND_TINTS.length];
-  }
-  // 休息时段汇总文案：首段从 00:00 起、末段到 24:00 都标了休息就当跨零点那一段，
-  // 读作「23:00–09:00」，别拆成两截。
-  function bandRestLabel(bands){
-    var rs = [];
-    (bands || []).forEach(function(b){ if(b.rest) rs.push({ s: b.s, e: b.e }); });
-    if(!rs.length) return "";
-    var wrap = rs.length > 1 && rs[0].s === 0 && rs[rs.length - 1].e === BAND_SLOTS;
-    var out = [];
-    if(wrap) out.push(slotTime(rs[rs.length - 1].s) + "–" + slotTime(rs[0].e));
-    rs.forEach(function(r, i){
-      if(wrap && (i === 0 || i === rs.length - 1)) return;
-      out.push(slotTime(r.s) + "–" + slotTime(r.e));
-    });
-    return out.join("、");
   }
   // v3.30（用户 m47796 第 1 条）：底图从柱状改折线——48 根柱子看着像锯齿，
   // 折线 + 淡色面积更像「一天里的活跃度」。坐标用 0-100 的 viewBox 拉伸铺满，
@@ -664,11 +685,10 @@
   // 不再在表格下面另起一排 rowHtml。
   // v3.67（用户 m20117 第 4 条）：清空按钮整列撤掉，改成超上限自动删（后端带 5 分钟缓冲）。
   // v4.00（用户 m10782）：「请求快照」拆成「回复快照」和「决策快照」两类，单位都是份。
-  var CACHE_UNIT = { media: "张", requests: "份", decision_snapshots: "份",
-                     decisions: "条", windows: "条", summaries: "份", stats: "条",
-                     logs: "条", ledger: "条",
-                     forward_cache: "条", retry_history: "条",
-                     window_dm: "个" };
+  var CACHE_UNIT = { media: "张", derived: "张", media_other: "项", requests: "份", decision_snapshots: "份",
+                     decisions: "条", windows: "条", stats: "条",
+                     logs: "条", ledger: "条", fixed_cache: "项",
+                     forward_cache: "条" };
   // 这张表是设置页自己的兜底副本（后端不一定逐键给 bounds），必须与
   // main.py 的 _BOUNDS 一致：下限、上限都按后端抄，不在这边放宽。
   // 后端下限是 1 的条数类键，这里也写 1 —— 0 只在后端下限为 0 的键上表示
@@ -678,19 +698,16 @@
   // 所以这两个键的下限跟后端 bounds 一样写 56。
   var CACHE_NUM_BOUNDS = {
     media_cache_limit: [1, 100000], media_cache_limit_dm: [0, 100000],
+    derived_cache_limit: [1, 100000], derived_cache_limit_dm: [0, 100000],
+    derived_cache_keep_days: [0, 3650],
     media_cache_keep_days: [0, 3650], media_other_keep_days: [0, 3650],
     requests_keep_days: [0, 3650], decisions_keep_days: [56, 3650],
     windows_keep: [0, 1000], windows_keep_dm: [0, 1000],
-    windows_keep_days: [1, 3650], summaries_keep: [0, 1000], summaries_keep_dm: [0, 1000],
-    summaries_keep_days: [0, 3650],
+    windows_keep_days: [1, 3650],
     trace_keep: [1, 1000], trace_keep_dm: [1, 1000],
     decision_keep: [1, 1000], decision_keep_dm: [1, 1000],
     forward_media_keep: [0, 10000], forward_media_keep_dm: [0, 10000],
-    media_other_limit: [0, 10000], media_other_limit_dm: [0, 10000],
-    retry_keep: [0, 5000], retry_keep_dm: [0, 5000],
-    retry_keep: [0, 5000], retry_keep_dm: [0, 5000],
-    forward_media_keep_days: [0, 3650],
-    retry_keep_days: [0, 3650]
+    forward_media_keep_days: [0, 3650]
   };
   // v3.62（用户 m18059）：这些缓存设置现在既能写全局默认值，也能只写给某个群/私聊。
   // 前端自己留一份清单——后端 /overrides 的 keys 里还没收这几个键时，表格照样画得出来。
@@ -698,13 +715,11 @@
                        "windows_keep", "windows_keep_dm",
                        "requests_keep_days", "windows_keep_days",
                        "media_cache_limit", "media_cache_limit_dm", "media_cache_keep_days",
-                       "media_other_limit", "media_other_limit_dm", "media_other_keep_days",
-                       "summaries_keep", "summaries_keep_dm", "summaries_keep_days",
+                       "media_other_keep_days",
                        "forward_media_keep", "forward_media_keep_dm",
-                       "retry_keep", "retry_keep_dm",
-                       "retry_keep", "retry_keep_dm",
                        "forward_media_keep_days",
-                       "retry_keep_days"];
+                       // 用户 m20145 第 4 条：消息账本保留天数改成可以按会话覆盖。
+                       "decisions_keep_days"];
   var CACHE_MSG_SCOPE_GLOBAL = "改的是所有会话的默认值";
   var CACHE_MSG_SCOPE_SESS = "";
   var cacheScopeSid = "";       // "" = 全局默认值；否则是正在编辑的会话
@@ -750,12 +765,13 @@
   // 先写一份默认名，接口只回一部分类型时也能翻译；paintCacheStats 里再用后端给的 label 覆盖。
   // v4.00（用户 m10782）：请求快照改名回复快照，另加一类决策快照。
   var CACHE_KIND_LABELS = { media: "图片缓存", media_unknown: "未归属图片",
-                            media_other: "其他图片缓存", requests: "窗口快照",
+                            derived: "派生缓存",
+                            media_other: "其他缓存", requests: "窗口快照",
                             decision_snapshots: "决策快照",
                             decisions: "消息日志", windows: "窗口快照",
-                            summaries: "中期摘要", stats: "会话统计",
+                            stats: "会话统计",
                             forward_cache: "转发缓存",
-                            retry_history: "自动重试记录", window_dm: "私聊上下文存档" };
+                            fixed_cache: "固定缓存" };
   var cacheKindLabels = {};
   // 占用大小：不到 1 GB 写 MB，过了 1 GB 换成 GB，都留一位小数。
   function cacheSize(mb){
@@ -766,36 +782,22 @@
     if(v > 0 && v < 0.1) return Math.max(1, Math.round(v * 1024)) + " KB";
     return (Math.round(v * 10) / 10).toFixed(1) + " MB";
   }
-  // 数字框的初值：配置里有就填配置，没有就留空——别硬编 0，一保存就会把 0 写进后端。
-  function cacheVal(key){
-    if(!key) return "";
-    var v = configCache ? configCache[key] : "";
-    return (v == null) ? "" : v;
-  }
-  function cacheRowTitle(k, it){
-    var f = (schemaCache && schemaCache[k]) || {};
-    var nm = (it && it.label) || nameOf(k, f) || k;
-    return f.hint || nm;
-  }
   // 这个格是不是这个会话单独设过的：是就挂一个「单独」胶囊 + ×（点 × 删掉这条覆盖，恢复跟随全局）。
   function cacheOwnPill(k){
     if(!k || !cacheScopeLive() || !cacheHas(cacheScopeOv.override, k)) return "";
     return "<span class='cov'><i>单独</i><button type='button' class='covx' data-covclear='" + esc(k) +
-      "' title='" + esc("删掉这个会话对「" + k + "」的单独设置，恢复跟随全局默认值") + "'>×</button></span>";
+      "'>×</button></span>";
   }
   // 数字框：data-k 是配置键（决定存哪儿），data-ck='1' 说明这是缓存设置——
   // 选中某个会话时，这个框改的是那个会话的覆盖，不是全局默认值。
   // v3.68（用户 m20632 第 4 条）：单位不再挂在框外面，塞进框里（右对齐那一列才不会越排越宽）
-  function cacheNumInput(cls, k, it, v, tip, unit){
-    var zero = (String(v) !== "" && Number(v) === 0);
-    // 填 0 时那句 title 换成「0 = 不限」，别让人以为填错了
-    var title = (zero && !tip) ? "0 = 不限" : (tip || cacheRowTitle(k, it));
+  function cacheNumInput(cls, k, v, unit){
     // 会话模式下这个键没被单独设过、全局又暂时没有值（后端还没加这个键）——留个灰字提示，
     // 别让人对着一个空框猜「是不是坏了」。
     var ph = (cacheScopeLive() && !cacheHas(cacheScopeOv.override, k) && (v === "" || v == null))
       ? " placeholder='跟随全局'" : "";
     var inp = "<input type='number' class='" + cls + "' data-k='" + esc(k) + "' data-ck='1'" +
-              cacheNumAttrs(k) + " value='" + esc(v) + "'" + ph + " title='" + esc(title) + "'>";
+              cacheNumAttrs(k) + " value='" + esc(v) + "'" + ph + "'>";
     if(!unit) return inp;
     return "<span class='iuw'>" + inp + "<i class='iu'>" + esc(unit) + "</i></span>";
   }
@@ -817,53 +819,31 @@
   }
   function cacheLimitOne(it, k, isDm){
     var unit = cacheLimitUnit(it);
-    var noLimit = "<span class='cdim' title='" +
-      esc("这一类不设上限，只按保留天数滚动") + "'>—</span>";
+    var noLimit = "<span class='cdim'>—</span>";
+    // 会话模式只画这个会话该用的那一列，另一列写「—」。
+    var sidDm = cacheScopeSid ? cacheSidIsDM(cacheScopeSid) : null;
+    if(sidDm !== null && sidDm !== !!isDm) return noLimit;
     if(it && it.limit_fixed){
       var fu = (it && it.limit_unit) || "张";
-      return "<span class='cfixed' title='" +
-        esc("固定上限：按 100 次回复快照约 4.3 张 ×4 取整") + "'>" +
-        fmtNum(it.limit) + " " + esc(fu) + "</span>";
+      // 用户 m20145 第 3 条：派生缓存单会话里显示全局值，私聊列用私聊默认。
+      var fv = (isDm && it.limit_dm != null) ? it.limit_dm : it.limit;
+      return "<span class='cfixed'>" + fmtNum(fv) + " " + esc(fu) + "</span>";
     }
     if(!k){
-      // 用户 m18819：私聊窗口存档不设个数上限，有多少私聊就留多少。
-      // 用户 m14386：这一格不再写「不限」，跟别的列一样写「—」，说明留在 title 里。
-      if(it && it.key === "window_dm"){
-        return isDm
-          ? "<span class='cdim' title='" +
-            esc("不再限制私聊个数，有多少私聊就留多少个窗口") + "'>—</span>"
-          : noLimit;
-      }
-      // 窗口快照这类跟着别的设置走的，仍然只写一句「跟随快照」
-      if(it && it.limit_follow){
-        var fu2 = it.limit_follow;
-        // 大多数跟的是别的缓存类型（labels 里有），也可能跟某个配置键（如 trace_keep），
-        // 那就翻 schema 里的中文名，翻不到才原样写 key。
-        var fn2 = cacheKindLabels[fu2] ||
-                  ((schemaCache && schemaCache[fu2]) ? nameOf(fu2, schemaCache[fu2]) : fu2);
-        var per = it.per_session ? "（每会话上限）" : "";
-        return "<span class='cfollow' title='" +
-          esc("上限跟随「" + fn2 + "」" + per + "，改那一项时一起变") + "'>跟随快照</span>";
-      }
+      // 窗口快照这类跟着别的设置走的，只写一句「跟随快照」。
+      if(it && it.limit_follow) return "<span class='cfollow'>跟随快照</span>";
       return noLimit;
     }
     if(cacheScopeSid){
-      // 会话模式：只画这个会话该用的那一列，另一列写「—」并说明为什么不适用。
-      var sidDm = cacheSidIsDM(cacheScopeSid);
-      if(sidDm !== !!isDm){
-        return "<span class='cdim' title='" +
-          esc("当前选中的是" + (sidDm ? "私聊" : "群聊") + "，这一列不适用") + "'>—</span>";
-      }
       // v4.84（用户 m09738）：中期摘要这类只按全局算的项，后端只吃全局值，
       // 会话里改了也存不进去——画成只读，别让人以为改了会生效。
       if(it && it.global_only){
-        return "<span class='cfixed' title='" +
-          esc("这一项只按全局设置算，不能单独给某个会话设") + "'>" +
+        return "<span class='cfixed'>" +
           fmtNum(cacheCurVal(k)) + " " + esc(unit) + "</span>";
       }
-      return cacheNumInput("ipt cmax", k, it, cacheCurVal(k), "", unit) + cacheOwnPill(k);
+      return cacheNumInput("ipt cmax", k, cacheCurVal(k), unit) + cacheOwnPill(k);
     }
-    return cacheNumInput("ipt cmax", k, it, cacheCurVal(k), "", unit) + cacheOwnPill(k);
+    return cacheNumInput("ipt cmax", k, cacheCurVal(k), unit) + cacheOwnPill(k);
   }
   // 群聊上限那一列：limit_key（老数据里 windows 这类没给 limit_key 的，退回 windows_keep）。
   function cacheLimitCellGroup(it){
@@ -881,39 +861,44 @@
   function cacheDaysCell(it){
     var k = (it && it.days_key) || "";
     if(!k) return "<span class='cdim'>—</span>";
-    var v = cacheCurVal(k);
-    // v3.63（用户 m19536 第 5 条）：消息日志 / 会话统计的天数下限锁 56 天，title 里说清楚。
-    var b = cacheBounds(k);
-    var tip = "";
-    if(b && b[0] > 1){
-      tip = (it && it.label ? it.label : k) + "：最少 " + b[0] + " 天，只能调高";
+    // 用户 m20145 第 3 条：派生缓存的天数只有全局值（后端只读全局），单会话画只读。
+    if(cacheScopeSid && it && it.days_fixed){
+      return "<span class='cfixed'>" + fmtNum(it.days) + " 天</span>";
     }
+    var v = cacheCurVal(k);
+    // v3.63（用户 m19536 第 5 条）：消息日志 / 会话统计的天数下限锁 56 天。
     // v4.84（用户 m09738）：只按全局算的项（中期摘要、会话统计），会话里天数也改不了。
     if(cacheScopeSid && it && it.global_only){
-      return "<span class='cfixed' title='" +
-        esc("这一项只按全局设置算，不能单独给某个会话设") + "'>" +
+      return "<span class='cfixed'>" +
         fmtNum(v) + " 天</span>";
     }
     // v3.68：保留天数的「天」也塞进框里
-    return cacheNumInput("ipt cdays", k, it, v, tip, "天") + cacheOwnPill(k);
+    return cacheNumInput("ipt cdays", k, v, "天") + cacheOwnPill(k);
   }
-  // 用户 m21482：每类缓存最右边两个清理按钮——只清 N 天前 / 清全部。
-  // 用户 m14386：N 由后端每行给（clear_days，默认 7；用量账本 30），不再写死 7。
-  // 清理范围是「所有会话」，不是当前作用域；按钮 title 里写明，避免误以为只清这个群。
+  // 用户 m21482：每类缓存最右边的清理按钮——只清 N 天前 / 清全部。
+  // 用户 m14386：N 由后端每行给，当前统一是 30 天，不再写死 7。
+  // 兜底：clear_days<=0 时只画「清理全部」，不画按期按钮。
+  // 按钮固定绑定渲染时的作用域，切换会话后旧按钮不能继续确认。
   function cacheClearCell(it){
     if(!it || it.clearable === false){
-      return "<span class='cdim' title='" + esc("这一类不提供手动清理") + "'>—</span>";
+      return "<span class='cdim'>—</span>";
     }
     var key = esc(it.key || "");
-    var label = esc(it.label || it.key || "");
-    var cd = Number((it && it.clear_days) || 7) || 7;
-    var tip = "清理所有会话的「" + label + "」，不是只清当前选中的会话";
-    return "<button class='cclr' type='button' data-ckclear='" + key +
-      "' data-ckdays='" + cd + "' data-label='清理 " + cd + " 天前' title='" +
-      esc(tip + "；只删 " + cd + " 天前的记录") + "'>清理 " + cd + " 天前</button>" +
-      "<button class='cclr' type='button' data-ckclear='" + key +
-      "' data-ckdays='0' data-label='清理全部' title='" +
-      esc(tip + "；这一类全部删掉") + "'>清理全部</button>";
+    var cd = (it && it.clear_days != null) ? Number(it.clear_days) : 30;
+    if(!isFinite(cd) || cd < 0) cd = 30;
+    var disabled = cacheScopeSid && !it.session_clearable;
+    var attrs = " data-cksid='" + esc(cacheScopeSid || "") + "'" + (disabled ? " disabled" : "");
+    var all = "<button class='cclr' type='button'" + attrs + " data-ckclear='" + key +
+      "' data-ckdays='0' data-label='清理全部'>清理全部</button>";
+    if(cd <= 0) return all;
+    return "<button class='cclr' type='button'" + attrs + " data-ckclear='" + key +
+      "' data-ckdays='" + cd + "' data-label='清理 " + cd + " 天前'>清理 " + cd + " 天前</button>" + all;
+  }
+  // 用户 m20145 第 3/4 条：只按全局值算的行（如派生缓存），单会话视图里在名字后
+  // 标一个「全局」，免得看到灰格子 / 只读值不知道原因。
+  function cacheGlobalPill(it){
+    if(!cacheScopeSid || !it || !it.global_only) return "";
+    return "<span class='cg' title='这项按全局值计算，单会话里不能改'>全局</span>";
   }
   function cacheRowHtml(it){
     var key = (it && it.key) || "";
@@ -922,7 +907,7 @@
     var mb = (it && it.mb != null) ? it.mb : (Number((it && it.bytes) || 0) / 1048576);
     var note = (it && it.note) || "";
     return "<tr data-ckind='" + esc(key) + "'>" +
-      "<td class='cname'><b>" + esc((it && it.label) || key) + "</b>" +
+      "<td class='cname'><b>" + esc((it && it.label) || key) + "</b>" + cacheGlobalPill(it) +
         (note ? "<div class='cnote'>" + esc(note) + "</div>" : "") + "</td>" +
       // 用户 m14353：数量那一格可以带一小段说明（转发图片用它报「N 张图」）。
       // 用户 m14620：说明跟数量锁在同一行，别换行。
@@ -943,27 +928,27 @@
   }
   function cacheBlockHtml(){
     // 用户 m17752：右边那张「页面显示条数」卡片搬去基础设置了，这里只剩表格一列。
+    // 用户 m20145 第 2 条：右上角「操作」两个字删掉，合计搬到这一格；底部那条统计去掉。
+    // 用户 m20145 第 5 条：列宽用 colgroup 固定，切群聊 / 私聊时表头和格子不再左右跳。
     return "<div class='cachebox' id='cache-box'>" +
       "<div class='cmain'>" +
       "<div class='cmain-l'>" +
-      "<table class='ctable'><thead><tr>" +
+      "<table class='ctable'>" +
+      "<colgroup>" +
+        "<col class='cc-type'>" +
+        "<col class='cc-num'><col class='cc-size'>" +
+        "<col class='cc-set'><col class='cc-set'>" +
+        "<col class='cc-days'>" +
+        "<col class='cc-act'>" +
+      "</colgroup>" +
+      "<thead><tr>" +
         "<th>缓存类型</th><th class='num'>数量</th><th class='num'>占用</th>" +
         "<th class='num'>群聊上限</th><th class='num'>私聊上限</th>" +
-        "<th class='num'>保留天数</th><th class='num'>操作</th>" +
+        "<th class='num'>保留天数</th>" +
+        "<th class='ctot'>共 <b id='cache-total-n'>—</b> 项 · 占用 <b id='cache-total-mb'>—</b></th>" +
       "</tr></thead>" +
       "<tbody id='cache-rows'><tr><td colspan='7' class='cnote'>读取中…</td></tr></tbody>" +
       "</table>" +
-      "<div class='cbulk'>" +
-        "<button class='cclr' type='button' data-ckclear='__all__' data-ckdays='7'" +
-          " data-label='清理 7 天前的全部缓存' title='" +
-          esc("清理所有会话里 7 天前的全部缓存（消息日志与统计、用量账本除外）") + "'>清理 7 天前的全部缓存</button>" +
-        "<button class='cclr' type='button' data-ckclear='__all__' data-ckdays='0'" +
-          " data-label='清理全部缓存' title='" +
-          esc("清理所有会话的全部缓存（消息日志与统计、用量账本除外）") + "'>清理全部缓存</button>" +
-        "<div class='csum'>" +
-          "<span>共 <b id='cache-total-n'>—</b> 项 · 占用 <b id='cache-total-mb'>—</b></span>" +
-        "</div>" +
-      "</div>" +
       "<div class='chint' id='cache-msg'></div>" +
       "<div class='cextra' id='cache-extra'></div>" +
       "</div>" +
@@ -974,17 +959,13 @@
   // 表格的「上限 / 保留天数」两列是后端按 kinds 的 limit_key / days_key 长出来的：后端少给一类，
   // 那一项设置就会从页面上消失。这里兜一层——没被任何一类用到的缓存设置，补成普通行放表格下面；
   // 接口整个失败时四行全都补上，至少还能改，不至于「服务挂了连设置都看不见」。
-  // v4.84：中期摘要的三项（私聊上限 / 群聊上限 / 保留天数）从「摘要」组挪到缓存记录页，
-  // 并且直接长在表格里「中期摘要」那一行上（后端 _cache_kinds 给了 limit_key / days_key），
-  // 所以这里不再列它们——列了反而会在表格下面多出三行重复的（用户 m09738）。
   // v4.90（用户 m01133 第 2 条）：三种快照合成一个「窗口快照」，表格里只剩一行；
   // 回复 / 决策记录页各自列多少条不再管磁盘留存，降级成显示条数。
   // 用户 m17752：这些显示条数后来搬去了设置页的独立一组（见 showRowsHtml），缓存页只剩表格。
   // 用户 m05550：那一组又从基础设置挪到了「窗口设置」页，跟窗口相关的项摆在一起。
   var CACHE_SET_KEYS = ["media_cache_limit", "media_cache_keep_days",
-    "media_other_limit", "media_other_limit_dm", "media_other_keep_days",
-    "forward_media_keep", "retry_keep",
-    "forward_media_keep_days", "retry_keep_days"];
+    "media_other_keep_days",
+    "forward_media_keep", "forward_media_keep_days"];
   // 「窗口设置」页那一组：回复记录 / 决策记录 / 窗口快照，每行「群聊 + 私聊」两个数字框。
   var SHOW_ROWS = [
     {t: "回复记录", k: "trace_keep", kd: "trace_keep_dm", d: "最多列多少条"},
@@ -1050,6 +1031,9 @@
       "<div class='ctl'>" + ctl + "</div></div>";
   }
   function imgBlockHtml(){
+    var dedup = schemaCache.image_dedup ? rowHtml("image_dedup", schemaCache.image_dedup) : "";
+    // 本轮图2：连发图片开关也归「图片压缩」组，跟图片去重并排。
+    var burst = schemaCache.burst_images ? rowHtml("burst_images", schemaCache.burst_images) : "";
     var h = "";
     // 用户 m25921：两个「看图」开关挪去「窗口实验」组，这里只剩压缩参数与两道保护闸。
     if(!coreImgCache){
@@ -1060,14 +1044,14 @@
           "<div class='nm'>图片压缩</div>" +
           "<div class='ds'>读取中…</div>" +
           "<div class='ctl'></div></div>";
-        return h;
+        return h + dedup + burst;
       }
       // 框架配置没读回来（接口挂了 / 没登录）时别画一排空框，给一句能看懂的提示。
       h += "<div class='setrow inline' data-row='core_img_note'>" +
         "<div class='nm'>图片压缩</div>" +
         "<div class='ds'>读取框架配置失败，刷新页面再试。</div>" +
         "<div class='ctl'></div></div>";
-      return h;
+      return h + dedup + burst;
     }
     // 用户 m13535：像素数超标的图（手机长截图）会先缩小再发，不然上游按像素数拒收。
     // 用户 m10969：单边太长的图上游同样拒收（实测 8192 能过、9000 就 400），所以单边也有一道闸。
@@ -1078,6 +1062,8 @@
       "<div class='ds'>图超过 600 万像素，或一边超过 8000 像素，就先缩小再发。</div>" +
       "<div class='ctl'><label class='sw2 lock'><input type='checkbox' checked disabled>" +
       "<span class='tr' data-on='开启' data-off='关闭'></span></label></div></div>";
+    h += dedup;
+    h += burst;
     h += CORE_IMG_FIELDS.map(coreImgRow).join("");
     return h;
   }
@@ -1717,8 +1703,8 @@
   // 文字由这里给——两处共用同一句，别各写一份。
   function cacheScopeHintText(){
     return cacheScopeSid ? ("正在改「" + cacheSessName(cacheScopeSid) + "」自己的缓存设置；" +
-      "灰色胶囊「单独」= 这项这个会话单独设过，点 × 恢复跟随全局")
-      : ("现在" + CACHE_MSG_SCOPE_GLOBAL + "。点页面顶部某个群 / 私聊的卡片，可以只改它自己的。");
+      "灰色胶囊「单独」= 这项这个会话单独设过，点 × 恢复跟随全局。只有窗口快照能单独清理，灰色按钮仅限全局。")
+      : ("现在" + CACHE_MSG_SCOPE_GLOBAL + "。点页面顶部某个群 / 私聊的卡片，可以只改它自己的。清理会影响所有会话。");
   }
   function renderCacheScopeOptions(){
     var hint = document.getElementById("cache-scope-hint");
@@ -1914,8 +1900,8 @@
     });
   }
 
-  // 用户 m21482：每类一行两个清理按钮 + 底部两个总按钮。第一次点变「确认清理？」，
-  // 3 秒内再点才真发请求；点别的按钮 / 超时都会复位。清理范围是所有会话，不是当前作用域。
+  // 用户 m21482：每类一行两个清理按钮。第一次点变「确认清理？」，
+  // 3 秒内再次确认；切换目标或页面重绘后原确认失效。
   var cacheClearArm = null;
   function cacheClearReset(btn){
     if(!btn) return;
@@ -1923,12 +1909,15 @@
     btn.textContent = btn.getAttribute("data-label") || "清理";
   }
   function cacheClearKind(kind, days, btn){
-    var sig = String(kind) + "|" + String(days);
+    var sid = cacheScopeSid || "";
+    if(!btn || btn.disabled || btn.getAttribute("data-cksid") !== sid || !btn.isConnected) return;
+    if(sid && kind !== "requests") return;
+    var sig = JSON.stringify([sid,kind,days]);
     if(cacheClearArm && cacheClearArm.sig === sig && cacheClearArm.btn === btn){
       clearTimeout(cacheClearArm.timer);
       cacheClearArm = null;
       cacheClearReset(btn);
-      doCacheClear(kind, days);
+      doCacheClear(kind, days, sid, btn);
       return;
     }
     if(cacheClearArm){
@@ -1943,25 +1932,29 @@
       }, 3000)
     };
     btn.setAttribute("data-armed", "1");
-    btn.textContent = "确认清理？";
+    btn.textContent = sid ? "确认清理本会话？" : "确认清理所有会话？";
   }
-  function doCacheClear(kind, days){
+  function doCacheClear(kind, days, sid, btn){
+    btn.disabled = true;
     var apiKind = (kind === "__all__") ? "all" : kind;
     var label = (kind === "__all__") ? "全部缓存" : (cacheKindLabels[kind] || kind);
     setCacheMsg("正在清理…", "");
     post(API + "/cache-clear?kind=" + encodeURIComponent(apiKind) +
-         "&days=" + encodeURIComponent(days)).then(function(d){
+         "&days=" + encodeURIComponent(days) + (sid ? "&scope=session&sid=" + encodeURIComponent(sid) : "&scope=global")).then(function(d){
+      if(sid !== (cacheScopeSid || "")) return;
       if(!d || !d.ok){
         setCacheMsg("清理失败：" + String((d && d.detail) || "后端没接受这次清理"), "bad");
         return;
       }
       var when = Number(days) > 0 ? ("（只清 " + Number(days) + " 天前的）") : "";
-      setCacheMsg("已清理「" + label + "」" + when + "：" +
-        fmtNum(d.removed || 0) + " 项，约 " + cacheSize(d.mb || 0), "ok");
+      var skip = d.skipped ? "，保留 " + fmtNum(d.skipped) + " 份归属不明或无法读取的记录" : "";
+      setCacheMsg("已清理" + (sid ? "本会话" : "所有会话") + "「" + label + "」" + when + "：" +
+        fmtNum(d.removed || 0) + " 项，约 " + cacheSize(d.mb || 0) + skip, "ok");
       loadCacheStats();
     }).catch(function(err){
+      if(sid !== (cacheScopeSid || "")) return;
       setCacheMsg("清理失败：" + String((err && err.message) || "网络不通"), "bad");
-    });
+    }).finally(function(){ btn.disabled = false; });
   }
   function bindCacheClear(){
     var box = document.getElementById("cache-box");
@@ -1995,10 +1988,10 @@
   var pricingLoadSeq = 0, pricingWriteVersion = 0;
   var pricingInFlight = null, pricingInFlightHours = "";
   var pricingCacheAt = 0, pricingCacheHours = "", pricingCacheWriteVersion = -1;
-  var pricingTimezone = "";
   // 用户 m23331：表格底部那两行小字不要了；「另有 N 个模型没有调用」挪到顶部总花费右边。
   var pricingIdleCount = 0;
   var pricingRemoved = Object.create(null);
+  var pricingHistoryRows = [], pricingHistoryCost = null;
   // 用户 m19975：图表按日历切——七天 / 本月 / 上月，默认本月；跟上面表格的
   // 「最近 24 小时 / 7 天 / 30 天」不是一回事，本月只画 1 号到今天（未来的日子不算）。
   // 用户 m20332：刷新后固定回到「本月」，不再记住上次选的区间。
@@ -2093,11 +2086,11 @@
     }).join("");
   }
 
-  // 用户本轮：价目表「费用」列与顶部总计共用这一套钱数写法（两位小数、千分位），不另造一份。
-  function priceMoneyText(v){
+  // 普通价格仍显示两位。分项保留账本的四位精度，避免小额子代理调用看起来免费。
+  function priceMoneyText(v, detailed){
     var n = Number(v || 0);
     if(!isFinite(n)) n = 0;
-    return n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: detailed ? 4 : 2 });
   }
 
   // 柱子顶上那点钱常常只有几厘（回复一天也就 0.004 元），两位小数会全变成 0.00，
@@ -2131,27 +2124,80 @@
   // 用户本轮第 6 条：数字在前、单位在后（原来单位粘在数字前面，读起来像代号）——
   // 单位单独一个 .cunit，字号小一号、垂直居中；后端没给币种就干脆不输出单位。
   function priceCostHtml(){
-    var label = priceRangeLabel(pricingHours);
-    var c = pricingCost;
-    if(!c){
+    var label = priceRangeLabel(pricingInFlight && pricingCacheHours ? pricingCacheHours : pricingHours);
+    if(!pricingCost && !pricingHistoryCost){
       return "<span class='clab'>" + esc(label) + "共</span><span class='cnum'>—</span>";
     }
-    var total = Number(c.total || 0);
-    var cur = String(c.currency == null ? "" : c.currency);
+    // 用户 m34537：切换没了，合计 = 当前 + 还没并进去的旧账，两段数字都不重算。
+    var current = pricingCost || {}, archived = pricingHistoryCost || {};
+    var total = Number(current.total || 0) + Number(archived.total || 0);
+    var cur = String((current.currency != null ? current.currency : archived.currency) || "");
+    var unset = (current.unset || []).length, unsetArchived = (archived.unset || []).length, short = [];
     var num = priceMoneyText(total);
     var html = "<span class='clab'>" + esc(label) + "共</span>" +
                "<span class='cnum'>" + esc(num) + "</span>" +
                (cur ? "<span class='cunit'>" + esc(cur) + "</span>" : "");
-    var unset = (c.unset || []).length, short = [], tips = [];
-    if(unset){ short.push(fmtNum(unset) + " 模型未设价"); tips.push(fmtNum(unset) + " 个模型没在价目表里，按 0 元算"); }
-    if(c.approximate){ short.push("近似估算"); tips.push("部分记录只有整轮或观测时间，按近似时间选价"); }
-    if(c.unknown_time){ short.push("缺时间按普通价"); tips.push("有记录缺有效时间，按普通价算"); }
-    if(short.length) html += "<span class='cwarn'" + (tips.length ? " title='" + esc(tips.join("；")) + "'" : "") +
-      ">" + esc(short.join(" · ")) + "</span>";
+    if(unset){ short.push(fmtNum(unset) + " 模型未设价"); }
+    if(unsetArchived){ short.push(fmtNum(unsetArchived) + " 期旧账未定价，未计入"); }
+    if(current.approximate || archived.approximate){ short.push("近似估算"); }
+    if(current.unknown_time || archived.unknown_time){ short.push("缺时间按普通价"); }
+    // 用户 m13770：这几项只留可见的小字，不再挂悬浮说明。
+    if(short.length) html += "<span class='cwarn'>" + esc(short.join(" · ")) + "</span>";
     // 用户 m23331：这句放在「近似估算」右边。
     if(pricingIdleCount) html += "<span class='cmore'>另有 " + esc(fmtNum(pricingIdleCount)) +
       " 个模型这段时间没有调用，已隐藏。</span>";
     return html;
+  }
+
+  function pricingHistoryTime(seconds){
+    var date = new Date(Number(seconds) * 1000);
+    if(!(seconds > 0) || !isFinite(date.getTime())) return "";
+    return pdFmt(date) + " " + date.toTimeString().slice(0, 8);
+  }
+
+  function pricingHistoryRate(r){
+    var price = r.price;
+    if(r.unpriced || !price) return "未定价";
+    if(Number(price.per_call) > 0) return esc(price.per_call) + " 元 / 次";
+    function rates(p, peak){
+      var inherited = peak ? "继承" : "—";
+      var cache = !peak && Number(p.cache) === 0 && Number(p.in) > 0 ? "同输入" : p.cache;
+      return "输入 " + esc(p.in == null ? inherited : p.in) + " · 缓存 " + esc(cache == null ? inherited : cache) +
+        " · 输出 " + esc(p.out == null ? inherited : p.out);
+    }
+    var html = rates(price, false) + "（" + esc(pricingUnit) + "）";
+    var peak = pricingPeak(price.peak);
+    if(peak.enabled){
+      html += "<br>高峰：" + rates(peak, true) + "<br>" + peak.periods.map(function(p){
+        return esc(p.start) + "–" + esc(p.end);
+      }).join("、") + (peak.weekends ? "" : "（周末谷价）");
+    }
+    return html;
+  }
+
+  // Archive rows never carry the current editor’s data-pmodel, fields or actions.
+  function pricingHistoryHtml(){
+    if(!pricingHistoryRows.length) return "<div class='phint'>没有改价前的旧账需要单列。</div>";
+    var rows = pricingHistoryRows.map(function(r){
+      var provider = (r.price && r.price.provider) || r.provider_name || r.provider_auto || r.provider_id;
+      var start = pricingHistoryTime(r.since), end = pricingHistoryTime(r.archived_at);
+      var cost = r.unpriced || !r.price ? "未定价" : esc(priceMoneyText(r.cost, true)) +
+        esc((pricingHistoryCost && pricingHistoryCost.currency) || "");
+      return "<tr data-pperiod='" + esc(r.period_id) + "'>" +
+        "<td class='parchive-name'><b>" + esc(r.model_name || r.model) + "</b>" +
+          (provider ? "<br>" + esc(provider) : "") + "</td>" +
+        "<td class='parchive-time'>" + (start ? "自 " + esc(start) + "<br>" : "") +
+          "截至 " + esc(end || "未知时间") +
+          (r.estimated_boundary ? "<br>旧档缺删除时间，按旧档更新时间划分" : "") + "</td>" +
+        "<td class='parchive-rate'>" + pricingHistoryRate(r) + "</td>" +
+        "<td class='pu'><span class='puc'>" + puLinesHtml(r) + "</span></td>" +
+        "<td class='pt'>" + tokenCellHtml(r) + "</td>" +
+        "<td class='ph'>" + hitRateCellHtml(r) + "</td>" +
+        "<td class='pcostc'>" + cost + "</td></tr>";
+    }).join("");
+    return "<table class='ptable parchive' aria-label='改价前的旧账（只读）'><thead><tr>" +
+      "<th>模型 / 渠道</th><th>删除前账期（本地时间）</th><th>归档单价</th>" +
+      "<th>请求</th><th>token</th><th>缓存命中率</th><th>费用</th></tr></thead><tbody>" + rows + "</tbody></table>";
   }
 
   function pricingPeak(value){
@@ -2251,10 +2297,8 @@
     var inp = Number(r.input) || 0, hit = Number(r.cached) || 0;
     if(!(inp > 0)) return "<span class='pdim'>—</span>";
     var pct = Math.max(0, Math.min(100, hit / inp * 100));
-    // 完整数字留在 title：悬停能看出命中多少、整轮 prompt 多大、其中多少没命中。
-    return "<span title='缓存 " + esc(fmtNum(hit)) + " / 完整 prompt " + esc(fmtNum(inp)) +
-           "（未命中 " + esc(fmtNum(inp - hit)) + " + 缓存 " + esc(fmtNum(hit)) + "）'>" +
-           pct.toFixed(1) + "%</span>";
+    // 用户 m13770：命中率不再挂「命中多少 / 整轮 prompt 多大」的悬浮说明。
+    return "<span>" + pct.toFixed(1) + "%</span>";
   }
 
 
@@ -2265,10 +2309,22 @@
     for(var i = 0; i < plugs.length; i++){
       var p = plugs[i] || {};
       if((Number(p.calls) || 0) <= 0) continue;
-      if(!String(p.plugin_name || p.plugin_id || "")) continue;
+      if(!isSubagent(p) && !String(p.plugin_name || p.plugin_id || "")) continue;
       out.push(p);
     }
     return out;
+  }
+
+  function isSubagent(p){ return p.subagent === true; }
+
+  // 请求、命中率、费用共用显示名。子代理的内部键不能当名字或悬浮提示。
+  function pluginLineHtml(p, valueHtml, alignValue){
+    var sub = isSubagent(p);
+    var name = sub ? String(p.plugin_name || "").trim() || "未命名子代理" : String(p.plugin_name || p.plugin_id);
+    var label = esc(name);
+    return "<span class='pl pplug' title='" + esc(sub ? name : p.plugin_id || name) + "'>" +
+      (alignValue ? "<span class='pln'>" + label + "</span><span class='plv'>" + valueHtml + "</span>"
+                  : label + " " + valueHtml) + "</span>";
   }
 
   // 我们自己的 token = 这一行的总数减掉各插件那部分（探针用量是并进同一行的）。
@@ -2282,24 +2338,21 @@
     return { input: Math.max(0, inp), cached: Math.max(0, hit) };
   }
 
-  // 用户 m20864 图1：插件数据是 0 的子行不写——一列里全是「Alife 0.0%」既没信息也把列撑歪。
+  // 插件只要有输入 token 就列出：缓存命中 0 也是真实结果，不能因为 0 就把整行藏掉。
   // 用户 m27354 图2：插件行左侧写名字、右侧百分比单独对齐；父行没有名字，百分比也落在同一条线上。
   function hitRateCellHtml(r){
-    var plugs = rowPlugins(r).filter(function(p){ return (Number(p.cached) || 0) > 0; });
-    // 用户 m26146 图1：插件有 input 没有 cached 时，不能把它的输入并进父行——父行永远只算我们自己的。
-    if(!plugs.length) return hitRateHtml(ownTokens(r));
-    var own = ownTokens(r);
-    var out = "<span class='puc puc-hit'><span class='pl'><span class='pln'></span><span class='plv'>" + hitRateHtml(own) + "</span></span>";
+    var plugs = rowPlugins(r).filter(function(p){ return isSubagent(p) || Number(p.input) > 0; });
+    // 即使插件没有命中过，也要从父项的分母里扣掉它的输入。
+    var own = hitRateHtml(ownTokens(r));
+    if(!plugs.length) return own;
+    var out = "<span class='puc puc-hit'><span class='pl'><span class='plv'>" + own + "</span></span>";
     for(var i = 0; i < plugs.length; i++){
-      var p = plugs[i];
-      out += "<span class='pl pplug' title='" + esc(String(p.plugin_id || "")) + "'>" +
-        "<span class='pln'>" + esc(String(p.plugin_name || p.plugin_id || "")) + "</span>" +
-        "<span class='plv'>" + hitRateHtml(p) + "</span></span>";
+      out += pluginLineHtml(plugs[i], hitRateHtml(plugs[i]), true);
     }
     return out + "</span>";
   }
 
-  function partCostHtml(part){
+  function partCostHtml(part, detailed){
     var c = pricingCost;
     if(!c || !part) return "<span class='pdim'>—</span>";
     if(part.unset) return "<span class='pdim'>未定价</span>";
@@ -2307,29 +2360,29 @@
     // 用户 m17492 图4：≈ 是「这个数不精确」的前缀，写在数字前面（≈0.08元），
     // 写在后面像单位一样跟着，读起来是「0.08 元约」。
     return (part.approximate ? "<span class='pcf-e'>≈</span>" : "") +
-           "<span class='pcf-n'>" + esc(priceMoneyText(part.cost)) + "</span>" +
+           "<span class='pcf-n'>" + esc(priceMoneyText(part.cost, detailed)) + "</span>" +
            (cur ? "<span class='pcf-u'>" + esc(cur) + "</span>" : "");
   }
 
   // 用户 m19461 图7：费用列同样分两拨——我们自己的花费 + 每个插件自己的花费。
-  // 用户 m20864 图1：同上，插件花费为 0 的子行不写；全部为 0 时退回单行总价。
+  // 用户 m13960 图2：子代理没产生费用就不列，别让 0.00 元白占一行。
+  // 模型总价已含所有来源，主项只扣一次。
   function costCellHtml(r, part){
-    var plugs = rowPlugins(r).filter(function(p){ return (Number(p.cost) || 0) > 0; });
+    var sources = rowPlugins(r);
+    var plugs = sources.filter(function(p){ return Number(p.cost) > 0; });
+    var hasSubs = plugs.some(isSubagent);
     if(!plugs.length) return partCostHtml(part);
     var plugCost = 0;
-    for(var i = 0; i < plugs.length; i++) plugCost += Number(plugs[i].cost) || 0;
+    for(var i = 0; i < sources.length; i++) plugCost += Number(sources[i].cost) || 0;
     var own = null;
     if(part){
       own = { cost: Math.max(0, (Number(part.cost) || 0) - plugCost),
               unset: part.unset, approximate: part.approximate };
     }
-    var out = "<span class='puc'><span class='pl'>" + partCostHtml(own) + "</span>";
+    var out = "<span class='puc'><span class='pl'>" + partCostHtml(own, hasSubs) + "</span>";
     for(var j = 0; j < plugs.length; j++){
       var p = plugs[j];
-      out += "<span class='pl pplug' title='" + esc(String(p.plugin_id || "")) + "'>" +
-        esc(String(p.plugin_name || p.plugin_id || "")) + " " +
-        partCostHtml({ cost: Number(p.cost) || 0, unset: !!p.unset, approximate: !!p.approximate }) +
-        "</span>";
+      out += pluginLineHtml(p, partCostHtml(p, isSubagent(p)));
     }
     return out + "</span>";
   }
@@ -2348,6 +2401,36 @@
       if(!cell) return;
       var name = tr.getAttribute("data-pmodel");
       cell.innerHTML = costCellHtml(rows[name] || null, parts[name] || null);
+    });
+  }
+  // 用户 m00153：保存后只静默换掉「花费与统计」，不重画整张表（重绘会打断正在点选的时间框）。
+  // 所以请求 / token / 命中率这三列跟花费列一样，按最新一次 GET 原地覆盖。
+  // 用户 m11550：输入只算没命中的那一截，缓存单列——跟上游后台的「输入 / 缓存」口径一致。
+  // 后端 r.input 是完整 prompt（含缓存），计价公式要用它，所以这里减掉再显示。
+  function uncachedInput(r){
+    return Math.max(0, (Number(r && r.input) || 0) - (Number(r && r.cached) || 0));
+  }
+  function tokenCellHtml(r){
+    var unc = uncachedInput(r);
+    var total = (Number(r && r.input) || 0) + (Number(r && r.output) || 0);
+    return "<span class='puc'>" +
+      (rowPlugins(r).some(isSubagent) ? "<span class='pl'>合计 " + esc(fmtBig(total)) + "</span>" : "") +
+      "<span class='pl'><i class='plt plt-in'>输入</i> " + esc(fmtBig(unc)) + "</span>" +
+      "<span class='pl'><i class='plt plt-hit'>命中</i> " + esc(fmtBig(r && r.cached)) + "</span>" +
+      "<span class='pl'><i class='plt plt-out'>输出</i> " + esc(fmtBig(r && r.output)) + "</span></span>";
+  }
+  function paintStatCells(box){
+    if(!box) return;
+    var rows = Object.create(null);
+    (pricingCache || []).forEach(function(r){ if(r && r.model != null) rows[r.model] = r; });
+    Array.prototype.forEach.call(box.querySelectorAll("tr[data-pmodel]"), function(tr){
+      var r = rows[tr.getAttribute("data-pmodel")];
+      var pu = tr.querySelector("td.pu");
+      if(pu) pu.innerHTML = "<span class='puc'>" + puLinesHtml(r) + "</span>";
+      var pt = tr.querySelector("td.pt");
+      if(pt) pt.innerHTML = tokenCellHtml(r);
+      var ph = tr.querySelector("td.ph");
+      if(ph) ph.innerHTML = hitRateCellHtml(r);
     });
   }
 

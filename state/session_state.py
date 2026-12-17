@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -182,12 +183,18 @@ class SessionState:
                 if isinstance(cur, bool):
                     value = bool(value)
                 elif isinstance(cur, int):
-                    value = int(float(value))
+                    # 整数不要先转浮点丢精度；兼容旧版 "12.0" 一类文本。
+                    try:
+                        value = int(value)
+                    except ValueError:
+                        value = int(float(value))
                 elif isinstance(cur, float):
                     value = float(value)
+                    if not math.isfinite(value):
+                        continue
                 elif isinstance(cur, str):
                     value = str(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             try:
                 setattr(st, name, value)

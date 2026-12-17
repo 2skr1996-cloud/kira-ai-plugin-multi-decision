@@ -108,6 +108,9 @@ h1{font-size:20px;margin:0;font-weight:600;}
   .s1{background:#8b5cf6;}
   .s2{background:#10b981;}
   .s3{background:#94a3b8;}
+  /* 用户 m03413 图3/图4：占比条从四段变六段（系统 / 摘要 / 历史 / 本轮 / 注入 / 动态），补两种颜色。 */
+  .s4{background:#f59e0b;}
+  .s5{background:#06b6d4;}
   .sysbox{margin:6px 0;border:1px solid var(--line);border-radius:8px;background:var(--soft);padding:6px 9px;}
   .sysbox summary{cursor:pointer;font-size:12px;color:var(--muted);user-select:none;}
   .sysbox summary:hover{color:var(--accent);}
@@ -125,12 +128,6 @@ html[data-theme="dark"] .coldline.in{color:#93c5fd;background:rgba(96,165,250,.1
   .seqh .dim{font-weight:400;color:var(--muted);}
   .msg.pend{opacity:.85;border-left:2px solid var(--accent);}
   .msg.pend .role{color:var(--accent);}
-  .msg.summary{border-left:2px solid #8b5cf6;background:var(--soft);border-radius:0 8px 8px 0;}
-  .msg.summary .role{color:#8b5cf6;display:flex;align-items:center;gap:8px;}
-  .msg.summary .mono{color:var(--muted);}
-  .msg.summary .mini{font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);
-    background:var(--card);color:var(--muted);cursor:pointer;font-weight:400;}
-  .msg.summary .mini:hover{border-color:var(--bad);color:var(--bad);}
   .tail-note{margin-top:8px;padding:7px 10px;border-radius:8px;background:var(--soft);border:1px dashed var(--line);font-size:11.5px;color:var(--muted);line-height:1.6;}
   .trace-hd{margin:14px 0 6px;display:flex;flex-wrap:wrap;gap:7px;align-items:center;font-size:12.5px;font-weight:600;}
   .tk{font-weight:400;font-size:11.5px;color:var(--muted);background:var(--soft);border:1px solid var(--line);
@@ -156,6 +153,7 @@ html[data-theme="dark"] .coldline.in{color:#93c5fd;background:rgba(96,165,250,.1
   /* 输出跟「思考」用同一个块（用户 m33573 图1：同一段轨迹里一个紫块一个绿卡，两个长相），
      只把左边条和字色换掉，字号/行高/内边距/圆角全部一致 */
   .think.out-blk{border-left-color:#10b981;color:var(--text);max-height:32vh;}
+  .think.task-blk{border-left-color:var(--accent);color:var(--text);}
   /* 长内容只随页面滚动，轨迹和系统文本不再各套一层内滚动。 */
   .think,.think.out-blk,.res,.sysbox pre{max-height:none;overflow:visible;}
 .grow{flex:1;}
@@ -234,6 +232,8 @@ html.plugin-on #sw-plugin .tr:after{transform:translateX(20px);}
 .card .metric-sep{font-size:16px;font-weight:400;color:var(--muted);margin:0 9px;}
 /* 副行一律不折行（用户 m02080 图2）：原来插件数据那行会掉到第二行，卡片被撑高、右边还剩一大片空 */
 .card .sub{font-size:11px;line-height:15px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.2px;}
+.card .cost-split{display:flex;flex-wrap:wrap;align-items:center;gap:1px 9px;white-space:normal;}
+.card .cost-split .nowrap{font-variant-numeric:tabular-nums;min-width:0;white-space:normal;overflow-wrap:anywhere;}
 /* v4.84（用户 m09179 第 1 条）→ v4.86（用户 m11062）：插件数据卡试过「右侧七行小清单」，
    卡片被顶得比旁边六张高、字号还得压小；现在回到和其他卡一样的「标题 / 主值 / 副行」三行，
    副行只列最大的两类 + 其余合计，多的类目不再硬塞。 */
@@ -265,6 +265,9 @@ html[data-theme="dark"] .tag.cut{background:rgba(6,182,212,.22);color:#67e8f9;}
 .tag.ok{color:var(--ok);border-color:var(--ok);}
 .tag.bad{color:var(--bad);border-color:var(--bad);}
 .tag.warn{color:var(--warn);border-color:var(--warn);}
+/* 用户 m53816：子代理流程是记录列表里独立的一条，标签用中性色，不跟失败/裁切抢眼。 */
+.tag.flow{background:rgba(99,102,241,.12);color:#4f46e5;border-color:rgba(99,102,241,.4);}
+html[data-theme="dark"] .tag.flow{background:rgba(99,102,241,.2);color:#a5b4fc;border-color:rgba(99,102,241,.5);}
 .empty{padding:36px;text-align:center;color:var(--muted);}
 /* v3.15（用户 m40335）：窗口被重置、还没等到新消息时的居中提示 */
 .waitbox{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;
@@ -395,8 +398,10 @@ html[data-theme="dark"] .list .it .cfg.st .chip.on.hi-dec{background:rgba(167,13
    倒计时胶囊的数字用等宽，秒数往下减的时候宽度不跳。 */
 .list .it .cfg.st .chip.off{color:var(--muted);opacity:.85;}
 .list .it .cfg.st .chip[data-eta]{font-variant-numeric:tabular-nums;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;}
-.list .it .row2{display:flex;align-items:center;gap:6px;margin-top:7px;min-height:16px;}
-.list .it .row2 .st{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
+.list .it .row2{display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;margin-top:7px;min-height:16px;}
+.list .it .row2 .st{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
+.list .it .row2 .subagent-time{max-width:100%;overflow-wrap:anywhere;color:var(--ok);font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;}
+.list .it .row2 .subagent-time:empty{display:none;}
 .list .it .row2 .hint{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--text);}
 .list .it .swm{width:32px;height:18px;margin-left:2px;border-radius:999px;background:var(--line);position:relative;flex:none;cursor:pointer;transition:background .15s;}
 .list .it .swm::after{content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s;}
@@ -468,7 +473,10 @@ html[data-theme="dark"] .list .it .cfg.st .chip.on.hi-dec{background:rgba(167,13
 .trend-lg .hint{font-weight:400;margin-left:4px;}
 .trend-hd .snap-back{margin-left:10px;border-color:#10b981;color:#0e9f6e;}
 /* 用户 m00942 第 4 条：快照编号点一下复制，做成能看出可点的等宽小片。 */
-.trend-hd .snap-id{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;padding:1px 6px;border:1px solid var(--line);border-radius:6px;background:var(--soft);color:var(--text);cursor:pointer;user-select:none;}
+/* 用户 m02104 第 1 条：快照编号这块小片字号小、内边距 1px，混在提示行里会把那一行的
+   行盒顶高 1.15px，下面整块摘要跟着往下挪 1px（实时窗没有它，两块对不齐）。
+   vertical-align:top 让它贴着行盒顶排，不再撑高行盒。 */
+.trend-hd .snap-id{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;padding:1px 6px;border:1px solid var(--line);border-radius:6px;background:var(--soft);color:var(--text);cursor:pointer;user-select:none;vertical-align:top;}
 .trend-hd .snap-id:hover{border-color:var(--accent);color:var(--accent);}
 .trend-hd .snap-id.done{border-color:#10b981;color:#0e9f6e;}
 .trend .bar.live{background:#10b981;}
@@ -490,9 +498,28 @@ html[data-theme="dark"] .list .it .cfg.st .chip.on.hi-dec{background:rgba(167,13
 .mgrp + .mgrp > .mgrp-hd{padding-top:5px;}
 html[data-theme="dark"] .mgrp + .mgrp{border-top-color:rgba(255,255,255,.22);}
 .mgrp.user{background:rgba(59,130,246,.11);}
+.mgrp.user.ref-only{background:rgba(244,114,90,.13);}
 .mgrp.assistant{background:rgba(16,185,129,.11);}
 .mgrp.tool{background:rgba(245,158,11,.10);}
-.mgrp.system,.mgrp.summary{background:rgba(139,92,246,.11);}
+.mgrp.system{background:rgba(139,92,246,.11);}
+.sumout{margin:10px 0 6px;border:1px solid rgba(139,92,246,.28);border-radius:10px;background:rgba(139,92,246,.06);overflow:hidden;}
+.sumout .so-hd{display:flex;align-items:center;gap:8px;padding:6px 10px;background:rgba(139,92,246,.13);border-bottom:1px solid rgba(139,92,246,.22);font-size:12px;}
+.sumout .so-hd b{color:#8b5cf6;}
+.sumout .so-hd .k{color:var(--muted);font-size:11px;}
+.sumout .so-dh{padding:5px 10px 2px;border-top:1px solid rgba(139,92,246,.18);font-size:11px;color:var(--muted);}
+.sumout .sodr{margin:6px 10px 0;padding:5px 8px;border:1px solid rgba(139,92,246,.22);border-radius:8px;background:rgba(255,255,255,.6);}
+.sumout .sodr-hd{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);}
+.sumout .sodr-i{color:#8b5cf6;font-weight:600;}
+.sumout .sodr-r{font-size:10.5px;}
+.sumout .sodr-n{color:var(--fg);font-size:11.5px;}
+.sumout .sodr-t{font-size:10.5px;}
+.sumout .sodr-b{margin-top:3px;font-size:12px;line-height:1.55;color:var(--fg);white-space:pre-wrap;word-break:break-word;}
+.sumout .sodr:last-child{margin-bottom:6px;}
+/* 用户 m03969 图2：暗色主题下白底卡片会把正文压成灰字，这里给暗色单独一档底色。 */
+html[data-theme="dark"] .sumout .sodr{background:rgba(255,255,255,.05);border-color:rgba(167,139,250,.3);}
+html[data-theme="dark"] .sumout .sodr-b{color:var(--fg);}
+.sumout .so-empty{padding:4px 10px 6px;font-size:11px;color:var(--muted);}
+html[data-theme="dark"] .sumout{border-color:rgba(167,139,250,.34);background:rgba(139,92,246,.1);}
 /* 用户 m11094 第 1 条：注入段不画 user 组头，底色也别跟着 user 走。 */
 .mgrp.seg{background:rgba(139,92,246,.07);}
 .mgrp > .mc{margin:0;border:none;border-radius:0;background:transparent;}
@@ -500,6 +527,7 @@ html[data-theme="dark"] .mgrp + .mgrp{border-top-color:rgba(255,255,255,.22);}
 .mgrp > .mc .mc-hd{padding:3px 10px 1px;background:transparent;border-bottom:none;}
 .mgrp > .mc .mc-hd .k{background:rgba(255,255,255,.6);border-color:rgba(0,0,0,.06);}
 .mgrp > .mc .mc-bd{padding:0 12px 5px;}
+/* 用户 m01466 第 1 条：摘要卡的正文比卡头往右偏 2px，看着像没对齐；正文与卡头统一 10px。 */
 /* 用户 m20864 第 6 条：注入卡的正文以前顶着卡头（padding-top:0），标题和第一行糊在一起 */
 .mgrp > .mc.seg .mc-bd{padding-top:6px;}
 .mgrp > .mc.pend{border:none;border-left:2px dashed var(--accent);}
@@ -515,6 +543,29 @@ html[data-theme="dark"] .mgrp + .mgrp{border-top-color:rgba(255,255,255,.22);}
 .skip-ph .mini{flex:none;font-size:11px;line-height:16px;padding:0 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);cursor:pointer;}
 .skip-ph .mini:hover{border-color:var(--accent);color:var(--accent);}
 .skip-bd{margin-top:3px;}
+/* Inline disclosures keep their position in the conversation and use native keyboard actions. */
+.context-fold{min-width:0;max-width:100%;}
+.context-summary{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:12px;color:var(--muted);overflow-wrap:anywhere;}
+.context-summary .context-count,.context-summary .rq{flex:none;}
+.context-fold > summary{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 10px;list-style:none;cursor:pointer;font-size:12px;color:var(--muted);}
+.context-fold > summary::-webkit-details-marker{display:none;}
+.context-fold > summary::before{content:"▸";flex:none;line-height:1;}
+.context-fold[open] > summary::before{content:"▾";}
+.context-fold > summary:hover{background:var(--soft);}
+.context-fold > summary:focus-visible,.skip-fold:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}
+.context-fold .context-sources{min-width:0;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.context-fold[open] .context-sources{white-space:normal;overflow-wrap:anywhere;}
+.context-fold .context-count,.context-fold > summary > .rq,.context-fold .context-action{flex:none;white-space:nowrap;}
+.context-action{margin-left:auto;color:var(--accent);}
+.context-fold:not([open]) > summary .context-action span:last-child,.context-fold[open] > summary .context-action span:first-child{display:none;}
+.context-fold > summary .mgrp-hd{padding:4px 0;flex:1;min-width:0;grid-template-columns:26px minmax(0,1fr);}
+.context-fold > summary .gh-info{min-width:0;}
+.context-fold[open] > summary .gh-nm{white-space:normal;overflow-wrap:anywhere;}
+.context-fold > .mc.seg .mc-hd,.context-fold > .mc.seg .segname,.context-fold > .mc.seg .segbox{overflow-wrap:anywhere;min-width:0;}
+.mc.seg pre.rawtxt,.mc.skip pre.rawtxt{white-space:pre-wrap;overflow-wrap:anywhere;max-height:none;margin:0;}
+.mc.skip .skip-ph .chb{max-width:100%;white-space:normal;overflow-wrap:anywhere;}
+.skip-ph .skip-fold{background:transparent;}
+.subagent-return-card > .thumbs{padding:4px 10px;}
 /* 组内消息悬停：v2.78 把 .mc 的边框去掉后，.mc:hover 的 border-color 就失效了（用户 m32094） */
 .mgrp > .mc:hover{background:rgba(0,0,0,.035);}
 html[data-theme="dark"] .mgrp > .mc:hover{background:rgba(255,255,255,.05);}
@@ -542,16 +593,14 @@ html[data-theme="dark"] .mgrp-hd .gh-blk.on{color:#fbbf24;}
 .mgrp-hd .gh-exp{height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:18px;
   border:1px solid var(--line);background:var(--soft);color:var(--muted);cursor:pointer;flex:0 0 auto;}
 .mgrp-hd .gh-exp:hover{border-color:var(--accent);color:var(--accent);}
-/* 用户 m12387 图1/图2：快照里被拉黑那组的标签以前紧贴名字左侧，跟实时窗口跳过卡
-   右上角那一排不一致。这里让「未进入上下文」把整组标签推到右边，顺序同卡片：
-   未进入上下文 → 已拉黑 → 展开。 */
-.mgrp.blk > .mgrp-hd .gh-info{width:100%;}
-.mgrp.blk > .mgrp-hd .gh-info > .skiptag{margin-left:auto;}
+/* 用户本轮图5：快照里被拉黑那组的「未进入上下文 / 已拉黑 / 展开」紧跟名字后面，
+   不再推到组头右边。窄屏时允许换行，避免和名字挤在一起。 */
+.mgrp-hd .gh-info{flex-wrap:wrap;}
 .mgrp.blk:not(.open) > .mc{display:none;}
-/* 用户 m10867：拉黑组收起后也要能看出「这组没进上下文」——组头外面补一圈虚线，展开后交给卡本身的虚线。 */
-/* 用户 m11246：拉黑组收起时与上下两条消息之间也不留缝。 */
-.mgrp.blk:not(.open){border:1px dashed rgba(147,164,196,.72);border-radius:8px;margin:0;}
-html[data-theme="dark"] .mgrp.blk:not(.open){border-color:rgba(203,213,225,.45);}
+/* 用户 m10867 / m09710：拉黑组不管展开还是收起，都保留同一条虚线，
+   第一条展开的消息才不会看起来像普通历史。 */
+.mgrp.blk{border:1px dashed rgba(147,164,196,.72);border-radius:8px;margin:0;}
+html[data-theme="dark"] .mgrp.blk{border-color:rgba(203,213,225,.45);}
 .mgrp > .mc.user,.mgrp > .mc.assistant,.mgrp > .mc.system{display:grid;grid-template-columns:46px minmax(0,1fr);column-gap:8px;align-items:start;padding:2px 10px 3px;}
 .mgrp > .mc.user > .mc-hd,.mgrp > .mc.assistant > .mc-hd,.mgrp > .mc.system > .mc-hd{grid-column:1;padding:0;background:transparent;border:0;min-height:0;font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;}
 .mgrp > .mc.user > .mc-hd .k:not(.you),.mgrp > .mc.assistant > .mc-hd .k:not(.you){padding:0;background:none;border:0;font-size:11px;color:var(--muted);}
@@ -600,6 +649,11 @@ html[data-theme="dark"] .mgrp.blk:not(.open){border-color:rgba(203,213,225,.45);
 /* 字数紧贴正文末尾的小气泡（用户 m31639） */
 .chb{display:inline-block;margin-left:6px;padding:0 5px;border-radius:8px;background:rgba(0,0,0,.06);font-size:10px;line-height:15px;color:var(--muted);vertical-align:1px;white-space:nowrap;}
 .chb + .chb{margin-left:4px;}
+.reminder-labels{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 4px;}
+.reminder-block{flex:1 1 100%;min-width:0;padding:4px 8px;border-left:2px solid var(--reload);background:var(--reload-soft);}
+.reminder-block .rawtxt{margin-top:2px;overflow-wrap:anywhere;}
+.chb.reminder-source{min-width:0;max-width:100%;margin:0;padding:1px 6px;font-size:12px;line-height:1.5;
+  white-space:normal;overflow-wrap:anywhere;background:var(--reload-soft);color:var(--text);}
 /* 折叠按钮已写字数时，仅隐藏紧邻的重复字数；展开/自动取消折叠后恢复。 */
 .mono.clip + .more[data-label$=" 字）"] + .chb.count,.mono.clip .chb.count{display:none;}
 .chb:first-child{margin-left:0;}
@@ -625,9 +679,10 @@ html[data-theme="dark"] .chb.tag.skiptag{background:rgba(245,158,11,.22);color:#
 html[data-theme="dark"] .chb.tag.mk.ok{background:rgba(16,185,129,.22);color:#6ee7b7;}
 html[data-theme="dark"] .chb.tag.mk.flt{background:rgba(245,158,11,.22);color:#fbbf24;}
 html[data-theme="dark"] .mgrp.user{background:rgba(59,130,246,.18);}
+html[data-theme="dark"] .mgrp.user.ref-only{background:rgba(244,114,90,.20);}
 html[data-theme="dark"] .mgrp.assistant{background:rgba(16,185,129,.18);}
 html[data-theme="dark"] .mgrp.tool{background:rgba(245,158,11,.14);}
-html[data-theme="dark"] .mgrp.system,html[data-theme="dark"] .mgrp.summary{background:rgba(139,92,246,.18);}
+html[data-theme="dark"] .mgrp.system{background:rgba(139,92,246,.18);}
 html[data-theme="dark"] .mgrp.seg{background:rgba(139,92,246,.12);}
 html[data-theme="dark"] .mgrp > .mc + .mc{border-top-color:rgba(255,255,255,.10);}
 html[data-theme="dark"] .mgrp > .mc .mc-hd .k{background:rgba(255,255,255,.09);border-color:rgba(255,255,255,.10);}
@@ -674,16 +729,6 @@ html[data-theme="dark"] .mgrp-hd .gh-nm.dec-name{color:#c4b5fd;}
    改成「弱色键 + 正文值」连着排，跟普通行同一个左边缘。 */
 .segkv .k{color:var(--muted);font-weight:600;margin-right:6px;}
 .segkv .v{color:var(--text);word-break:break-word;}
-.segrow{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:2px 0;
-  border-bottom:1px dashed var(--line);}
-.segrow:last-child{border-bottom:0;}
-.segcell{min-width:0;word-break:break-word;}
-.segcell.idx{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;border:1px solid var(--line);
-  border-radius:5px;color:var(--muted);font-variant-numeric:tabular-nums;}
-.segcell.tag{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;border:1px solid rgba(14,165,233,.35);
-  border-radius:5px;background:rgba(14,165,233,.08);color:#0ea5e9;}
-.segcell.ts{flex:none;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;}
-.segcell.body{flex:1 1 100%;}
 .segfoot{display:inline-flex;align-items:center;gap:6px;margin-top:6px;padding:2px 10px 2px 8px;
   border:1px dashed var(--line);border-radius:999px;background:var(--soft);font-size:11px;color:var(--muted);}
 .segfoot b{font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;}
@@ -696,8 +741,7 @@ html[data-theme="dark"] .mgrp-hd .gh-nm.dec-name{color:#c4b5fd;}
 .segkey{font-family:ui-monospace,Consolas,monospace;}
 html[data-theme="dark"] .segjson{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.10);}
 html[data-theme="dark"] .segkv .k,html[data-theme="dark"] .segjrow .k{color:var(--muted);}
-html[data-theme="dark"] .segcell.idx,html[data-theme="dark"] .segfoot{border-color:rgba(255,255,255,.12);}
-html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);background:rgba(56,189,248,.12);color:#7dd3fc;}
+html[data-theme="dark"] .segfoot{border-color:rgba(255,255,255,.12);}
 /* 用户本轮第 ①②③ 条：注入段通用美化（有序列表 / 引用 / 行内标记 / 可折叠 JSON 树）与 Alife 联动美化。 */
 /* 用户 m15963 第 4 条：通用美化不再给有序列表上编号徽章，编号一律按项目符号排。 */
 .mc.seg .segquote{padding:2px 0 2px 10px;margin:1px 0;border-left:3px solid rgba(14,165,233,.45);
@@ -729,7 +773,7 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
    用户 m29202：作用域、两项计数、会话串保持在同一行，窄屏再自动换行；
    左边加一道竖条，跟下面的条目拉开层级。 */
 .mc.seg .segalife-top{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;
-  margin:0 0 6px;padding:4px 8px;border:0;border-left:2px solid #0ea5e9;
+  margin:0 0 4px;padding:4px 8px;border:0;border-left:2px solid #0ea5e9;
   border-radius:0 6px 6px 0;background:rgba(14,165,233,.05);}
 .mc.seg .segalife-head{display:flex;align-items:center;gap:7px;flex:0 1 auto;flex-wrap:wrap;min-width:0;max-width:100%;}
 .mc.seg .segalife-scopebadge{display:inline-flex;align-items:center;gap:6px;flex:none;
@@ -748,7 +792,7 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
   border:1px solid rgba(14,165,233,.35);border-radius:5px;padding:0 5px;background:rgba(14,165,233,.10);}
 /* 用户 m19461 图2：尾部改成居左的小胶囊，不再是一条通栏虚线 */
 /* 用户 m20864 第 7 条：结尾的小胶囊单独漂在一角；改成一条压在末尾的虚线栏。 */
-.mc.seg .segalife-foot{display:flex;align-items:center;gap:5px;margin:6px 0 0;padding-top:4px;
+.mc.seg .segalife-foot{display:flex;align-items:center;gap:5px;margin:3px 0 0;padding-top:3px;
   border-top:1px dashed var(--line);font-size:10.5px;line-height:15px;color:var(--muted);}
 .mc.seg .segalife-foot b{font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;}
 .mc.seg .segalife-footmark{font-size:12px;letter-spacing:1px;opacity:.75;}
@@ -757,22 +801,22 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
   width:max-content;max-width:100%;}
 /* 用户 m15963 第 3 条：名单以前是一整串铺四行，现在折成可展开的表格。 */
 /* 用户 m20864 第 6 条：名单那条以前整行 muted、跟正文糊在一起，看不出是能点开的名单。 */
-.mc.seg .segalife-alias{margin:0 0 4px;border:0;background:none;}
+.mc.seg .segalife-alias{margin:0 0 2px;border:0;background:none;}
 .mc.seg .segalife-aliashead{display:flex;align-items:center;gap:6px;
   font-size:10.5px;line-height:20px;color:var(--muted);padding:0 2px;}
-.mc.seg .segalife-aliasgrid{display:flex;flex-wrap:wrap;gap:3px;padding:1px 2px 3px 2px;}
+.mc.seg .segalife-aliasgrid{display:flex;flex-wrap:wrap;gap:3px;padding:0 2px 2px 2px;}
 .mc.seg .segalife-aliasrow{display:inline-flex;align-items:center;gap:4px;max-width:100%;
   background:var(--soft);border:1px solid var(--line);border-radius:4px;padding:0 5px;line-height:16px;}
 .mc.seg .segalife-aliasid{font-size:9.5px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);}
 .mc.seg .segalife-aliasnm{font-size:10.5px;color:var(--text);max-width:220px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;}
 .mc.seg .segalife-sec{display:flex;align-items:center;gap:5px;font-size:10.5px;font-weight:700;
-  color:var(--muted);margin:6px 0 2px;letter-spacing:.02em;}
+  color:var(--muted);margin:4px 0 1px;letter-spacing:.02em;}
 .mc.seg .segalife-sec .k{font-weight:600;font-size:10px;line-height:14px;color:var(--muted);
   border:1px solid var(--line);border-radius:4px;padding:0 4px;}
-.mc.seg .segalife-list{margin:0 0 2px;}
+.mc.seg .segalife-list{margin:0 0 1px;}
 .mc.seg .segalife-list:last-child{margin-bottom:0;}
-.mc.seg .segalife-item{display:flex;align-items:baseline;gap:8px;padding:3px 8px 4px 10px;margin:0;
+.mc.seg .segalife-item{display:flex;align-items:baseline;gap:8px;padding:2px 8px 3px 10px;margin:0;
   background:none;border:0;border-left:2px solid rgba(14,165,233,.5);border-bottom:1px solid var(--line);border-radius:0;}
 .mc.seg .segalife-list .segalife-item:last-child{border-bottom:0;}
 .mc.seg .segalife-item:hover{background:var(--soft);}
@@ -796,12 +840,12 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
 .mc.seg .segalife-body{flex:1 1 0%;min-width:0;word-break:break-word;line-height:1.5;font-size:11.8px;}
 .mc.seg .segalife-chain{flex:none;font-size:10.5px;line-height:15px;color:var(--muted);max-width:180px;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;}
-.mc.seg .segalife-star{flex:none;font-size:10.5px;line-height:15px;font-weight:700;color:#f59e0b;}
+.mc.seg .segalife-star{flex:none;min-width:24px;margin-left:2px;text-align:right;font-size:10.5px;line-height:15px;font-weight:700;color:#f59e0b;}
 .mc.seg .segalife-ts{flex:none;font-size:10.5px;line-height:15px;color:var(--muted);white-space:nowrap;
   font-family:ui-monospace,Consolas,monospace;}
 /* 用户 m20864 第 7 条：最近记录以前是一条 flex 行，长正文绕过左侧元信息继续排；
    改成「时间/角色/昵称一行 + 正文一行」，更像一条聊天记录。 */
-.mc.seg .segalife-recent{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;padding:2px 0;
+.mc.seg .segalife-recent{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;padding:1px 0;
   margin:0;border:0;border-top:1px solid var(--line);}
 .mc.seg .segalife-rhead{display:flex;align-items:baseline;gap:5px;margin:0;flex:0 0 auto;max-width:100%;}
 .mc.seg .segalife-rt{font-size:10px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);font-variant-numeric:tabular-nums;}
@@ -818,8 +862,8 @@ html[data-theme="dark"] .segcell.tag{border-color:rgba(56,189,248,.35);backgroun
 .mc.seg .segalife-tool{display:inline-block;margin-left:5px;font-size:10px;line-height:15px;
   font-family:ui-monospace,Consolas,monospace;color:#7c3aed;background:rgba(139,92,246,.12);
   border-radius:4px;padding:0 5px;vertical-align:1px;}
-.mc.seg .segalife-note{margin-top:6px;font-size:11px;color:var(--muted);font-style:italic;}
-.mc.seg .segalife-raw{margin-top:6px;font-size:11.5px;color:var(--muted);}
+.mc.seg .segalife-note{margin-top:4px;font-size:11px;color:var(--muted);font-style:italic;}
+.mc.seg .segalife-raw{margin-top:4px;font-size:11.5px;color:var(--muted);}
 html[data-theme="dark"] .mc.seg .segh{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.10);border-left-color:rgba(56,189,248,.55);}
 html[data-theme="dark"] .mc.seg .segquote{border-left-color:rgba(56,189,248,.5);background:rgba(56,189,248,.08);}
 html[data-theme="dark"] .mc.seg .segbox code{color:#5eead4;}
@@ -1049,6 +1093,8 @@ html[data-theme="dark"] .mc-bd .at{background:rgba(59,130,246,.26);color:#93c5fd
        都是内嵌 data URI，外网图标挂了、内网离线也照样显示。 */
     .mc-bd .qcard .qc-logo.bili{background:#fb7299;border-color:#f2658c;padding:4px;}
     .mc-bd .qcard .qc-logo.heybox{background:#fff;border-color:rgba(16,24,40,.12);padding:4px;}
+    /* 用户 m13271：公众号文章卡用微信绿底 + 白「微」字，不挂 favicon（取不到时是灰问号） */
+    .mc-bd .qcard .qc-logo.wechat{background:#07c160;border-color:#06ad56;color:#fff;letter-spacing:0;}
     /* 用户 m17212 图7：抖音用官方图标（内嵌 data URI，内网/离线照样显示） */
     .mc-bd .qcard .qc-logo.dy{background:#111;border-color:#111;padding:5px;}
     .mc-bd .qcard .qc-logo > img{width:100%;height:100%;object-fit:contain;display:block;}
@@ -1156,6 +1202,7 @@ html[data-theme="dark"] .mc-bd .at{background:rgba(59,130,246,.26);color:#93c5fd
     html[data-theme="dark"] .mc-bd .qcard .qc-logo.bili{background:#fb7299;border-color:#f2658c;}
     html[data-theme="dark"] .mc-bd .qcard .qc-logo.heybox{background:#fff;border-color:rgba(255,255,255,.16);}
     html[data-theme="dark"] .mc-bd .qcard .qc-logo.xianyu{background:#ffe24b;border-color:#ecd23f;}
+    html[data-theme="dark"] .mc-bd .qcard .qc-logo.wechat{background:#07c160;border-color:#06ad56;color:#fff;}
     /* 抖音分享卡（用户 m16357 图1）：以前整段「7.61 复制打开抖音，看看… # 猫猫 # 布偶猫…
         https://v.douyin.com/xxx/ hbN:/ 11/26 :7pm B@T.LJ」当纯文本铺。这里认出链接就画成一张卡：
         链接前那段人话当标题、话题标签单独一行、链接后面的口令碎片扔掉。 */
@@ -1166,6 +1213,9 @@ html[data-theme="dark"] .mc-bd .at{background:rgba(59,130,246,.26);color:#93c5fd
     /* 用户 m10400 图6：抖音标题太长，卡片被撑得老高，改回跟其他分享卡一样截 2 行。
        （v3.69 用户 m21003 第 4 条曾要求「不截、铺完」，这里按新要求收回。） */
     .mc-bd .qcard.dycard .qc-t{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+    /* 用户 m1743（快照 W20261207-140734-577）：一条消息里几十条分享链接时，卡片先只露前 3 张，
+       其余点「还有 N 条分享」再展开——以前 93 张竖排把一条消息撑到 8400px。 */
+    .dy-stack.clip > .qcard:nth-child(n+4){display:none;}
     /* 位置分享卡（用户 m11820 图1/图2）：左边一块地图示意（纯装饰，不是真实地图截图），
        右边地址 + 「位置分享」。以前只显示 app 名 com.tencent.map 和带前缀的 [位置]地址。 */
     .mc-bd .qcard.loc .qcmap{flex:none;border-radius:10px;display:block;box-shadow:inset 0 0 0 1px rgba(16,24,40,.06);}
@@ -1291,6 +1341,13 @@ html[data-theme="dark"] .mc-bd .at{background:rgba(59,130,246,.26);color:#93c5fd
       font-size:11px;line-height:1.3;text-align:center;}
     .thumb.bad.fr{display:flex;align-items:center;justify-content:center;
       border-style:dashed;color:var(--muted);cursor:default;}
+    /* 宿主源站就没下载下来的图不是「已清理」，单独写明未下载（用户反馈第 7 轮图5）。 */
+    .thumb.bad.un::after,
+    .mc-bd .thumb.bad.un::after,
+    .fwd-pop .fp-it .thumb.bad.un::after{content:"图片\A未下载";white-space:pre;
+      font-size:11px;line-height:1.3;text-align:center;}
+    .mc-bd .thumb.bad.un{display:flex;align-items:center;justify-content:center;
+      border-style:dashed;color:var(--muted);cursor:default;}
     /* 正文为空时气泡会落进 flex 图片行，别让它被 stretch 拉成方块（v2.85） */
     .mc-bd .thumbs .chb{align-self:flex-end;margin-bottom:1px;}
     /* 用户 m11091 第 3 条：QQ 官方机器人的 markdown 消息折成一张卡片——
@@ -1411,11 +1468,32 @@ html[data-theme="dark"] .jx .j-b{color:#f9a8d4;}
 .tj-c{color:var(--muted);font-size:10.5px;}
 .tres-ln{white-space:pre-wrap;word-break:break-word;min-height:1.6em;}
 .tres-ln.gap{min-height:.8em;}
+.tres-pretty{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.6;color:var(--text);}
+.tres-pretty .tres-ln{min-height:0;}
+.tres-ph{margin:5px 0 1px;font-weight:700;color:var(--text);word-break:break-word;}
+.tres-ph:first-child{margin-top:0;}
+.tres-ph.lv1{font-size:12.5px;}
+.tres-ph.lv2{font-size:12px;}
+.tres-ph.lv3{font-size:11.5px;}
+.tres-li{position:relative;padding-left:12px;word-break:break-word;}
+.tres-li:before{content:"·";position:absolute;left:2px;color:var(--accent);}
+.tres-quote{border-left:2px solid var(--line);padding-left:6px;color:var(--muted);margin:1px 0;word-break:break-word;}
+.tres-kv{display:flex;gap:6px;word-break:break-word;}
+.tres-kv .k{flex:none;color:var(--muted);}
+.tres-kv .v{color:var(--text);min-width:0;word-break:break-word;}
+.tres-pretty b{font-weight:700;color:var(--text);}
+.tres-pretty code{font-family:inherit;background:var(--soft);border-radius:3px;padding:0 3px;}
 .tres-fold summary{cursor:pointer;color:var(--accent);font-size:11px;line-height:16px;list-style:none;}
 .tres-fold summary::-webkit-details-marker{display:none;}
 .tres-fold summary:before{content:"\25B8 ";font-size:10px;}
 .tres-fold[open] summary:before{content:"\25BE ";}
 .tres-fold > .tres-body.full{margin-top:3px;max-height:420px;}
+.tres-fold .tres-prev{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.65;color:var(--text);}
+.tres-fold .tres-fold-open,.tres-fold .tres-fold-close{margin-left:6px;}
+.tres-fold .tres-fold-close{display:none;}
+.tres-fold[open] .tres-fold-open{display:none;}
+.tres-fold[open] .tres-fold-close{display:inline;}
+.tres-fold[open] .tres-prev{display:none;}
 .tres-empty{color:var(--muted);font-size:11.5px;font-style:italic;}
 html[data-theme="dark"] .tj-k{color:#c4b5fd;}
 html[data-theme="dark"] .tj-s{color:#5eead4;}
@@ -1443,7 +1521,7 @@ tr.round-row td.res{white-space:nowrap;}
 tr.round-row td.res{border:0;border-bottom:1px solid var(--line);}
 tr.round-row:last-child td.res{border-bottom:none;}
 /* 用户 m13442 图1：回复内容一长就换行，整行被撑高。单行省略，完整正文在 title 里。 */
-#ctx-rounds td.rtxt .ell{display:block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+#ctx-rounds td.rtxt .ell{display:block;max-width:260px;margin-left:auto;margin-right:auto;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 /* v4.71（用户 m01516 第 3 条）：快照编号——时间格下面一行小字，等宽，跟时间分得开 */
 #ctx-rounds td.num .snapid{display:block;font-size:10.5px;line-height:1.35;color:var(--muted);
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:-.2px;margin-top:1px;}
@@ -1464,6 +1542,25 @@ tr.round-detail .mini{font-size:11.5px;padding:2px 9px;border-radius:999px;borde
   color:var(--muted);cursor:pointer;background:var(--card);}
 tr.round-detail .mini:hover{color:var(--accent);border-color:var(--accent);}
 tr.round-detail .mini .tag{margin-right:6px;}
+/* 子代理流程详情：整页一条时间轴，任务节点 + 每轮带 agent 轨迹同款数据行（用户 m1521） */
+.flow-tl{position:relative;margin:10px 0 4px;padding-left:20px;border-left:2px solid var(--line);}
+.flow-node{position:relative;margin:0 0 12px;}
+.flow-node:before{content:"";position:absolute;left:-25px;top:9px;width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--card);}
+.flow-task-hd,.flow-rd-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.flow-task-hd{padding:2px 0 0;}
+.flow-task-hd .flow-title{font-weight:600;min-width:0;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.flow-task-hd .tag,.flow-rd-hd .tag{font-size:11px;padding:0 7px;line-height:18px;}
+.flow-task-hd .flow-sid{max-width:240px;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
+.flow-chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;margin:6px 0 0;padding:0 2px;}
+.flow-task-hd .flow-chips,.flow-rd-hd .flow-chips{flex:1 1 auto;min-width:0;margin:0;padding:0;}
+.flow-chips .tk{font-size:11px;font-weight:400;padding:1px 7px;border-radius:999px;background:var(--soft);color:var(--muted);white-space:nowrap;}
+.flow-chips .dim{font-size:12px;}
+.flow-task-bd{margin-top:6px;padding:8px 10px;max-height:180px;overflow:auto;background:var(--soft);border:1px solid var(--line);border-radius:8px;}
+.flow-rd-hd{padding:6px 9px;background:var(--soft);border:1px solid var(--line);border-radius:8px;}
+.flow-rd-no{flex:0 0 50px;width:50px;font-size:12.5px;font-weight:600;white-space:nowrap;}
+.flow-rd-bd{margin-top:6px;padding:9px 10px 5px;background:var(--card);border:1px solid var(--line);border-radius:8px;}
+.flow-rd-bd .lbl{margin:6px 0 3px;}
+.flow-rd-bd .think{margin-bottom:4px;}
 /* ---- 上下文页 ---- */
 /* 用户 m14026 第 1 条：右栏这条底要跟左边「群聊」分组标题对齐（9+20+7+1=37px），
    以前内容只有 34.6px，两栏并排时右边矮一截。 */
@@ -1679,6 +1776,11 @@ html[data-theme="dark"] #ctx-rounds .dcon.cut{color:#67e8f9;}
    .cut 的规则写在 .dec 前面，同特异性下会被后写的紫盖掉，所以这里单独再写一条。 */
 .trend .bar.dec.cut,.trend .bar.dec.cut:hover{background:#f59e0b;}
 .trend-lg .tb.dec{background:#8b5cf6;}
+.trend .bar.force,.trend .bar.force:hover{background:#06b6d4;box-shadow:none;}
+.trend .bar.dec.force,.trend .bar.dec.force:hover{background:#06b6d4;}
+.trend .bar.force.sel{outline-color:#06b6d4;}
+#ctx-rounds .dcon.force{border-color:rgba(6,182,212,.45);background:rgba(6,182,212,.14);color:#0e7490;}
+html[data-theme="dark"] #ctx-rounds .dcon.force{color:#67e8f9;}
 .trend .tline{position:absolute;left:0;right:0;border-top:1px dashed var(--bad);opacity:.55;pointer-events:none;}
 .trend .tline span{position:absolute;right:0;top:-14px;font-size:10.5px;color:var(--bad);background:var(--panel);padding:0 3px;border-radius:3px;}
 .trend-hd{display:flex;align-items:center;gap:6px;margin:8px 12px 0;font-size:12px;color:var(--muted);}
@@ -1819,7 +1921,7 @@ html[data-theme="dark"] #ctx-rounds .dcon.cut{color:#67e8f9;}
   #ctx-rounds .tbl tr.round-detail td{display:block;padding:8px 10px 10px;border:0;text-align:left;}
   #ctx-rounds .tbl tr.round-detail td::before{content:none;}
 
-  /* --- 7b. .mini 小胶囊（展开 / 收起 / 清空摘要 / 返回实时）也是可点的：
+  /* --- 7b. .mini 小胶囊（展开 / 收起 / 返回实时）也是可点的：
      视觉尺寸不动，用伪元素把命中区撑到 40px，免得把消息头撑高 --- */
   .mini{position:relative;}
   .mini::after{content:"";position:absolute;left:-6px;right:-6px;top:50%;

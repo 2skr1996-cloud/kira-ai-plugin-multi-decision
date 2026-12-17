@@ -40,7 +40,6 @@ def _grid_fn():
         from window.manager import _grid_jpeg  # type: ignore
     _GRID_FN = _grid_jpeg
     return _GRID_FN
-    return _GRID_FN
 
 
 _IDXS_FN = None

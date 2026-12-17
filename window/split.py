@@ -15,9 +15,16 @@ from __future__ import annotations
 
 import hashlib
 import re
+from pathlib import Path
 from typing import Any, List
 
 from .buffer import _get, clone_message
+
+from ..state.image_labels import (
+    LABEL_RE, TOOL_MEDIA_PREFIX, _IMAGE_PLACEHOLDER, _QUOTE_SPAN_OPENERS,
+    digest_of_path, image_path_of, is_tool_media_message,
+    label_tool_media_images, strip_own_image_placeholders,
+)
 
 #: 一条消息的行首。正文里自带换行时，后续行不匹配这个模式，自然归到上一条。
 _HEAD_RE = re.compile(r"^\[(\d{1,2}:\d{2})\]\s*\[message_id:\s*([^\]]{1,200})\]")
@@ -89,6 +96,15 @@ def split_assistant_content(content: Any) -> List[Any]:
     for i, seg in enumerate(segs):
         # 段前面还有正文的（比如「这就去」），跟着第一段走，别丢
         out.append((pre + "\n" + seg) if (i == 0 and pre) else seg)
+    # A provider can finish after XML parsing. Keep its receipt with the sticker
+    # when a batch of <msg> bubbles is split, not with an unrelated text bubble.
+    if "<sticker_plus>" in content:
+        tail = content[content.rfind(segs[-1]) + len(segs[-1]):]
+        records = re.findall(r"<system_reminder>已随本条消息发送表情包：编号[0-9]+（[^<>]*?）</system_reminder>", tail)
+        targets = [i for i, one in enumerate(out) if "<sticker_plus>" in one]
+        if len(records) == len(targets):
+            for index, record in zip(targets, records):
+                out[index] += "\n" + record
     return out
 
 
@@ -139,7 +155,6 @@ _META_RE = re.compile(
 #: 用户 m22683：引用块里的 @ 不算「本条艾特了机器人」——引用的是别人说的话，
 #: 里面 @ 了谁跟这条消息无关。引用 / 转发 / 卡片一律是行首的方括号段（括号配平），
 #: 剥掉之后再判昵称。
-_QUOTE_SPAN_OPENERS = ("[Reply ID:", "[Forward", "[Json card")
 
 
 def _strip_quote_spans(text: str) -> str:
@@ -513,10 +528,15 @@ def _with_refs(content, refs) -> list:
     return list(rest) + list(refs)
 
 
-_IMAGE_PLACEHOLDER = "[Image attached]"
 
 
-def _trim_quoted_images(messages):
+def direct_image_slots(text):
+    """本人正文的发图位置，不把引用、转发和卡片内的占位当成另发。"""
+    own = _strip_quote_spans(text)
+    return sum(own.count(marker) for marker in (_IMAGE_PLACEHOLDER, "[Sticker attached]", "[图片]", "[表情]"))
+
+
+def _trim_quoted_images(messages, *, preserve_numbered=False):
     """丢掉引用 / 合并转发里带进来的图片（v2.55，用户 m26768）。
 
     框架的 MessageMediaService.iter_images 会递归进 Reply.chain 和 Forward.chains
@@ -537,8 +557,21 @@ def _trim_quoted_images(messages):
         if len(managed) <= 1:
             out.append(m)
             continue
+        # 已发送的快照用独立图号代替了正文占位。只有每张图都紧跟自己的
+        # 非重复图号时才保留，普通引用文字里的「图 #N」不能作为凭证。
+        if preserve_numbered and all(
+            i and _get(content[i - 1], "type") == "text"
+            and (label := str(_get(content[i - 1], "text") or "").strip()).startswith("〔图 ")
+            and LABEL_RE.fullmatch(label)
+            for i, part in enumerate(content) if _ref_owner(part)
+        ):
+            out.append(m)
+            continue
         text = _plain_text(content)
-        n_ph = text.count(_IMAGE_PLACEHOLDER) + text.count("[Sticker attached]")
+        # 中文正文也有逐张占位；引用或转发预览里的中文占位不算作本人另发的图。
+        own = _strip_quote_spans(text)
+        n_ph = (text.count(_IMAGE_PLACEHOLDER) + text.count("[Sticker attached]")
+                + own.count("[图片]") + own.count("[表情]"))
         if len(managed) <= n_ph:
             out.append(m)
             continue
@@ -565,7 +598,7 @@ def _trim_quoted_images(messages):
     return out if touched else messages
 
 
-def regroup_images(messages):
+def regroup_images(messages, *, preserve_numbered=False):
     """把挂错消息的图片挪回它真正的主人（v2.54，用户 m26465）。
 
     框架 assemble 阶段会把本批所有消息的图片统统塞进最后一条 user
@@ -618,7 +651,7 @@ def regroup_images(messages):
         changed[i] = True
 
     if not orphans:
-        return _trim_quoted_images(msgs)
+        return _trim_quoted_images(msgs, preserve_numbered=preserve_numbered)
 
     owner_index = {}
     for i, hs in enumerate(hashes):

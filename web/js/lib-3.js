@@ -72,7 +72,10 @@
       var p = obj.path || "", direct = obj.url || "";
       // 用户 m02993 图11：缺失占位没有 path，先判 missing 再判空，否则占位被吞。
       if(obj.missing){
-        out += "<span class='thumb bad'></span>";
+        // 宿主源站就没下载下来的图（file_type=unavailable）不是被清理，文案分开。
+        var un = obj.missing_kind === "unavailable";
+        out += "<span class='thumb bad" + (un ? " un" : "") + "'" +
+               (un ? " title='源站未提供这张图，不是被清理'" : "") + "></span>";
         return;
       }
       if(!p && !direct) return;
@@ -88,9 +91,45 @@
     });
     return out ? "<div class='thumbs'>" + out + "</div>" : "";
   }
+  // 用户 m31711：插件补写的表情发送行，美化档要看到实际发出的那张图。
+  // 记录里的「编号N」就是增强插件的表情编号，按它取图；老记录没存媒体也能补上。
+  // 对照与原文不画图（mediaHtml 先按档位拦掉），编号缺失时仍只显示文字。
+  var STICKER_IMAGE = "/api/plugin/kira-ai-plugin-sticker-plus/emojis/";
+  // 本轮那条的正文就是标签；更早的历史消息存的是带标签的原文，编号在宿主回执里，
+  // 两条路都认。没有回执（没真发出去）就返回空，不凭空造一张。
+  function stickerIdOf(m){
+    if(!m || (m.role && m.role !== "assistant")) return "";
+    var hit = /^\s*\[表情包\]\s*编号\s*(\d+)/.exec(String(m.text || "")) ||
+              /已随本条消息发送表情包：编号\s*(\d+)/.exec(String(m.raw || m.text || ""));
+    return hit ? hit[1] : "";
+  }
+  function stickerFallbackText(m){
+    var label = /^\s*(\[表情包\][^\n]*)/.exec(String(m && m.text || ""));
+    if(label) return label[1].trim();
+    var ack = /已随本条消息发送表情包：\s*(编号\s*\d+（[^）]*）)/.exec(String((m && (m.raw || m.text)) || ""));
+    return ack ? "[表情包] " + ack[1].trim() : "";
+  }
+  // 取图失败时把文字露出来，不留一个空占位（用户 m31711 要求美化只留图，但图没了得有话说）。
+  function stickerThumbsHtml(m){
+    var id = stickerIdOf(m);
+    if(!id) return "";
+    var url = STICKER_IMAGE + id + "/image";
+    var fb = stickerFallbackText(m);
+    var onerr = "onerror=\"if(!this.getAttribute('data-retry')){this.setAttribute('data-retry','1');" +
+                "this.src=this.getAttribute('data-src')+'?r='+Date.now();return;}" +
+                "var n=this.parentNode;n.className='thumb bad fr';n.removeAttribute('data-img');" +
+                "n.removeAttribute('role');n.removeAttribute('tabindex');" +
+                "var w=n.parentNode;if(w){var f=w.querySelector('.sticker-fb');if(f)f.hidden=false;}" +
+                "n.removeChild(this);\"";
+    return "<span class='sticker-wrap'><span class='thumb sticker' role='button' tabindex='0'" +
+           " data-img='" + esc(url) + "' data-imgt='表情'>" +
+           "<img loading='lazy' decoding='async' data-src='" + esc(url) + "' src='" + esc(url) +
+           "' alt='表情' " + onerr + "></span>" +
+           "<span class='sticker-fb' hidden>" + esc(fb || "表情发送失败") + "</span></span>";
+  }
   function mediaHtml(m, mode){
     if(mode === "mixed" || mode === "raw") return "";
-    return thumbsHtml(m && m.media);
+    return thumbsHtml(m && m.media) || stickerThumbsHtml(m);
   }
   // 用户本轮图1/图2：美化后的元素顺序要跟原文一致。
   // 以前图片统一堆在正文前面（引用 → @ → 图 → 文字），现在按正文里 [图片]
@@ -163,6 +202,7 @@
   // 用户第 4 条（B 站链接美化）：群里同一条消息里可能有两种长相，窗口里都只是纯文本——
   //   【标题】 https://www.bilibili.com/video/BV1xx411c7mD?p=1
   //   【标题】 https://b23.tv/xxxxx
+  //   【标题】 https://bili2233.cn/xxxxx
   // 统一画成和分享卡（cardHtml）同一套的 .qcard 小卡：左边 B 图标、中间标题、
   // 脚下来源域名 + 「打开」，整张卡是一个 <a>。只认 http(s)（走 safeWebUrl 校验），
   // 标题和链接一律 esc 后拼字符串，不拼 innerHTML。
@@ -172,7 +212,7 @@
     // 后面的中文连标点一起吞进 href（用户第 4 条）
     // 用户 m02993 图9：直播平台也在里面，但 biliHtml 只给「认得出是直播间」的
     // 非 B 站链接画卡，点播页（youtube.com/watch、twitch.tv/videos）照旧留文本。
-    return /(https?:\/\/(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|mp\.weixin\.qq\.com|youtube\.com|youtu\.be|twitch\.tv|douyin\.com|douyu\.com|huya\.com|kuaishou\.com)\/[^\s<>"'「」【】\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]*)/g;
+    return /(https?:\/\/(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|bili2233\.cn|mp\.weixin\.qq\.com|youtube\.com|youtu\.be|twitch\.tv|douyin\.com|douyu\.com|huya\.com|kuaishou\.com)\/[^\s<>"'「」【】\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]*)/g;
   }
   // 链接前面紧贴的【标题】：标题里可能还套一层【第14集】，
   // 所以从后往前按【】配平找起点，不能简单地 indexOf("【")
@@ -204,10 +244,12 @@
     return "";
   }
   function isWechatUrl(url){
-    return /^https?:\/\/mp\.weixin\.qq\.com\/s\//i.test(String(url || ""));
+    // 用户 m13271：公众号文章有两种长相——旧式 /s/<id>，以及分享出来的 /s?__biz=… 长链接。
+    // 以前只认 /s/，带问号的那种就漏成一行纯文本，既不成卡，后面还挂着「拉黑」。
+    return /^https?:\/\/mp\.weixin\.qq\.com\/s(?:[\/?#]|$)/i.test(String(url || ""));
   }
   function biliHtml(text, renderText){
-    // 用户第 4 条：正文 / 引用原话里的 B 站链接（bilibili.com 与 b23.tv 两种长相）
+    // 用户第 4 条：正文 / 引用原话里的 B 站链接（bilibili.com、b23.tv、bili2233.cn 几种长相）
     // 统一画成可点的小卡，视觉跟分享卡（.qcard）一套；只放行 http(s)，
     // 标题和链接一律 esc 后拼字符串，不拼 innerHTML
     var src = String(text || ""), re = biliPattern(), out = "", end = 0, m;
@@ -223,14 +265,15 @@
       // 固定标题的站内卡；链接前面若带了【标题】，就用那个标题。
       if(isWechatUrl(href)){
         out += renderText(cut.pre) +
-               cardHtml({ app: "微信公众号", title: cut.title || "微信公众号文章", url: href });
+               cardHtml({ app: "微信公众号", title: cut.title || "微信公众号文章", url: href,
+                          lt: cut.title ? 0 : 1 });
         end = m.index + raw.length - tail.length;
         continue;
       }
       // 用户 m02993 图9：非 B 站域名只有认得出是直播间才画卡，否则整段留给文本
       var live = liveInfo(href), hh = "";
       try { hh = new URL(href).hostname.replace(/^www\./, "").toLowerCase(); } catch(e2){ hh = ""; }
-      if(!/(^|\.)(bilibili\.com|b23\.tv)$/.test(hh) && !live) continue;
+      if(!/(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$/.test(hh) && !live) continue;
       // 用户 m02993 图9：卡片的标题位写清是哪种内容，别一律「哔哩哔哩视频」；
       // 直播间写「直播间 <房号>」，配 LIVE 图标 + 红色「直播」徽标。
       var kind = live ? "直播" : biliKind(href);
@@ -261,7 +304,8 @@
       // 微信文章和 B 站链接一样先抽出来，正文不会被卡在 .mono 里掉到下一行
       if(isWechatUrl(href)){
         rest += cut.pre;
-        html += cardHtml({ app: "微信公众号", title: cut.title || "微信公众号文章", url: href });
+        html += cardHtml({ app: "微信公众号", title: cut.title || "微信公众号文章", url: href,
+                           lt: cut.title ? 0 : 1 });
         end = m.index + raw.length - tail.length;
         hit = true;
         continue;
@@ -269,7 +313,7 @@
       var hh = "", live = liveInfo(href);
       try { hh = new URL(href).hostname.replace(/^www\./, "").toLowerCase(); } catch(e3){ hh = ""; }
       // 只有 B 站自己（以及认得出的直播间）才抽成卡，别的平台留给 richText 原样画
-      if(!/(^|\.)(bilibili\.com|b23\.tv)$/.test(hh) && !live) continue;
+      if(!/(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$/.test(hh) && !live) continue;
       var kind = live ? "直播" : biliKind(href);
       var defTitle = live ? ("直播间" + (live.room ? " " + live.room : ""))
                           : (kind ? ("哔哩哔哩" + kind) : "哔哩哔哩链接");
@@ -814,6 +858,7 @@
     // 被拉黑 / 跳过这类消息的标签必须落在卡片里；正文为空或最后一段是图时，
     // QQMD_TAIL 没地方可插，补一个卡内小尾巴（用户 m10535）。
     if(tailExtra && bd.indexOf(tailExtra) < 0) bd += "<div class='mc-tail'>" + tailExtra + "</div>";
+    bd = reminderLabels(m, mode) + bd;
     if(grp){
       if(ats) bd = "<div class='segh'>" + ats + "</div>" + bd;
       return "<div class='mc user botcard'><div class='mc-hd'>" +
@@ -840,29 +885,76 @@
     return ids.length ? (" data-mid='" + esc(ids.join(" ")) + "'") : "";
   }
 
+  // Provenance comes only from the sidecar. Never scan ordinary text for tags.
+  function reminderBadge(r, number){
+    var source = typeof r.source === "string" ? r.source.trim() : "";
+    var origin = r.kind === "framework" ? "框架" :
+      (r.kind === "plugin" && source ? "插件注入 · <bdi>" + esc(source) + "</bdi>" : "来源未知");
+    return "<span class='chb reminder-source'>" + (number ? number + " · " : "") + "系统提醒 · " + origin + "</span>";
+  }
+  function reminderLabels(m, mode){
+    if(mode === "raw" || !Array.isArray(m.mdp_reminders) || m.role === "tool" || m.tool_call_id || isToolNoteMsg(m)) return "";
+    var original = displayTextOf(m), text = String(m.text || "");
+    var rows = m.mdp_reminders.filter(function(r){
+      return r && typeof r.text === "string" && r.text.trim() &&
+        (r.kind === "plugin" || r.kind === "framework" || r.kind === "unknown") &&
+        (original.indexOf(r.text) >= 0 || text.indexOf(r.text) >= 0);
+    });
+    if(!rows.length) return "";
+    // parseAssistant emits only the <msg> bodies. Render their recorded suffixes once.
+    var assistant = mode === "pretty" && m.role === "assistant";
+    return "<div class='reminder-labels'>" + rows.map(function(r, i){
+      var badge = reminderBadge(r, rows.length > 1 ? i + 1 : 0);
+      if(!assistant || (text.indexOf("</msg>") < 0 && text.indexOf(r.text) >= 0)) return badge;
+      return "<div class='reminder-block'>" + badge + bodyHtml(r.text, "", 0, "rawtxt") + "</div>";
+    }).join("") + "</div>";
+  }
+  // When a packed row is split, do not copy its sources onto every speaker.
+  function remindersInPart(rows, text, whole){
+    if(!Array.isArray(rows)) return;
+    return rows.filter(function(r){
+      return r && typeof r.text === "string" && text.indexOf(r.text) >= 0 &&
+        whole.indexOf(r.text) === whole.lastIndexOf(r.text);
+    });
+  }
   function mcHtml(m, idx, mode, extra, preMeta, ts, grp, tailExtra, chipInCard){
     var role = m.role || "?";
-    var ex = extra || "";
-    if(role === "summary"){
-      return "<div class='mc summary'><div class='mc-hd'><span class='rq system'>" + idx + " · 中期摘要</span>" +
-             "<span class='k'>" + (mode === "mixed" ? rawOf(m).length : m.chars) + " 字</span><span class='grow'></span>" +
-             "<span class='mini' data-sumclear='1'>清空摘要</span></div>" +
-             "<div class='mc-bd'>" + bodyHtml(mode === "mixed" ? rawOf(m) : m.text, "(空)", 0, mode === "mixed" ? "rawtxt" : "") + "</div></div>";
+    // 跨分钟回复必须使用回执本身的时间，不继承上一条触发消息；
+    // 回执 raw 带 [HH:MM] 前缀，原文无前缀时还有数字发送时间 m.ts。
+    if(role === "assistant"){
+      var sentAt = null, atSources = [m.raw_original, m.raw];
+      for(var ai = 0; ai < atSources.length && !sentAt; ai++){
+        if(typeof atSources[ai] === "string")
+          sentAt = atSources[ai].match(/^[[]([0-9]{1,2}:[0-9]{2})(?::[0-9]{2})?]/);
+      }
+      if(sentAt) m = Object.assign({}, m, {at:sentAt[1]});
+      else if(!m.at && isFinite(Number(m.ts)) && Number(m.ts) > 0)
+        m = Object.assign({}, m, {at:fmtTime(Number(m.ts)).slice(6, 11)});
     }
+    var ex = extra || "";
     // mixed（对照档）要看到的就是原文，不能拿被转换过的展示文本充数
-    var raw = (mode === "mixed") ? rawOf(m) : (m.text || "");
+    var raw = (mode === "mixed") ? rawExactOf(m) : (m.text || "");
+    if(mode === "mixed") raw = rawTrimTail(raw);
+    if(mode === "pretty" && role === "assistant"){
+      var numberedBody = stripSummaryIndex(raw);
+      if(numberedBody !== raw){
+        // Keep the timestamp for the assistant renderer and the original text for raw/mixed.
+        raw = numberedBody.replace(/^(\[\d{1,2}:\d{2}\][ \t]*)?\[\s*对(?:当前聊天消息|以上聊天记录)的决策建议\s*\][ \t]*/, "$1");
+        m = Object.assign({}, m, {text: raw});
+      }
+    }
     // v4.37（用户 m20164）：后端给每条 assistant 补 who = bot 显示名（樱井桃华），注记那几条
     // 也被补上了，而 name 才是「对当前聊天消息的决策建议」。对照档补名字时走 noteNameOf，
     // 不然原文头上会多一个 [樱井桃华]，跟原文模式对不上。
     // 工具回调的时间在 m.at 里（view_of 把 [HH:MM] 剥出去了），对照档不能拿
     // 上一条 user 的时间顶——异步工具的结果可能晚好几分钟。
-    if(mode === "mixed" && role === "assistant") raw = botRawHead(raw, noteNameOf(m) || m.who || m.name || "",
+    if(mode === "mixed" && role === "assistant" && !rawHasExact(m)) raw = botRawHead(raw, noteNameOf(m) || m.who || m.name || "",
       (isToolNoteMsg(m) && m.at) ? String(m.at) : ts);
     // v3.63（用户 m18492 图2）：对照档只渲染正文，工具调用那一整段（[tool_calls] … JSON）根本不在原文里，
     // 「原文 ↔ 美化」就核对不了工具参数。这里按请求页的原文格式补在正文末尾。
     if(mode === "mixed" && role === "assistant"){
       var tcLine = tcRawLine(m);
-      if(tcLine) raw = String(raw).replace(/\s+$/, "") + "\n" + tcLine;
+      if(tcLine) raw = (raw ? raw + "\n" : "") + tcLine;
     }
     if(mode === "mixed"){
       // 后端 chars 是展示正文口径，对照必须统计当前原文（含元数据与空白）。
@@ -871,28 +963,33 @@
       // 「1 · assis」（用户 m32956 图3）。组内改成左列只放时间，这些标签
       // 挪到正文末尾一行小字。
       var mixNote = "<div class='mixnote'>" + esc(role) +
+                    (role === "tool" && m.name ? " · " + esc(m.name) : "") +
                     (m.tools ? " · tool_calls ×" + m.tools : "") +
                     (m.tool_call_id ? " · " + esc(m.tool_call_id) : "") +
                     " · " + rawChars + " 字 · 原文</div>";
+      var mixBody = rawHasExact(m) && m.raw_pictures ? rawTrimTail(rawExactOf(m, m.raw_pictures)) : null;
+      if(mixBody != null && tcLine) mixBody = (mixBody ? mixBody + "\n" : "") + esc(tcLine);
+      var mixedHtml = mixBody != null ? "<div class='mono rawtxt'>" + (mixBody || "(空)") + "</div>"
+        : bodyHtml(raw, "(空)", 0, "rawtxt", true);
+      if(m.source_mid) mixedHtml = "<div class='mixnote'>原消息 ID: " + esc(m.source_mid) + "</div>" + mixedHtml;
       if(grp){
         // 组内的这些标签由组头右侧的 .gh-note 显示（见 mixNoteOf），正文下面不再多一行
-        return "<div class='mc " + esc(role) + "'><div class='mc-hd'>" + tsBlock(ts, true) + "</div>" +
-               "<div class='mc-bd'>" + bodyHtml(raw, "(空)", 0, "rawtxt", (role === "assistant" || role === "system")) + "</div></div>";
+        return "<div class='mc " + esc(role) + "'><div class='mc-hd'>" + tsBlock(m.at || ts, true) + "</div>" +
+               "<div class='mc-bd'>" + (role === "tool" || m.tool_call_id ? mixNote : "") + reminderLabels(m, mode) + mixedHtml + "</div></div>";
       }
       var hd = "<span class='rq " + esc(role) + "'>" + idx + " · " + esc(role) + "</span>" + ex +
                (m.tools ? "<span class='k'>tool_calls ×" + m.tools + "</span>" : "") +
                (m.tool_call_id ? "<span class='k'>" + esc(m.tool_call_id) + "</span>" : "") +
                "<span class='k'>" + rawChars + " 字</span><span class='grow'></span><span>原文</span>";
       return "<div class='mc " + esc(role) + "'><div class='mc-hd'>" + hd + "</div>" +
-             "<div class='mc-bd'>" + bodyHtml(raw, "(空)", 0, "rawtxt", (role === "assistant" || role === "system")) + "</div></div>";
+             "<div class='mc-bd'>" + reminderLabels(m, mode) + mixedHtml + "</div></div>";
     }
     var ownerDisplay = displayOf(m, m.media);
     // 用户 m21787 图3/图4：美化档显示聊天里原本那张图（后端按 message_id 回索引取的 orig_media）。
     // 只认调用方显式打的 origMedia 标记，请求快照那边照旧看模型侧那一份。
     if(mode === "pretty" && m.origMedia && ownerDisplay.orig && ownerDisplay.orig.length) ownerDisplay.own = ownerDisplay.orig;
-    // 用户 m10400 图3：框架会把被引用那条消息的图也挂到引用它的消息上，引用块画一遍、
-    // 正文再画一遍就是重复。引用块已经画了同一批图时，正文这份不再画。
-    if(ownerDisplay.reply && ownerDisplay.reply.media && ownerDisplay.reply.media.length && ownerDisplay.own.length){
+    // 只收掉归属未知的原图回填；原生链已确认的自带图可能恰好与引用图相同，不能按路径删。
+    if(!ownerDisplay.known && ownerDisplay.reply && ownerDisplay.reply.media && ownerDisplay.reply.media.length && ownerDisplay.own.length){
       var _qset = Object.create(null);
       ownerDisplay.reply.media.forEach(function(r){
         var _p = (typeof r === "string") ? r : String((r && (r.path || r.url)) || "");
@@ -986,6 +1083,8 @@
         var hasPart = !!(p.meta.card || p.meta.fwd || p.meta.file ||
                          (m.files && m.files.length) || (m.media && m.media.length) || neutralMedia.length);
         var bodyTxt = tidyBody2(p.body, m.media && m.media.length);
+        // 用户本轮图5：转发卡里已经画了那些图，正文里系统补的〔图 #N〕标签不再漏到卡外。
+        if(fwdIn) bodyTxt = bodyTxt.replace(/〔(?:同)?图 #\d+〕/g, "").trim();
         // 用户本轮图1/图2：图片原来统一堆在正文前面，看着像「引用 → @ → 图 → 文字」。
         // 占位数和图片数正好对得上时，改成按占位在原文里的位置逐张插回去，
         // 于是美化后的顺序跟用户当初打的顺序一致。
@@ -1029,8 +1128,12 @@
           : bodyHtml(bodyTxt, hasPart ? null : "(这条只有元数据，正文是空的)");
         // 无槽位的老附件无法恢复原始坐标：引用/卡片/已知正文优先，附图保守尾随。
         // 不把附图交给 tailChip，字数/待发标签仍紧贴文字末尾。
-        bd2 = chipInto(partHtml, bodyPart, chipU, chipInCard) +
-              ((fwdIn || inQuote) || inlPlan ? "" : mediaHtml(m, mode));
+        var mediaAfter = ((fwdIn || inQuote) || inlPlan) ? "" : mediaHtml(m, mode);
+        // 用户本轮图2：美化档里正文长到要「展开」的消息，图片放到正文前面；短消息保持先字后图。
+        var mediaFirst = mode === "pretty" && !!mediaAfter && !partHtml &&
+                         estLines(bodyTxt) > FOLD_LINES;
+        bd2 = mediaFirst ? (mediaAfter + chipInto(partHtml, bodyPart, chipU, chipInCard))
+                         : (chipInto(partHtml, bodyPart, chipU, chipInCard) + mediaAfter);
         }
       } else {
         // 多条拼在一起时，每条各自带一行「时间 昵称」，中间用虚线隔开。
@@ -1056,6 +1159,8 @@
           var segHasImg = !!(segOut && segOut.length);
           // 用户本轮图1/图2：这一段自己的图也按段内 [图片] 占位的位置插回去。
           var segRaw = tidyBody2(q.body, claims ? segHasImg : (m.media && m.media.length));
+          // 用户本轮图5：这一段的转发卡已经画了图，正文里的〔图 #N〕标签不再漏出来。
+          if(segFwd) segRaw = segRaw.replace(/〔(?:同)?图 #\d+〕/g, "").trim();
           var segInl = planInlineMedia(segRaw, segOut, mode);
           var segBody = stripMediaTags(
             segRaw,
@@ -1082,7 +1187,7 @@
       }
       bd2 += unassignedMediaHtml(neutralMedia, mode);
       return "<div class='mc user'" + midAttrOf(m, parts) + "><div class='mc-hd'>" + h2 + "</div>" +
-             "<div class='mc-bd'>" + bd2 + "</div></div>";
+             "<div class='mc-bd'>" + reminderLabels(m, mode) + bd2 + "</div></div>";
     }
     if(role === "assistant"){
       // 插件在发出去的那份上加了名字，这里把它拆成头部徽章，正文不再重复。
@@ -1122,11 +1227,16 @@
       var toolNote = isToolNoteMsg(m);
       var toolMedia = toolNote ? mediaHtml(m, mode) : "";
       var segs = parseAssistant(body), bd = toolNote ? "" : mediaHtml(m, mode);
+      // 用户 m33333：整条只有一张表情时，美化档只留图，不再显示「[表情包] 编号N（…）」那行字，
+      // 字数气泡也一起收掉；带文字的消息照旧，图没了由缩略图自己的兜底文字顶上来。
+      var stickerOnly = mode === "pretty" && !!stickerIdOf(m) && segs.length === 1 &&
+        /^\s*(?:\[\d{1,2}:\d{2}\]\s*)?\[表情包\]\s*编号\s*\d+/.test(String(segs[0].text || ""));
       // v3.69（用户 m21003 第 4 条）：正文是抖音分享卡时不挂「N 字」
       var dyAsst = !!douyinCard(body) || segs.some(function(x){ return !!douyinCard(x.text); });
-      var chipA = grp ? ((m.chars && !dyAsst ? "<span class='chb count'>" + m.chars + " 字</span>" : "") +
+      var chipA = grp ? ((m.chars && !dyAsst && !stickerOnly ? "<span class='chb count'>" + m.chars + " 字</span>" : "") +
                          (tailExtra || "")) : "";
       segs.forEach(function(s, si){
+        if(stickerOnly) return;
         var em = s.emojis.map(function(x){ return emojiHtml(x); }).join("");
         // 表情要贴在正文那一行的末尾：bodyHtml 给的是 <div class='mono'>，
         // 直接拼在后面会掉到下一行独占一行（用户 m33778 图8）。tailChip 正好插在 </div> 前。
@@ -1146,7 +1256,7 @@
       if(tcl.length) bd += "<div class='tcall-wrap'>" + toolCallList(tcl) + "</div>";
       // 工具回调的图排在提示后面（用户 m21297 图2/图3：先提示、后图）
       if(toolNote) bd += toolMedia;
-      bd += unassignedMediaHtml(neutralMedia, mode);
+      bd += unassignedMediaHtml(neutralMedia, mode) + reminderLabels(m, mode);
       if(grp){
         // 组内：名字在组头，左列只放时间；时间从正文里剥出来了（ts 变量）
         // v3.60（用户 m17581 第 5 条）：这一条只有工具调用、没有正文时打上 callonly，
@@ -1184,7 +1294,7 @@
       : toolBodyHtml(raw, tj);
     if(role === "system" && grp) h4 = "";
     return "<div class='mc " + esc(role) + (failed ? " fail" : "") + "'><div class='mc-hd'>" + h4 + "</div>" +
-           "<div class='mc-bd'>" + body4 + "</div></div>";
+           "<div class='mc-bd'>" + reminderLabels(m, mode) + body4 + "</div></div>";
   }
 
   // 原文内容：content 是什么就给什么。多模态数组照样按原样序列化，
@@ -1212,10 +1322,30 @@
     return out;
   }
 
+  // Keep textual fields readable without serializing embedded media or byte buffers.
+  function safePartValue(key, value){
+    if(/(?:base64|b64_json|binary|bytes|audio_data|image_data|video_data)/i.test(key) ||
+       (typeof ArrayBuffer !== "undefined" && (ArrayBuffer.isView(value) || value instanceof ArrayBuffer))) return "[媒体数据]";
+    if(key === "data" && ((Array.isArray(value) && value.length && value.every(function(n){return typeof n === "number";})) || (typeof value === "string" &&
+       (/image|audio|video|file|buffer|base64/i.test(this.type || this.mime || this.media_type || "") ||
+        /^[a-z0-9+/=_-]{64,}$/i.test(value))))) return "[媒体数据]";
+    if(typeof value === "string" && /^(?:data|blob|payload|content|url)$/i.test(key) &&
+       value.length > 1024 && /^[a-z0-9+/=_-]+$/i.test(value)) return "[媒体数据]";
+    if(typeof value === "string" && /(?:data:[^,\s]*;base64,|base64:\/\/)/i.test(value))
+      return value.replace(/(?:data:[^,\s]*;base64,|base64:\/\/)[a-z0-9+/=_-]*/gi, "[媒体数据]");
+    return value;
+  }
+  function safePartText(part){
+    if(!part || typeof part !== "object") return String(safePartValue("", part) ?? "");
+    if(typeof part.text === "string" && part.text.trim() && part.text.trim() !== "[" + part.type + "]") return safePartValue("text", part.text);
+    if(typeof part.content === "string" && part.content.trim()) return safePartValue("content", part.content);
+    try { return JSON.stringify(part, safePartValue); } catch(e){ return "（无法读取的消息片段）"; }
+  }
+
   function rawContent(c){
     if(typeof c === "string") return c;
     if(c === null || c === undefined) return "";
-    try { return JSON.stringify(c, null, 2); } catch(e){ return String(c); }
+    try { return JSON.stringify(c, safePartValue, 2); } catch(e){ return safePartText(c); }
   }
 
   // 原文块：一个标题 + 一个等宽 pre，不加任何装饰
@@ -1223,6 +1353,10 @@
   // subHtml：④ 的统计想做成小胶囊，纯文本的 sub 表达不了。三档的 ④ 头必须一样
   // （用户 m33400 图1~3：美化有胶囊、原文只有一句话，说好统一结果还是两样）。
   function rawBlock(title, sub, text, cls, subHtml){
+    var content = typeof text === "function" ? rawTrimTail(text()) : esc(rawTrimTail(text));
+    return rawSection(title, sub, "<pre class='rawblk" + (cls ? " " + cls : "") + "'>" + content + "</pre>", subHtml);
+  }
+  function rawSection(title, sub, html, subHtml){
     // 原文模式也要能收起来（用户 m32956）：头行跟美化档共用 .seqh，
     // 折叠按钮排最左边，和 ①②③ 的编号挨着，三档的框架长相才对得齐
     var key = "raw" + (++rawSeq);
@@ -1230,8 +1364,8 @@
            "<span>" + esc(title) + "</span>" +
            (subHtml || (sub ? "<span class='dim'>" + esc(sub) + "</span>" : "")) +
            "<span class='grow'></span></div>" +
-           "<div class='scroll' data-foldbody='" + key + "' style='display:none'>" +
-           "<pre class='rawblk" + (cls ? " " + cls : "") + "'>" + esc(text || "") + "</pre></div>";
+          "<div class='scroll' data-foldbody='" + key + "' style='display:none'>" +
+          html + "</div>";
   }
 
   // QQ 表情 id 与 qzone 表情图编号差 100（e100 = id 0 = 微笑，实测对得上）。
@@ -1321,7 +1455,6 @@
     if(parts.length && parts[0].meta && parts[0].meta.gnick) return String(parts[0].meta.gnick).trim();
     return gnickOfRaw(rawOf(m));
   }
-  function whoDispOf(m){ return dispNameOf(whoOf(m), gnickOf(m)); }
   function uidOf(m){
     if(!m || m.role !== "user") return "";
     var parts = splitMetaAll(tidyBody(m.text || ""));
@@ -1375,31 +1508,39 @@
     return esc(role) +
            (m.tools ? " · tool_calls ×" + m.tools : "") +
            (m.tool_call_id ? " · " + esc(m.tool_call_id) : "") +
-           " · " + rawOf(m).length + " 字 · 原文";
+           " · " + rawExactOf(m).length + " 字 · 原文";
   }
 
-  // 用户 m06193：用户黑名单（按 QQ 号整条剔除）。窗口页把鼠标放到名字上就能拉黑；
-  // 拉黑后这一组默认折叠，组头显示「已拉黑 + 展开」，点开还能看。
-  // 名单是全局的（用户 m06246 更正），只影响拉黑之后的新消息，已经在窗口里的历史不动。
-  var UBLK = {};        // uid -> 1，当前黑名单
+  // Only active, session-effective users belong here; old entries default to full block.
+  var UBLK = Object.create(null);
   // 用户 m07157：用户黑名单总开关。关掉时窗口页不画「拉黑」按钮、也不折叠，
   // 名单本身还在（设置页照常能看能解黑），只是不再剔除消息。
   var UBLK_ON = true;
   var UBLK_OPEN = {};   // uid -> 1，这一组被手动展开了
   var ublkSid = null, ublkAt = 0;
   function ublkFill(d){
-    var m = {};
+    var m = Object.create(null);
     ((d && d.items) || []).forEach(function(it){
       var u = String((it && it.uid) || "").trim();
-      if(u) m[u] = 1;
+      if(u) m[u] = it.mode === "reference" ? "reference" : "block";
     });
     // 名单没变就别重画：窗口每 5 秒重画一次，白重画会打乱首屏计数和滚动位置。
     var on = !(d && d.enabled === false);
     var changed = (on !== UBLK_ON) || Object.keys(m).length !== Object.keys(UBLK).length;
-    if(!changed){ for(var k in m){ if(!UBLK[k]){ changed = true; break; } } }
+    if(!changed){ for(var k in m){ if(UBLK[k] !== m[k]){ changed = true; break; } } }
     UBLK_ON = on;
     UBLK = m;
     return changed;
+  }
+  // Reference is a per-message fact: do not mark messages kept from before the change.
+  function ublkMode(uid, row, meta){
+    if(row && row.skip && row.skip_reason === "blacklist") return "block";
+    if((row && row.blacklist_mode === "reference") || (meta && meta.reference)) return "reference";
+    if(row && row.raw && (!meta || row.raw !== row.text)){
+      var raw = displayTextOf(row);
+      if(raw.indexOf(UBLK_HINT) >= 0 && splitMeta(raw).meta.reference) return "reference";
+    }
+    return UBLK_ON && uid && UBLK[uid] === "block" ? "block" : "";
   }
   // 用户 m13254：窗口接口现在自带名单，首屏（含 sessionStorage 直出）就能折叠，
   // 不会先按「谁都没拉黑」画一遍、等名单接口回来再折起来。
@@ -1432,26 +1573,96 @@
     var decName = role === "assistant" && who === DEC_NOTE_NAME;
     var tcChip = (tools === 0 || tools === null || tools === undefined || tools === "") ? ""
       : "<span class='chb'>工具 ×" + tools + "</span>";
-    // 用户 m06193：真人名字后面挂「拉黑」（鼠标移上去才显示）。已经拉黑的换成
-    // 「已拉黑」常驻胶囊 + 展开/折叠，点开还能看这一组的内容。
     var blkChip = "";
-    // 用户 m16754：快照里那条拉黑消息按「当时被拉黑」画，不看现在的名单——
-    // 事后解黑了，历史记录也不该变回普通消息。
-    if(role === "user" && uid && (UBLK_ON || forcedBlk)){
-      // 用户 m10867：折叠状态按「组」存，同一 QQ 号前后两组各折各的。
-      var bkey = openKey || uid;
-      blkChip = (forcedBlk || UBLK[uid])
-        ? ("<span class='gh-blk on'>已拉黑</span>" +
-           "<button type='button' class='gh-exp' data-blk-exp='" + esc(bkey) + "'>" +
-           (UBLK_OPEN[bkey] ? "折叠" : "展开") + "</button>")
-        : ("<button type='button' class='gh-blk' data-blk-uid='" + esc(uid) +
-           "' data-blk-name='" + esc(who || "") + "'>拉黑</button>");
+    if(role === "user"){
+      var mode = forcedBlk || ublkMode(uid);
+      if(mode){
+        blkChip = "<span class='gh-blk on'>已拉黑</span>";
+        if(mode !== "reference"){
+          var bkey = openKey || uid;
+          blkChip += "<button type='button' class='gh-exp' data-blk-exp='" + esc(bkey) + "'>" +
+                     (UBLK_OPEN[bkey] ? "折叠" : "展开") + "</button>";
+        }
+      } else if(UBLK_ON && uid && !UBLK[uid]){
+        blkChip = "<button type='button' class='gh-blk' data-blk-uid='" + esc(uid) +
+                  "' data-blk-name='" + esc(who || "") + "'>拉黑</button>";
+      }
     }
     return "<div class='mgrp-hd'>" + avatarFor(role, who, uid) +
            "<span class='gh-info'><span class='gh-nm" + (decName ? " dec-name" : "") + "'>" + nm + "</span>" + blkChip + tcChip +
            (you && VIEW !== "mixed" ? "<span class='k you'>@你</span>" : "") +
            (note ? "<span class='gh-note'>" + note + "</span>" : "") +
            "</span></div>";
+  }
+
+  // Keep disclosure state per view and record, not by chat position or sender.
+  var contextOpen = new Set();
+  function contextIdentity(text){
+    var s = String(text || ""), h = 2166136261;
+    for(var i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    return s.length + "-" + (h >>> 0).toString(36);
+  }
+  function rememberContextFold(key, open){
+    if(!key) return;
+    if(!open){ contextOpen.delete(key); return; }
+    contextOpen.add(key);
+    if(contextOpen.size > 256) contextOpen.delete(contextOpen.values().next().value);
+  }
+  function bindContextFolds(root, scope){
+    var seen = Object.create(null);
+    Array.prototype.forEach.call(root.querySelectorAll("[data-context-fold]"), function(node){
+      var id = node.getAttribute("data-context-fold");
+      seen[id] = (seen[id] || 0) + 1;
+      var key = JSON.stringify([ctxSid, VIEW, scope, id, seen[id]]);
+      if(node.getAttribute("data-fold") != null){
+        node.contextKey = key;
+        if(contextOpen.has(key)) toggleFold(node);
+        return;
+      }
+      node.open = contextOpen.has(key);
+      node.ontoggle = function(){
+        if(node.isConnected === false) return;
+        rememberContextFold(key, node.open);
+        if(node.open) settleFolds(node);
+      };
+    });
+  }
+  function contextFoldHtml(id, summary, body, cls){
+    return "<details class='mgrp context-fold " + cls + "' data-context-fold='" + esc(id) + "'>" +
+      "<summary>" + summary + "<span class='context-action'><span>展开</span><span>收起</span></span></summary>" + body + "</details>";
+  }
+  function contextMedia(m){
+    var originals = m.raw_original == null ? m.content : m.raw_original;
+    var items = [].concat(m.media || [], m.media_refs || []);
+    if(!items.length && m.display) items = [].concat(m.display.own_media || [], m.display.unassigned_media || []);
+    if(!items.length && Array.isArray(originals)){
+      items = originals.filter(function(p){
+        return p && /^(?:kira_image_ref|image|input_image|image_url)$/.test(p.type) && p.path;
+      });
+    }
+    return uniqueOwnerMedia(displayMedia(items, m.media_aliases)).filter(function(p){
+      var path = typeof p === "string" ? p : p && p.path;
+      return p && (p.missing || (path && !/^(?:data|base64|javascript):/i.test(path)) || /^https?:\/\//i.test(p.url || "")) &&
+        (!p.url || /^https?:\/\//i.test(p.url));
+    });
+  }
+
+  function subagentReturnCardHtml(m, part, idx, mode, rawOverride){
+    var body = safePartValue("text", String(part.body == null ? "" : part.body));
+    var card = {role:"system",text:body,raw:part.raw,chars:body.length,media:contextMedia(m),
+                display:snapshotDisplay(m).display,files:m.files || [],raw_note:m.raw_note,
+                raw_original:m.raw_original,raw_pictures:m.raw_pictures,media_aliases:m.media_aliases};
+    if(rawOverride != null) card.raw = rawOverride;
+    var time = part.at || m.at || (Number(m.ts) > 0 ? fmtTime(m.ts).slice(6, 11) : "");
+    var note = "子代理回传 · " + esc(part.status) + (time ? " · " + esc(time) : "");
+    if(mode === "mixed") note += " · 原文";
+    var header = grpHeadHtml("system", part.title, "", false, note);
+    var content = msgCards(card, idx, mode, "", true) + (mode === "mixed" ? mediaLinks(card) : mediaHtml(card, mode));
+    if(mode !== "raw" && estLines(body) > FOLD_LINES){
+      return contextFoldHtml("return:" + contextIdentity(part.raw || body),
+        header.replace(/^<div /, "<span ").replace(/<\/div>$/, "</span>"), content, "system subagent-return-card");
+    }
+    return "<div class='mgrp system subagent-return-card'>" + header + content + "</div>";
   }
 
   function systemCardHtml(text, mode){
@@ -1502,21 +1713,6 @@
       .replace(/`([^`\n]+)`/g, "<code>$1</code>");
   }
 
-  // 用户 m19461 图3：插件常把一条记录写成「序号|类型|日期|…|正文」，以前整行当纯文本铺开，
-  // 现在拆成一行小格子：序号、类型、时间各占一个小 chip，最后一段当正文。
-  function segPipeRow(cells){
-    var h = "<div class='segrow'>";
-    cells.forEach(function(c, i){
-      var cls = "segcell";
-      if(i === 0 && /^\d{1,3}$/.test(c)) cls += " idx";
-      else if(i === 1 && /^[A-Za-z0-9_\-]{1,12}$/.test(c)) cls += " tag";
-      else if(/^\d{2}-\d{2}(?:\s+\d{2}:\d{2})?$/.test(c)) cls += " ts";
-      else if(i === cells.length - 1) cls += " body";
-      h += "<span class='" + cls + "'>" + segInline(c) + "</span>";
-    });
-    return h + "</div>";
-  }
-
   // JSON 叶子值按类型上色：字符串 / 数字 / 布尔 / 空。
   function segJsonVal(v){
     if(v === null || v === undefined) return "<span class='v z'>null</span>";
@@ -1557,8 +1753,11 @@
   // 认不出结构（事实 + 记忆少于 2 条）就返回空串，调用方退回通用美化。
   var SEG_ALIFE_KIND = {
     ev: "事件", pf: "偏好", pr: "关系", rs: "资源", re: "关系",
-    fa: "事实", co: "结论", sf: "自我"
+    fa: "事实", co: "结论", sf: "自我", cm: "常识"
   };
+  // 用户 m04290 图3：事实行的类型码不止上面这 9 个（真实记忆里出现了 cm=常识），
+  // 以前认不出的整行被甩到卡片最底下原样铺出来，看着像没美化的漏网条目。
+  // 现在按「uid + 2~3 个字母的类型码 + 正文」认行，没登记的码就把码本身当类型标签显示。
   // 用户 m15963 第 3 条：专属美化还不够。首行 `【记忆·全局】会话｜k=名|名、k=名…` 以前原样铺
   // 四行，事实行的 uid 也不翻名字，fa/co 两种类型认不出来被甩到卡片最底下。这里把名单折成
   // 可展开的表格，并用它把 uid 翻成显示名。
@@ -1589,6 +1788,12 @@
     var sm = n.match(/^[^:]+:(dm|gm):(\d+)$/);
     if(sm) return sm[1] + " " + sm[2];
     return n;
+  }
+  // 用户 m42463 图2：会话标签只留名字，gm/gp/dm 后面的群号或 QQ 号不画。
+  function segAlifeSessLabel(s){
+    var t = String(s == null ? "" : s).trim();
+    t = t.replace(/(?:[:：]\s*)?(?:gm|gp|dm):[^\s】\]]+/gi, "");
+    return t.trim();
   }
   // 最近记录里的 assistant 正文是整串 JSON，抽成「正文 + 工具名」再画，别把 JSON 糊在卡上。
   // 用户 m20864 第 7 条：最近记录里塞着宿主原始封装（[message_id: uuid]、
@@ -1651,12 +1856,6 @@
       n++;
     }
     return txt == null ? null : {text: txt, tools: tools};
-  }
-  function segAlifeUnwrap(v){
-    var u = segAlifeUnpack(v);
-    if(u) return u.text;
-    if(typeof v === "string") return v;
-    return v == null ? "" : JSON.stringify(v);
   }
   function segAlifeBody(s){
     var raw = String(s == null ? "" : s);
@@ -1733,7 +1932,7 @@
       var mm = s.match(/^(\d{1,3})\|([^|]*)\|([^|]*)\|([^|]*)\|(.+)$/);
       if(mm){ mems.push({tag: mm[2].trim(), ts: mm[3].trim(), body: mm[5].trim()}); return; }
       // 事实行：<uid> <类型> <正文> [★N] [>关系链] <日期>
-      var fm = s.match(/^([A-Za-z0-9_\-]{2,})\s+(ev|pf|pr|rs|re|fa|co|sf)\s+(.+)$/);
+      var fm = s.match(/^([A-Za-z0-9_\-]{2,})\s+([a-z]{2,3})\s+(.+)$/);
       if(fm){
         var body = fm[3], star = "", ts = "", chain = "";
         var dm = body.match(/\s(\d{2}-\d{2}(?:~\d{2}-\d{2})?)\s*$/);
@@ -1773,8 +1972,9 @@
     });
     if(mems.length + facts.length < 2) return "";
     var amap = alias ? alias.map : {};
-    var scopeName = (alias && alias.scope) ? alias.scope : "";
-    var sess = (alias && alias.session) ? alias.session : scopeSession;
+    var scopeName = segAlifeSessLabel((alias && alias.scope) ? alias.scope : "");
+    var sess = segAlifeSessLabel((alias && alias.session) ? alias.session : scopeSession);
+    var aliasCount = (alias && alias.list && alias.list.length) ? alias.list.length : 0;
     var h = "<div class='segbox segalife'>";
     // 用户 m19461 图2：顶上原来是「作用域 + 三项计数 + 一大段空白 + 会话串」挤在一行，
     // 屏幕一宽会话串就甩到最右边、层级也糊。现在全部靠左，不再拉满整行。
@@ -1785,15 +1985,13 @@
          "<div class='segalife-metrics'>" +
          "<span class='segalife-metric'><b>" + mems.length + "</b> 条记忆</span>" +
          "<span class='segalife-metric'><b>" + facts.length + "</b> 条事实</span>" +
+         (aliasCount ? "<span class='segalife-metric'><b>" + aliasCount + "</b> 个名单</span>" : "") +
          "</div>" +
         (sess ? "<span class='segalife-sess'>" + esc(sess) + "</span>" : "") +
          "</div>" +
          "</div>";
-    if(alias && alias.list.length){
-      h += "<div class='segalife-alias'><div class='segalife-aliashead'>" +
-           "<span class='segalife-aliaslabel'>名单</span>" +
-           "<span class='segalife-aliasnum'>" + alias.list.length + " 个</span>" +
-           "</div><div class='segalife-aliasgrid'>" +
+    if(aliasCount){
+      h += "<div class='segalife-alias'><div class='segalife-aliasgrid'>" +
            alias.list.map(function(a){
              return "<span class='segalife-aliasrow'><span class='segalife-aliasid'>" +
                     esc(a.key) + "</span><span class='segalife-aliasnm'>" + esc(segAlifeName(amap, a.key)) + "</span></span>";
@@ -1801,12 +1999,22 @@
            "</div></div>";
     }
     // 会话= 跟名单里的会话串一样就是重复，只在不一样时单独画一行。
-    if(scopeSession && scopeSession !== sess){
-      h += "<div class='segalife-scope'>会话 · " + esc(scopeSession) + "</div>";
+    var scopeSessLabel = segAlifeSessLabel(scopeSession);
+    if(scopeSessLabel && scopeSessLabel !== sess){
+      h += "<div class='segalife-scope'>会话 · " + esc(scopeSessLabel) + "</div>";
     }
-    scopes.forEach(function(s){ h += "<div class='segalife-scope'>" + esc(s) + "</div>"; });
+    // 用户 m05079 图3：原文里那些「【常识｜世界】」「【事实】」小节行，是给模型看的分组，
+    // 美化后每个条目自己带类型徽标、顶栏也有计数，再铺一行灰底像调试输出，直接丢掉。
+    scopes.forEach(function(s){
+      // 只丢「光秃秃的分组行」：剥掉【…】和 ※ · | 这类符号后什么都不剩，就是
+      // 「【常识｜世界】※」「【事实】」这种给模型看的分组标题，条目自己有类型徽标。
+      // 带内容的【记忆·全局】会话｜名单 这类仍照原样留着。
+      var _rest = String(s).replace(/^【[^】]*】/, "").replace(/[※·・\-–—\s|｜]/g, "");
+      if(!_rest) return;
+      h += "<div class='segalife-scope'>" + esc(s) + "</div>";
+    });
     if(mems.length){
-      h += "<div class='segalife-sec'>记忆<span class='k'>" + mems.length + "</span></div>";
+      // 用户 m05079 图3：顶栏已经写了「N 条记忆 / N 条事实」，这里不再重复一个「记忆 N」小节标题。
       h += "<div class='segalife-list'>";
       mems.forEach(function(it){
         h += "<div class='segalife-item'>" +
@@ -1818,7 +2026,7 @@
       h += "</div>";
     }
     if(facts.length){
-      h += "<div class='segalife-sec'>事实<span class='k'>" + facts.length + "</span></div>";
+      // 用户 m05079 图3：同记忆，事实也不再加小节标题。
       h += "<div class='segalife-list'>";
       facts.forEach(function(it){
         h += "<div class='segalife-item fact'>" +
@@ -1828,8 +2036,8 @@
              "</span>" +
              "<span class='segalife-body'>" + segInline(it.body) + "</span>" +
              (it.chain ? "<span class='segalife-chain'>" + esc(it.chain) + "</span>" : "") +
-             (it.star ? "<span class='segalife-star'>★" + esc(it.star) + "</span>" : "") +
              (it.ts ? "<span class='segalife-ts'>" + esc(it.ts) + "</span>" : "") +
+             (it.star ? "<span class='segalife-star'>★" + esc(it.star) + "</span>" : "") +
              "</div>";
       });
       h += "</div>";
@@ -1915,23 +2123,16 @@
       if(!s.trim()){ pendingGap = true; return; }
       if(pendingGap && out.length) out.push("<div class='segln gap'></div>");
       pendingGap = false;
-      // 超长行多半是插件把整段 JSON 塞进来了，折起来，点开看全文
-      if(s.length > 220){
-        out.push("<details class='segln long'><summary>" +
-                 "<span class='seglongtag'>长文本</span>" +
-                 "<span class='seglongtxt'>" + esc(s.slice(0, 120)) + "…</span>" +
-                 "<span class='seglongnum'>" + s.length + " 字</span></summary>" +
-                 "<pre class='rawtxt'>" + esc(s) + "</pre></details>");
-        return;
-      }
+      // 用户 m28375：通用美化不再折叠长文本，按普通段落正常排列。
       var hm = s.match(/^\s{0,3}#{1,6}\s+(.+)$/);
       if(hm){ out.push("<div class='segh'>" + segInline(hm[1].trim()) + "</div>"); return; }
       // 用户 m20864 第 8 条：缩进过的标签行（<msg …>）以前靠 pre-wrap 留前导空格，
       // 比别的行多缩一截，看着像没对齐；这里单独画成代码块。
       var cdm = s.match(/^(?: {2,}|\t+)([<{\[].*)$/);
       if(cdm){ out.push("<div class='segcode'>" + esc(cdm[1]) + "</div>"); return; }
-      // 用户 m15963 第 4 条：通用美化不要 1.2.3.4 这种编号徽章——编号是宿主自己加的，
-      // 换个插件就不通用，统一按项目符号排。
+      // 用户 m30814 第 4 条：有序列表去掉编号徽章，只按项目符号排。
+      // 用户 m04290 图4 要求通用美化别猜结构，所以这里只剥掉「1. 2.」的序号，
+      // 不画数字也不改行序；认不出的一律原样铺（下面没有别的结构猜测）。
       var om = s.match(/^\s*\d{1,3}[.)]\s+(.+)$/);
       if(om){ out.push("<div class='segli'>" + segInline(om[1]) + "</div>"); return; }
       var bm = s.match(/^\s*[-*]\s+(.+)$/);
@@ -1953,14 +2154,8 @@
                  "<span class='v'>" + segInline(em[2]) + "</span></div>");
         return;
       }
-      var pm = s.match(/^\s*([^|\n]{1,16})\|([^|\n]{1,16})\|(.+)$/);
-      if(pm && s.length <= 240){
-        var cells = s.split("|").map(function(x){ return x.trim(); });
-        if(cells.length >= 3 && cells.length <= 8){
-          out.push(segPipeRow(cells));
-          return;
-        }
-      }
+      // 用户 m04290 图4：不再猜「a|b|c」是表格——分隔符在别的插件里可能是路径、参数、
+      // 或者正文的一部分，硬拆成表格会把内容读错。认不出的格式一律保持原文。
       var fm2 = s.match(/^[（(]\s*另有\s*(\d+)\s*条/);
       if(fm2){
         out.push("<div class='segfoot'><span class='segfootmark'>\u22ef</span>还有 <b>" +
@@ -2008,19 +2203,72 @@
       return {head: p.head, text: body, name: nm};
     }).filter(function(p){ return !!p.text || !!p.head; });
   }
-  function relocCardHtml(text, mode, names, idx){
-    var parts = relocParts(text, names);
-    var base = (idx === "" || idx === null || idx === undefined) ? null : Number(idx);
-    var h = "";
-    parts.forEach(function(p, i){
-      var m = {seg: "dynamic_tail", segname: p.name, head: p.head,
-               text: p.text, raw: p.text, chars: p.text.length,
-               dynNote: (i === parts.length - 1)};
-      h += "<div class='mgrp seg'>" +
-           segCardHtml(m, base === null ? "" : (base + i), mode === "mixed" ? "raw" : mode, "", true) +
-           "</div>";
+  function dynamicSegment(m){
+    return m.seg === "dynamic_tail" || m.kind === "dynamic" || m.kind === "handoff" || m.seg === "pm-subagent-return-note";
+  }
+  function segmentSource(m){
+    if(m.kind === "handoff" && (!m.source || m.source === "plugin")) return "交接提醒";
+    if(m.source && !["plugin","system","framework"].includes(m.source)) return m.source;
+    return String(m.head || "").replace(/^\s*##[ \t]+/, "").trim() ||
+      (m.segname && m.segname !== "dynamic_tail" ? m.segname : "") || (dynamicSegment(m) ? "宿主" : m.seg);
+  }
+  function segmentGroups(cards){
+    var groups = [];
+    for(var i = 0; i < cards.length;){
+      var first = cards[i++], rows = [first], id = first.observationId;
+      while(i < cards.length && (id ? cards[i].observationId === id :
+        !cards[i].observationId && dynamicSegment(first) && dynamicSegment(cards[i]))) rows.push(cards[i++]);
+      var sources = new Set(rows.map(segmentSource).filter(Boolean));
+      var label = rows.some(dynamicSegment) ? "动态段" : "插件注入";
+      var position = "";
+      if(id && Number.isInteger(first.at) && typeof first.after === "boolean"){
+        position = first.after ? (first.at ? "第 " + first.at + " 条后" : "开头") : "第 " + (first.at+1) + " 条前";
+      }
+      groups.push({id:id, rows:rows, sources:Array.from(sources).join(" · "), label:label, position:position});
+    }
+    return groups;
+  }
+  // A captured group is one disclosure. Detail section IV already supplies its own.
+  function contextSegments(cards, mode, start, insideSection){
+    var ordinal = start == null || start === "" ? null : Number(start);
+    return segmentGroups(cards).map(function(group){
+      var body = group.rows.map(function(card){
+        return segCardHtml(Object.assign({}, card, {inContext:true}), ordinal == null ? "" : ordinal++, mode, "", true);
+      }).join("");
+      if(!group.id && !dynamicSegment(group.rows[0])) return "<div class='mgrp seg'>" + body + "</div>";
+      var summary = "<span class='rq seg'>" + group.label + "</span><span class='context-sources'>" +
+        esc(group.sources) + "</span><span class='context-count'>" + group.rows.length + " 段" +
+        (insideSection && group.position ? " · " + group.position : group.id ? " · 仅本轮" : "") + "</span>";
+      if(insideSection) return "<div class='mgrp seg'><div class='context-summary'>" + summary + "</div>" + body + "</div>";
+      return contextFoldHtml("segments:" + (group.id || contextIdentity(body)), summary, body, "seg");
+    }).join("");
+  }
+  function contextSegmentCard(m, pictures, aliases){
+    var seg = m.seg || m.name || "未命名";
+    var handoff = m.kind === "handoff" || seg === "pm-subagent-return-note";
+    var original = m.raw_original != null ? m.raw_original : (m.content != null ? m.content : (m.raw != null ? m.raw : m.text));
+    var raw = rawParts(original);
+    return Object.assign({}, m, {role:"user", seg:handoff || m.kind === "dynamic" ? "dynamic_tail" : seg,
+      kind:handoff ? "handoff" : m.kind, segname:m.segname || (handoff ? "交接提醒" : seg),
+      raw:raw, raw_original:original, text:raw, chars:raw.length, raw_pictures:pictures,
+      media_aliases:m.media_aliases || aliases});
+  }
+  function observationHtml(observation, mode, pictures, aliases){
+    var parts = observation.parts.filter(Boolean);
+    var rows = parts.every(function(p){ return typeof p.text === "string"; })
+      ? detailSegmentRows(parts, observation) : parts;
+    var cards = rows.map(function(part){
+      return contextSegmentCard(Object.assign({}, part, {observationId:observation.id, phase:observation.phase}), pictures, aliases);
     });
-    return h;
+    return contextSegments(cards, mode);
+  }
+
+  function relocCardHtml(text, mode, names, idx, reminder){
+    var parts = mode === "pretty" ? relocParts(text, names) : [{text:text, name:(names || []).join(" · ")}];
+    return contextSegments(parts.map(function(p, i){
+      return {seg:"dynamic_tail", segname:p.name, head:p.head, text:p.text, raw:p.text,
+        relocatedReminder:i === 0 ? reminder : null};
+    }), mode, idx);
   }
 
   // 用户 m18331 图1：卡头把「Alife_memory」和「alife_memory」并排写了两遍，看着像没做完。
@@ -2069,38 +2317,95 @@
       return {head: p.head, text: body, name: p.head || ("part" + (i + 1))};
     }).filter(function(p){ return !!p.text || !!p.head; });
   }
+  function includesImage(original){
+    return (Array.isArray(original) ? original : [original]).some(function(p){
+      return p && /^(?:image|image_url|input_image|kira_image_ref)$/.test(p.type);
+    });
+  }
+  function mediaLinks(m){
+    if(!m.raw_pictures || includesImage(m.raw_original == null ? (m.content || m.raw) : m.raw_original)) return "";
+    return contextMedia(m).map(function(p){
+      return m.raw_pictures.link(typeof p === "string" ? {path:p} : p, m.media_aliases);
+    }).join("");
+  }
+  function segmentRawHtml(m){
+    var raw = m.raw_original != null ? m.raw_original : (m.raw == null ? m.text : m.raw);
+    return (m.raw_pictures ? rawParts(raw, m.raw_pictures, m.media_aliases) : esc(rawParts(raw))) + mediaLinks(m);
+  }
+
+  function rawReturnBody(m, html, pictures){
+    var links = mediaLinks(Object.assign({}, m, {raw_pictures:pictures}));
+    return "<span class='return-original'>" + html + links + "</span>";
+  }
+  function detailRawMessage(m, number, pictures){
+    if(!subagentNoticeOf(m) || tcRawLine(m)) return rawMessageHtml(m, number, pictures);
+    var original = m.raw_original == null ? (m.content == null ? m.raw : m.content) : m.raw_original;
+    if(original == null) original = m.text;
+    var body = pictures ? rawParts(original, pictures, m.media_aliases) : esc(rawParts(original));
+    return "[" + number + "] " + esc(rawRowLabel(m)) + "\n" + rawReturnBody(m, body, pictures) + "\n\n";
+  }
+
+  function comparisonSegment(m){
+    var raw = rawExactOf(m);
+    // 对照保留字段名和所有条目；仅把记忆序列化时转义的换行展开。
+    if(m.seg !== "alife_memory") return raw;
+    var prefix = raw.match(/^\s*##[^\n]*\n/), title = prefix ? prefix[0] : "";
+    try {
+      var obj = JSON.parse(raw.slice(title.length));
+      if(!obj || Array.isArray(obj) || typeof obj !== "object") return raw;
+      var keys = Object.keys(obj);
+      if(!keys.length || !keys.every(function(k){return typeof obj[k] === "string";})) return raw;
+      return title + keys.map(function(k){return k + ":\n" + obj[k];}).join("\n");
+    } catch(e){ return raw; }
+  }
+  // 对照档注入段去掉首尾空行，避免卡片正文上下留出一大截空白；原文模式不动。
+  function compareTrim(s){
+    return String(s == null ? "" : s)
+      .replace(/\r\n?/g, "\n")
+      .replace(/^(?:[ \t]*\n)+/, "")
+      .replace(/(?:\n[ \t]*)+$/, "");
+  }
   function segCardHtml(m, idx, mode, ts, grp, tail){
+    if(!m.inContext && dynamicSegment(m)) return contextSegments([m], mode, idx);
     var name = String(m.seg || "");
+    var isDyn = dynamicSegment(m), media = contextMedia(m);
+    var original = m.raw_original == null ? (m.raw == null ? m.text : m.raw) : m.raw_original;
+    var raw = rawParts(original);
+    var label = m.kind === "handoff" ? "交接提醒" : String(m.segname || name);
+    if(label === "dynamic_tail") label = String(m.source || "宿主");
     // 用户 task-10 第 6 条：动态段还没拆过（没有卡头标题）时，先按「## 标题」拆成几张卡再画。
     // 子卡都带标题，不会再进来拆第二遍；外层已经有 mgrp seg 包着，这里只把卡并排放。
     if(name === "dynamic_tail" && !String(m.head || "").trim()){
-      var dynParts = segDynParts(m.raw == null ? m.text : m.raw);
+      var dynParts = mode === "raw" || (mode === "mixed" && m.raw_original != null) || m.kind === "handoff" ? [] : segDynParts(raw);
       if(dynParts.length){
         var dynBase = (idx === "" || idx === null || idx === undefined) ? null : Number(idx);
         var dynHtml = "";
         dynParts.forEach(function(p, i){
-          dynHtml += segCardHtml({seg: "dynamic_tail", segname: p.name, head: p.head,
+          dynHtml += segCardHtml({seg: "dynamic_tail", segname: p.name, head: p.head, inContext:true,
                                   text: p.text, raw: p.text, chars: p.text.length,
-                                  dynNote: (i === dynParts.length - 1)},
-                                 dynBase === null ? "" : (dynBase + i), mode === "mixed" ? "raw" : mode, ts, grp, tail);
+                                  relocatedReminder: i === 0 ? m.relocatedReminder : null,
+                                  mdp_reminders: remindersInPart(m.mdp_reminders, p.text, raw)},
+                                 dynBase === null ? "" : (dynBase + i), mode, ts, grp, tail);
         });
-        return dynHtml;
+        return dynHtml + mediaHtml({media:media}, mode);
       }
     }
-    // 它不是插件注入，别跟着写「插件注入」。
-    var isDyn = name === "dynamic_tail";
-    // 用户 m12780 第 ② 条：动态段是几个段拼起来的（dynamic_tail · memory · time），
-    // 卡头写全名，排版仍按 dynamic_tail 走。
-    var label = String(m.segname || name);
-    var raw = String(m.raw == null ? (m.text || "") : m.raw);
+
     // 用户 m12096 图2：后端给注入段单独插的「## 段名」标题行已经并进正文开头，
     // 这里把它当卡头主标题、段名降级成旁边的小 chip，正文里那行不再重复画。
     var head = String(m.head || "").replace(/^[#\s]+/, "").replace(/\s+$/, "");
     var bodyRaw = raw;
-    if(m.head){
-      var nl = raw.indexOf("\n");
-      var first = (nl < 0 ? raw : raw.slice(0, nl)).replace(/\s+$/, "");
-      if(first === String(m.head).replace(/\s+$/, "") || segHeadKey(first) === segHeadKey(m.head)) bodyRaw = nl < 0 ? "" : raw.slice(nl + 1);
+    if(isDyn && mode === "pretty"){
+      bodyRaw = bodyRaw.replace(/^\s*<system_reminder>\s*([\s\S]*?)\s*<\/system_reminder>\s*$/, "$1");
+    }
+    if(mode === "pretty" && m.kind === "handoff") bodyRaw = bodyRaw.replace(/^\s*交接提醒[：:]\s*/, "");
+    // Older records can store a separate heading without a trailing line break.
+    if(mode === "pretty" && m.kind === "injection" && /^##[ \t]/.test(m.head || "") && bodyRaw.startsWith(m.head)){
+      bodyRaw = bodyRaw.slice(m.head.length).replace(/^\r?\n/, "");
+    } else if(m.head && mode === "pretty"){
+      var nl = bodyRaw.indexOf("\n");
+      var first = (nl < 0 ? bodyRaw : bodyRaw.slice(0, nl)).replace(/\s+$/, "");
+      if(first === String(m.head).replace(/\s+$/, "") || segHeadKey(first) === segHeadKey(m.head)) bodyRaw = nl < 0 ? "" : bodyRaw.slice(nl + 1);
     }
     // 用户 m12780 第 ② 条：动态段自己就是一张注入卡，序号接着 ③ 里的真实消息往下排。
     var no = (idx === "" || idx === null || idx === undefined) ? "" : (idx + " · ");
@@ -2111,24 +2416,34 @@
                ? "<span class='segname'>" + esc(head) + "</span>" +
                  ((isDyn || label === head || segKeyRedundant(head, label)) ? "" : "<span class='chb segkey'>" + esc(label) + "</span>")
                : "<span class='segname'>" + esc(label) + "</span>") +
-             (name === "alife_memory" ? segStylePill() : "") +
+             (m.source && m.source !== head && m.source !== label ? "<span class='chb segkey'>" + esc(m.source) + "</span>" : "") +
+             (name === "alife_memory" && mode === "pretty" ? segStylePill() : "") +
+             (mode !== "raw" && m.kind !== "handoff" && m.relocatedReminder && m.relocatedReminder.kind === "framework"
+               ? reminderBadge(m.relocatedReminder) : "") +
              "<span class='k'>" + raw.length + " 字</span>" +
-             (mode === "raw" ? "<span>原文</span>"
-               : (m.dynNote === false ? "" : "<span class='k weak'>" + (isDyn ? "宿主挪到本轮末尾的动态段" : "别的插件塞进本轮消息") + "</span>"));
-    var body = (mode === "raw")
-      ? "<pre class='rawtxt'>" + esc(bodyRaw) + "</pre>"
-      : ((name === "alife_memory" && segStylePref() === "alife")
-          ? (segAlifeHtml(bodyRaw) || segPrettyHtml(bodyRaw, name))
-          : segPrettyHtml(bodyRaw, name));
+             (mode !== "pretty" ? "<span>原文</span>" : "");
+    var body;
+    if(mode === "pretty"){
+      body = (name === "alife_memory" && segStylePref() === "alife" && segAlifeHtml(bodyRaw)) || segPrettyHtml(bodyRaw, name);
+      body += mediaHtml({media:media}, mode);
+    } else {
+      var legacyComparison = mode === "mixed" && typeof original === "string" && !m.observationId;
+      var shown = legacyComparison ? esc(compareTrim(comparisonSegment(m))) + mediaLinks(m) : segmentRawHtml(m);
+      // HTML parsers remove the first LF directly after a <pre> start tag.
+      if(shown.charAt(0) === "\n") shown = "<span></span>" + shown;
+      body = "<pre class='" + (mode === "mixed" ? "mono rawtxt" : "rawblk rawtxt") + "'>" + shown + "</pre>";
+    }
     return "<div class='mc seg'><div class='mc-hd'>" + hd + "</div>" +
-           "<div class='mc-bd'>" + body + "</div></div>";
+           "<div class='mc-bd'>" + reminderLabels(m, mode) + body + "</div></div>";
   }
   function msgCards(m, idx, mode, ts, grp, tail){
     mode = mode || VIEW;
+    if(m && m.tool_media && mode !== "raw") return toolMediaHtml(m, mode);
+    var note = rawNoteHtml(m);
     // 用户 m09986 第 3 条：插件注入段走自己的卡，别当 user 消息铺一坨 JSON。
-    if(m && m.seg) return segCardHtml(m, idx, mode, ts, grp, tail);
+    if(m && m.seg) return note + segCardHtml(m, idx, mode, ts, grp, tail);
     // 原文模式照旧走窗口消息那张卡（上面那条注入段自己会处理 raw）。
-    if(mode === "raw") return windowMsgHtml(m, idx, ts, tail);
+    if(mode === "raw") return note + windowMsgHtml(m, idx, ts, tail);
     if(m.role === "user" && mode === "pretty"){
       // v4.32：先拆原始各段；markdown 图片地址留给该段 botCard 提取。
       var parts = splitMetaAll(String(m.text || "").replace(/\\n/g, "\n"));
@@ -2140,18 +2455,24 @@
           var body = String(q.body || "").replace(/\s+$/, "");
           if(!body && !q.meta.reply && !q.meta.fwd && !q.meta.card && !q.meta.file &&
              !(qi === 0 && m.files && m.files.length)) return;
-          h += mcHtml({ role: "user", text: body, raw: body, media: [],
+          var part = mcHtml({ role: "user", text: body, raw: body, media: [],
+                        mdp_reminders: remindersInPart(m.mdp_reminders, body, m.text),
                         display: { own_media_known: false, own_media: [], unassigned_media: [], direct_reply: null, source: "unknown" },
                         files: (qi === 0 ? (m.files || null) : null),
                         chars: visLen(tidyBody2(body, false)), tools: 0, tool_call_id: "" },
                       idx, mode, "", q.meta, shortTs(q.meta.ts || ""), grp,
                       (qi === parts.length - 1 ? (tail || "") : ""));
+          if(grp && q.meta.reference){
+            part = "<div class='mgrp user ref-only'>" +
+              grpHeadHtml("user", q.meta.name, q.meta.uid, q.meta.you, "", 0, "reference", q.meta.gnick) + part + "</div>";
+          }
+          h += part;
         });
         h += unassignedMediaHtml(neutral, mode);
-        return h;
+        return note + h;
       }
     }
-    return mcHtml(m, idx, mode, "", null, ts, grp, tail);
+    return note + mcHtml(m, idx, mode, "", null, ts, grp, tail);
   }
 
   // 待发条目（攒着还没进历史的那些）也走同一套卡片。
@@ -2174,7 +2495,7 @@
     return rt;
   }
 
-  function pendCards(m, idx, mode, grp){
+  function pendCards(m, idx, mode, grp, blacklistMode){
     // 用户第 3 条：对照档（原文 ↔ 美化）里的「待发原文」走 pendRaw，
     // 别把 [Oct 23 2026 …] [message_id: …] 这种框架内部格式原样铺出来
     mode = mode || VIEW;
@@ -2219,6 +2540,7 @@
     // 原文档（raw 档）走的是 vm.text，不再读 raw：这里也要补上同一个占位，否则还是只剩一个时间
     var vmText = (mode === "raw" && noBody && mrefs.length) ? mediaTag : shown;
     var vm = { role: isBot ? "assistant" : "user", text: vmText, raw: rawShown, media: mrefs,
+               mdp_reminders: m.mdp_reminders,
                display: m.display,
                who: isBot ? (m.name || m.sender || "") : "",
                chars: visLen(t), tools: 0, tool_call_id: "" };
@@ -2231,7 +2553,26 @@
     var full = m.ts ? fmtTime(m.ts) : "";
     var h = mcHtml(vm, idx, mode, grp ? "" : tags, null, grp ? full : full.slice(6, 11), grp, grp ? tags : "", true);
     // user 的待发还是虚线框着：它确实还没进历史；bot 的已经发出去了，不框
-    return isBot ? h : h.replace(/^<div class='mc /, "<div class='mc pend ");
+    return isBot || blacklistMode === "reference" ? h : h.replace(/^<div class='mc /, "<div class='mc pend ");
+  }
+
+  function exclusionReason(m){
+    var reason = String(m.reason || m.skip_reason || "");
+    var type = String(m.media_kind || "");
+    if(reason === "file" || !reason && type) return MEDIA_LABEL[type] || type || "文件";
+    if(reason === "blacklist") return "已拉黑";
+    if(reason === "notice") return "通知";
+    if(reason === "unsupported") return "不支持的消息类型";
+    return reason || "未记录原因";
+  }
+  function exclusionText(m){
+    var raw = rawParts(m.raw_original == null ? m.raw : m.raw_original);
+    var text = rawParts(m.text == null ? m.content : m.text);
+    if(!raw && !text && m.type) return safePartText(m);
+    return !raw || raw === "(空)" ? text : !text || raw.indexOf(text) >= 0 ? raw : raw + "\n" + text;
+  }
+  function exclusionMarkup(m, index, mode){
+    return "<div class='mgrp user'>" + skipCards(m, index, mode, true) + "</div>";
   }
 
   // 用户 task-10 第 8 条：没进上下文的内容默认折叠，占位行留在卡里（名字 + 两枚标签 + 展开）。
@@ -2252,9 +2593,10 @@
   // 它不在窗口里、也不在待发里，只是让页面能看出「这条我收到了，但没给模型看」。
   function skipCards(m, idx, mode, grp){
     mode = mode || VIEW;
-    var t = (m.text === undefined || m.text === null) ? "" : String(m.text).trim();
+    var exact = exclusionText(m);
+    var t = rawParts(m.text).trim();
     var kind = String(m.media_kind || "");
-    var files = (m.files && m.files.length) ? m.files : [];
+    var files = Array.isArray(m.files) ? m.files : [];
     var names = [];
     files.forEach(function(f){
       var nm = String((f && f.name) || "").trim();
@@ -2268,7 +2610,7 @@
     var body = t;
     if(!body && names.length) body = names.join("、");
     if(!body && kind) body = "[" + (MEDIA_LABEL[kind] || "文件") + "]";
-    var rawShown = pendRaw({ raw: m.raw, text: t, ts: m.ts });
+    var rawShown = exact || body || "未进入上下文的消息";
     var full = m.ts ? fmtTime(m.ts) : "";
     // 组内（grp）时 mcHtml 的时间是从正文的 [时间] 元数据里取的，跳过卡没有正文，
     // 这里补一个 [MM-DD HH:MM]，否则卡片左上角的时间列是空的。
@@ -2280,19 +2622,18 @@
                chars: 0, tools: 0, tool_call_id: "" };
     // 用户 m32048 第 4 条：被拉黑挡下来的那条，标签写「拉黑」而不是媒体类型——
     // 它跟文件那条一样没进上下文，但原因不同，混在一起看不出为什么。
-    var reason = String(m.reason || "");
     var tags = "<span class='chb tag skiptag'>未进入上下文</span>" +
-               (reason === "blacklist"
-                 ? "<span class='chb'>拉黑</span>"
-                 : (kind ? "<span class='chb'>" + esc(MEDIA_LABEL[kind] || kind) + "</span>" : ""));
+               "<span class='chb'>" + esc(exclusionReason(m)) + "</span>" +
+               (m.source ? "<span class='chb'>" + esc(m.source) + "</span>" : "");
     // 用户 task-10 第 8 条：这两枚标签原来当 tailExtra 挂到正文末尾——跳过卡整段只有一张
     // 卡时 chipInto 走 chip-line，卡片在左、标签飘在卡右边的外面，看着跟卡脱开；现在收进
     // 卡内占位行。同一改动把没进上下文的内容默认折叠起来：占位行先给出内容名（文件名 /
     // 视频 / 正文首句），点「展开」才看原文或视频卡，虚线卡和斜纹遮罩都不变。拉黑那条走
     // blkSkipMsg + msgCards，不经过这里，默认折叠不受影响。
     var phName = names.length ? names.join("、") : "";
+    if((m.reason || m.skip_reason) === "blacklist") phName = String(m.name || m.sender || "被拦截的消息");
     if(!phName && kind) phName = MEDIA_LABEL[kind] || "";
-    if(!phName) phName = String(body).replace(/^\s*\[[^\]]*\]\s*/, "").trim().slice(0, 60);
+    if(!phName) phName = String(body || exact).replace(/^\s*\[[^\]]*\]\s*/, "").trim().slice(0, 60);
     var phIcon = kind === "video" ? "🎬" : (kind === "file" ? "📎"
                  : (kind === "image" ? "🖼" : (kind ? "📄" : "💬")));
     var foldKey = "sk" + ((idx === "" || idx === null || idx === undefined) ? "x" : idx);
@@ -2300,9 +2641,19 @@
              "<span class='skip-icon'>" + phIcon + "</span>" +
              "<span class='skip-t'>" + esc(phName || "未进入上下文的消息") + "</span>" +
              (grp ? tags : "") +
-             "<span class='mini skip-fold' data-fold='" + esc(foldKey) + "'>展开</span>" +
+             "<button type='button' class='mini skip-fold' data-context-fold='skip:" +
+             esc(m.mid || contextIdentity(rawShown + "|" + m.ts)) + "' data-fold='" + esc(foldKey) + "'>展开</button>" +
              "</div>";
-    var h = mcHtml(vm, idx, mode, grp ? "" : tags, null, grp ? full : full.slice(6, 11), grp, "", true);
+    var h;
+    if(mode === "pretty" && kind && kind !== "notice"){
+      h = mcHtml(vm, idx, mode, grp ? "" : tags, null, grp ? full : full.slice(6, 11), grp, "", true);
+      if(exact && exact !== body) h = h.replace(/<\/div><\/div>$/, function(){
+        return "<pre class='mono rawtxt'>" + esc(exact) + "</pre></div></div>";
+      });
+    } else {
+      h = "<div class='mc user'><div class='mc-hd'>" + (stamp ? esc(stamp.slice(-5)) : "") + (grp ? "" : tags) +
+          "</div><div class='mc-bd'><pre class='mono rawtxt'>" + esc(rawShown) + "</pre></div></div>";
+    }
     h = foldSkipBody(h, ph, foldKey);
     return h.replace(/^<div class='mc /, "<div class='mc skip ");
   }
@@ -2312,8 +2663,8 @@
   // （[时间] [message_id: …] [user_nickname: …, user_id: …] | 正文），交给 msgCards
   // 走正常消息那条路，时间/正文/图片都能自己解析出来，不用在这里再拼一遍。
   function blkSkipMsg(s){
-    var raw = String((s && s.raw) || "");
-    var body = String((s && s.text) || "");
+    var raw = exclusionText(s || {});
+    var body = rawParts(s && s.text);
     var text = raw || body;
     return { role: "user", text: text, raw: text, media: [], display: null,
              chars: visLen(body), tools: 0, tool_call_id: "",
@@ -2325,22 +2676,87 @@
   // 多模态 content 是数组：原文档要的是「模型看到的那段文字 + 这里有一张图」，
   // 不是把整个 part 字典打出来。直接 JSON.stringify 的话，每条带图消息后面都拖着
   // {"type":"kira_image_ref","path":"session_media/<hash>/…","mime_type":…}（用户 m29826 图3）
-  function rawParts(v){
-    if(typeof v === "string") return v;
+  // 用户 2026-12-15：块底空出一大片、每条消息末尾都拖着空行——显示时只收掉末尾换行，
+  // 文字一个字不动（它们只是段落分隔，留着屏幕上看就是空行）。
+  function rawTrimTail(s){ return String(s == null ? "" : s).replace(/\n+$/, ""); }
+  // A render owns its URLs. Only actual media parts receive a preview, never literal text.
+  function rawPictures(aliases){
+    var urls = [];
+    return {
+      link: function(part, local, label){
+        var p = mediaPathFor(part.path, local, aliases);
+        var name = label || "图片";
+        if(!p) return "[" + name + "]";
+        var n = urls.push(API + "/media?path=" + encodeURIComponent(p) + (ctxSid ? "&sid=" + encodeURIComponent(ctxSid) : "")) - 1;
+        return "<span class='raw-pic' role='button' tabindex='0' style='text-decoration:underline;cursor:pointer' data-raw-pic='" + n + "'>[" + name + "]</span>";
+      },
+      bind: function(root){
+        if(!urls.length || !root) return;
+        root.querySelectorAll("[data-raw-pic]").forEach(function(node){
+          var url = urls[Number(node.getAttribute("data-raw-pic"))];
+          if(url) node.setAttribute("data-img", url);
+          node.removeAttribute("data-raw-pic");
+        });
+      }
+    };
+  }
+  function mediaPathFor(path, local, aliases){
+    var p = typeof path === "string" && !/^\s*(?:data|base64|javascript):/i.test(path) ? path : "";
+    if(!p) return "";
+    var alias = (local && local[p]) || (aliases && aliases[p]);
+    return typeof alias === "string" && alias && !/^\s*(?:data|base64|javascript):/i.test(alias) ? alias : p;
+  }
+  function displayMedia(rows, aliases){
+    if(!Array.isArray(rows)) return [];
+    if(!aliases) return rows;
+    return rows.map(function(r){
+      var p = typeof r === "string" ? r : (r && r.path);
+      var dest = mediaPathFor(p, aliases);
+      return !dest || dest === p ? r : Object.assign({}, typeof r === "string" ? {} : r, {path:dest, missing:false});
+    });
+  }
+  function rawParts(v, pictures, aliases){
+    function text(t){ return pictures ? esc(t) : t; }
+    if(typeof v === "string") return text(safePartValue("", v));
     if(v === null || v === undefined) return "";
     if(Array.isArray(v)){
       var out = [];
+      var prevText = "", inFwd = false, sticker = false;
       v.forEach(function(it){
-        if(!it || typeof it !== "object"){ out.push(String(it)); return; }
+        if(!it || typeof it !== "object"){ prevText = safePartText(it); out.push(text(prevText)); return; }
         var tp = it.type || "";
-        if(tp === "text") out.push(String(it.text || ""));
-        else if(tp === "image_url" || tp === "image" || tp === "kira_image_ref" || tp === "input_image") out.push("[图片]");
+        if(tp === "text" || tp === "input_text" || tp === "output_text"){
+          var seg = String(safePartValue("text", it.text) || "");
+          out.push(text(seg));
+          prevText = seg;
+          if(seg.indexOf("[Forward") >= 0) inFwd = true;
+          sticker = /\[(?:同表情|表情) #\d+\]\s*$/.test(seg);
+        }
+        else if(tp === "image_url" || tp === "image" || tp === "kira_image_ref" || tp === "input_image"){
+          // 用户本轮图8：表情图前已经用 [表情 #N] 编号，占位就写 [表情]（本身可点开原图）。
+          if(sticker){ sticker = false; out.push(pictures ? pictures.link(it, aliases, "表情") : "[表情]"); return; }
+          // 图8 兜底：没有编号的展示投影里，宿主自己就在图前写了「[表情]」——把那个占位变成可点开原图的
+          // 表情占位，不再另补一个 [图片]（重载或换了轮次后旧快照只剩展示投影）。
+          if(/(?:^|[\s|])\[表情\]\s*$/.test(prevText)){
+            var lastOut = out[out.length - 1];
+            if(typeof lastOut === "string" && /\[表情\]\s*$/.test(lastOut)){
+              out[out.length - 1] = lastOut.replace(/\[表情\]\s*$/, "") + (pictures ? pictures.link(it, aliases, "表情") : "[表情]");
+              return;
+            }
+          }
+          // 用户本轮图6：转发正文里已经逐张写了 [图片]，附图的 [图片] 不再重复一遍。
+          if(inFwd && /〔(?:同)?图 #\d+〕\s*$/.test(prevText)) return;
+          out.push(pictures ? pictures.link(it, aliases) : "[图片]");
+        }
         else if(tp === "input_audio" || tp === "audio") out.push("[语音]");
-        else out.push("[" + (tp || "附件") + "]");
+        else out.push(text(safePartText(it)));
       });
-      return out.join("\n");
+      // 用户 2026-12-15：请求里文字片段与图片片段本来就是直接相连的，中间没有换行；
+      // 以前用换行拼，页面上每张图都另起一行。现在按请求原样直接相连。
+      return out.join("");
     }
-    return JSON.stringify(v);
+    if(v && typeof v === "object" && v.type) return rawParts([v], pictures, aliases);
+    return text(safePartText(v));
   }
 
   // bot 消息进原文/对照时统一成「[HH:MM] 【名字】 正文」这一种头：
@@ -2388,24 +2804,51 @@
 
   // 原文模式里的 tool_calls 行：跟请求页原文逐字一致，bot 上一轮调了什么在窗口里也看得见（用户 m32644/m32663）
   function tcRawLine(m){
-    var tc = (m && m.tc) || [];
+    if(m && Array.isArray(m.tool_calls) && m.tool_calls.length) return "[tool_calls] " + JSON.stringify(m.tool_calls);
+    var tc = tcOf(m);
     if(!tc.length) return '';
     var arr = [];
     for(var i = 0; i < tc.length; i++){
       var c = tc[i] || {};
-      arr.push({id: c.id || '', type: 'function', function: {name: c.name || '', arguments: c.args || ''}});
+      arr.push(c.function ? c : {id:c.id || c.tool_call_id || "", type:c.type || "function",
+        function:{name:c.name || "", arguments:c.args === undefined ? c.arguments : c.args}});
     }
     return '[tool_calls] ' + JSON.stringify(arr);
   }
+  function rawRowLabel(m, role){
+    var label = role || m.role || "user";
+    if(m.tool_media) label += " · 工具附图";
+    if(m.role === "tool" && m.name) label += " · " + m.name;
+    if(m.seg) label = (m.seg === "dynamic_tail" ? "动态·" : "注入·") + m.seg;
+    if(m.tool_call_id) label += " · tool_call_id: " + m.tool_call_id;
+    if(m.raw_note) label += " · " + m.raw_note;
+    return label;
+  }
+  function rawNoteHtml(m){
+    return m && m.raw_note ? "<div class='hint' role='note'>" + esc(m.raw_note) + "</div>" : "";
+  }
 
+  function toolLineHtml(label, body){
+    return "<div class='mc tool'><div class='mc-bd'><div class='mixnote'>" + esc(label) + "</div>" + body + "</div></div>";
+  }
+  function toolMediaHtml(m, mode, inGroup){
+    if(mode === "pretty" && m.pretty_in_message) return "";
+    var refs = m.media && m.media.length ? m.media : (m.media_refs || []);
+    var html = mode === "pretty" ? thumbsHtml(displayMedia(refs, m.media_aliases)) : "";
+    if(!html) html = "<div class='mono rawtxt'>" + (m.raw_pictures ? rawExactOf(m, m.raw_pictures) : esc(rawExactOf(m))) + "</div>";
+    var label = mode === "mixed" ? "工具附图 · 请求角色 " + (m.role || "user") : "工具附图";
+    var line = toolLineHtml(label, rawNoteHtml(m) + html);
+    return inGroup ? line : "<div class='mgrp tool'>" + line + "</div>";
+  }
   function windowMsgHtml(m, idx, ts, tail){
     if(VIEW === "raw"){
-      var rt = rawOf(m) || "";
-      if(m.role === "assistant") rt = botRawHead(rt, noteNameOf(m) || m.who || m.name || "", ts);
+      var legacyBot = m.role === "assistant" && m.raw_original == null && !Array.isArray(m.raw);
+      var rt = legacyBot ? rawOf(m) : rawExactOf(m);
+      if(legacyBot) rt = botRawHead(rt, noteNameOf(m) || m.who || m.name || "", ts);
       // v3.63（用户 m18492 图2）：原文档同样补工具调用原文
       var tcl2 = (m.role === "assistant") ? tcRawLine(m) : "";
       if(tcl2) rt = String(rt).replace(/\s+$/, "") + "\n" + tcl2;
-      return "<div class='rlm'><span class='rl'>" + (m.role === "summary" ? "中期摘要" : esc(m.role)) +
+      return "<div class='rlm'><span class='rl'>" + esc(rawRowLabel(m)) +
              (m.pending ? " · 待发" : "") + "</span>\n" +
              esc(rt || "(空)") + "</div>";
     }
@@ -2531,6 +2974,7 @@
     o.decnote = true;
     o.name = DEC_NOTE_NAME;
     o.who = DEC_NOTE_NAME;
+    if(o.raw_original == null && hit) o.raw_original = raw;
     o.raw = body;
     o.text = body;
     o.chars = body.length;
@@ -2688,6 +3132,8 @@
 
   // 两页共用本页统计；0 是有效值，缺失值不冒充 0，推断与实测使用同一批记录。
   function recordPageStats(rows){
+    // 独立子代理流程只供展开查看，派发与回传仍各算一次真实请求。
+    rows = rows.filter(function(r){ return r.kind !== "subagent_flow" && r.outcome !== "subagent"; });
     var a = {count: rows.length, input: null, output: null, hit: null, estimate: null, delta: null,
       bytes: null, partial: false, hitCount: 0, estCount: 0, pairCount: 0};
     var hs = 0, hw = 0, es = 0, ew = 0, ds = 0, dw = 0;
@@ -2735,8 +3181,8 @@
   }
 
   function recordPageSummary(rows){
-    if(!rows.length) return "";
     var a = recordPageStats(rows);
+    if(!a.count) return "";
     var hit = a.hit === null ? "—" : a.hit.toFixed(1) + "%";
     var est = a.estimate === null ? "—" : a.estimate.toFixed(1) + "%";
     var delta = a.delta === null ? "—" : a.delta.toFixed(1) + "pp";

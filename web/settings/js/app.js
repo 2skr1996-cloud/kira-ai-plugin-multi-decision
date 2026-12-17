@@ -30,6 +30,7 @@
     if(el && t) el.textContent = t;
   })();
   function jevSavePages(){
+    ++MC_JEV_EDIT;
     var clean = jevPages().map(function(pg){
       return {
         id: String(pg.id || "1"),
@@ -67,12 +68,11 @@
     });
     JEV_APIS = pages.filter(function(pg){ return String(pg.id) !== gone; });
     JEV_PAGE = String(JEV_APIS[0].id || "1");
-    // 选着这一页的模型键要一起清掉，否则会指向不存在的页。
-    ["jev_model", "jev_fallback_model"].forEach(function(k){
-      if(String(dVal(k, "")) === "custom:" + gone && configCache) configCache[k] = "";
-    });
+    // 先移除五个槽位中对该页的引用，再和接口清单一起提交同一份快照。
+    var slots = mcSlots("jev");
+    var keep = slots.filter(function(s){ return s.key !== "custom:" + gone; });
+    if(keep.length !== slots.length) mcStore("jev", keep);
     jevSavePages();
-    jevRefresh();
     jevRerenderCard();
   }
 
@@ -87,7 +87,7 @@
       placeholder: "填入API",
       ok: "保存"
     }).then(function(name){
-      if(name === null) return;
+      if(name === null || pg !== jevPage()) return;
       pg.name = String(name || "").trim().slice(0, 24);
       jevSavePages();
       jevRerenderCard();
@@ -95,27 +95,42 @@
     });
   }
 
-  function ppLoad(s, discard, warm){
-    if(s.loading) return s.loading;
+  function ppLoad(s, discard, warm, force){
+    // 用户 m17221：勾子代理时保存和重拉可能撞上一条还没回来的旧布局请求；
+    // 旧请求晚到会把新清单盖回去（锁定行消失、原生行还在）。force 时另起新请求，
+    // 并让旧响应看到 seq 变化后直接丢弃。
+    if(s.loading && !force) return s.loading;
     var edit = s.editSeq;
     s.error = ""; s.seq += 1;
+    var seq = s.seq, finalTicket = ++ppPresetFinal.issued;
     // 带上时间戳：布局接口是按 kind+sid 取的，浏览器会拿旧的缓存盖上新的默认模板名（用户图1/图6）。
     var url = "/prompt-layout?kind=" + s.kind + "&sid=" + encodeURIComponent(s.sid) + "&_=" + Date.now();
     s.loading = ppRequest(url).then(function(d){
+      if(seq !== s.seq) return null;
       if(!d.layout || !d.default_layout || !Array.isArray(d.catalog)) throw new Error("提示词接口缺少模板或目录");
+      ppAcceptPresetFinal(d, finalTicket);
       var replace = edit === s.editSeq && (!s.loaded || discard || !s.dirty);
-      s.catalog = d.catalog; s.defaultLayout = ppClone(d.default_layout); s.contextSid = String(d.context_sid || "");
+      s.catalog = d.catalog; s.defaultLayout = ppClone(d.default_layout);
+      ppAcceptSources(s, d);
+      // 用户 m27871：摘要总开关没开时，模块行要显示成未启用（后端 payload 带 summary_on）。
+      s.summary_on = d.summary_on !== false;
       s.toolChoices = Array.isArray(d.tool_choices) ? d.tool_choices : []; s.toolsSelected = Array.isArray(d.tools_selected) ? d.tools_selected.map(String) : [];
+      // 本页的勾选与会话布局合并后的显示值分开，不能把群限制写成全局选择。
+      s.subagentChoices = Array.isArray(d.subagent_choices) ? d.subagent_choices : [];
+      s.subagentExcluded = Array.isArray(d.subagent_excluded) ? d.subagent_excluded.map(String) : [];
+      s.subagentPageExcluded = Array.isArray(d.subagent_page_excluded) ? d.subagent_page_excluded.map(String) : s.subagentExcluded.slice();
       s.officialReference = d.official_reference || null; s.nativeTemplates = d.native_templates || null;
       s.formatCheck = d.format_check || null;
       s.pluginSegs = [];
       if(replace){
         s.layout = ppClone(d.layout); s.revision = d.revision; s.inherited = !!d.inherited;
+        s.recommendationPending = false;
         s.defNotice = d.default_notice || null;
         ppAdoptSkeletons(s);
         // 用户第 ⑥ 条：布局换了以后，本机记的折叠 id 只认还在的那些，删掉的顺手清掉。
         ppFoldPrune(s);
         s.dirty = false; s.preview = d.preview || null; s.notice = "";
+        ppSnapBase(s);
       }else if(d.revision !== s.revision){
         // 用户 m14457 图1：决策/回复两个 tab 各持一份 revision，另一边保存过之后，
         // 这边每勾一次「启用」都拿旧 revision 去存 → 409，磁盘没变，看着像「勾了没生效」。
@@ -138,6 +153,7 @@
       }
       return ppPreview(s);
     }).catch(function(err){
+      if(seq !== s.seq) return null;
       s.loading = null; s.previewPending = false; s.error = "读取失败（草稿保留）：" + err.message; ppRenderEditor(s); ppPaintPreview(s);
       return s.referencesPending ? ppRefreshReferences(s) : null;
     });
@@ -151,26 +167,38 @@
     if(inherit) return ppSaveNow(s, inherit);
     return ppPromoteDrafts(s).then(function(ok){ return ok ? ppSaveNow(s, inherit) : false; });
   }
-  function ppSaveNow(s, inherit){
+  function ppSaveNow(s, inherit, additionAction){
     if(!s.loaded || s.saving) return Promise.resolve(false);
     // 用户 m09506：存之前再补一次 key——只在载入/ACK 后补的话，第一次保存仍然把空 key 写进服务端，
     // 下次打开又成了一条「同名但没接回模板」的记录。正文不动，只补 key。
     if(!inherit) ppAdoptSkeletons(s);
     var edit = s.editSeq, payload = {kind:s.kind,sid:s.sid,layout:inherit ? null : ppClone(s.layout),expected_revision:s.revision};
+    if(additionAction) payload.addition_action = {id:additionAction.id, ignore:!!additionAction.ignore};
+    var finalTicket = ++ppPresetFinal.issued;
     s.saving = true; s.error = ""; s.notice = ""; ppPaintStatus(s);
     return ppRequest("/prompt-layout",payload).then(function(d){
       if(!d.layout || !Array.isArray(d.catalog)) throw new Error("保存响应缺少已确认的模板");
+      ppAcceptPresetFinal(d, finalTicket);
       // ACK this exact save only. Never replace a newer draft typed during the request.
-      s.revision = d.revision; s.catalog = d.catalog; s.contextSid = String(d.context_sid || "");
+      s.revision = d.revision; s.catalog = d.catalog;
+      ppAcceptSources(s, d);
+      s.summary_on = d.summary_on !== false;
       if(Array.isArray(d.tool_choices)) s.toolChoices = d.tool_choices;
       if(Array.isArray(d.tools_selected)) s.toolsSelected = d.tools_selected.map(String);
+      if(Array.isArray(d.subagent_choices)) s.subagentChoices = d.subagent_choices;
+      if(Array.isArray(d.subagent_excluded)) s.subagentExcluded = d.subagent_excluded.map(String);
+      if(Array.isArray(d.subagent_page_excluded)) s.subagentPageExcluded = d.subagent_page_excluded.map(String);
       s.officialReference = d.official_reference || null; s.nativeTemplates = d.native_templates || null;
+      s.formatCheck = d.format_check || null;
       if(d.default_layout) s.defaultLayout = ppClone(d.default_layout);
       s.inherited = !!d.inherited; s.saving = false;
+      s.recommendationPending = false;
       if(d.default_notice) s.defNotice = d.default_notice;
       if(edit === s.editSeq){
         s.layout = ppClone(d.layout); ppAdoptSkeletons(s); s.dirty = false; s.preview = d.preview || s.preview;
-        s.notice = inherit ? "已恢复继承，无需重载。" : "已保存，无需重载。";
+        ppSnapBase(s);
+        s.notice = inherit ? (s.kind === "reply" && !s.sid ? "已恢复默认，无需重载。" : "已恢复继承，无需重载。")
+          : "已保存，无需重载。";
       }else{
         s.dirty = true; s.notice = "先前版本已保存；刚输入的新草稿仍未保存。";
       }
@@ -190,15 +218,58 @@
   // 工具段这类正文是预览时才拼出来的，左栏参考文本可能与实际不一致；找不到再退回参考文本。
   function ppModuleCopyText(s, module){
     if(!s || !module) return "";
+    if(module.type === "dynamic" && module.content) return String(module.content);
     var parts = (s.preview && s.preview.parts) || [], id = String(module.id || "");
     for(var i = 0; i < parts.length; i++){
       if(id && String((parts[i] || {}).id || "") === id) return String((parts[i] || {}).text || "");
     }
     return ppReferenceText(s, module);
   }
+  function ppMarkAddition(s, id){
+    if(!Array.isArray(s.layout.managed_additions)) s.layout.managed_additions = [];
+    var managed = s.layout.managed_additions;
+    if(managed.indexOf(id) < 0) managed.push(id);
+  }
+  function ppApplyRecommendation(s, id, action){
+    var fromCard = action !== "add";
+    if(fromCard && (s.saving || s.loading)) return;
+    var entry = ppAvailableRecommendations(s, !fromCard).find(function(r){ return r.module.id === id; });
+    if(!entry) return;
+    var saveNow = fromCard && !s.dirty, ignore = action === "recommend-ignore";
+    if(!ignore){
+      var module = ppClone(entry.module);
+      module.enabled = true;
+      s.layout.modules.splice(ppRecommendationSlot(s, entry), 0, module);
+    }
+    ppMarkAddition(s, id);
+    if(fromCard) s.recommendationPending = true;
+    ppChanged(s, true);
+    // Only a clean starting layout can be snapshotted now without committing other edits.
+    if(saveNow) return ppSaveNow(s, false, {id:id, ignore:ignore});
+  }
+  function ppToggleRecommendation(button, card){
+    var body = card.querySelector("pre");
+    body.hidden = !body.hidden;
+    button.setAttribute("aria-expanded", String(!body.hidden));
+    button.textContent = body.hidden ? "查看内容" : "收起内容";
+  }
+  function ppAddRegion(root, select){
+    var option = select.options[select.selectedIndex];
+    var fixed = option && option.getAttribute("data-pm-region");
+    var state = ppState(root.getAttribute("data-pp-editor"));
+    var region = fixed || state.zonePick || "system";
+    root.querySelectorAll("[data-pm-zone-pick]").forEach(function(btn){
+      btn.disabled = !!fixed;
+      btn.classList.toggle("on", btn.getAttribute("data-pm-zone-pick") === region);
+    });
+    root.querySelector("select[data-pm-zone]").value = region;
+  }
   function ppModuleAction(s, action, index, selected, zone){
     if(!s.loaded) return;
     var list = s.layout.modules, module = list[index];
+    if(action === "recommend-add" || action === "recommend-ignore"){
+      return ppApplyRecommendation(s, selected, action);
+    }
     // 用户 m09986 第 8 条：折叠 / 展开一张卡——只是看的时候收起来，不动布局、不标脏。
     if(action === "fold"){
       s.collapsed = s.collapsed || {};
@@ -212,23 +283,28 @@
     if(action === "add"){
       var pair;
       try{ pair = JSON.parse(selected || '["text",""]'); }catch(e){ return; }
+      if(Array.isArray(pair) && pair[0] === "recommendation"){
+        ppApplyRecommendation(s, pair[1], action); return;
+      }
       // 用户 m28586 第 4 条：把本页自己的自定义模块再复制一份——照原样复制成一块文本，排在系统段末尾。
       if(Array.isArray(pair) && String(pair[0] || "") === "clone"){
         var spec = String(pair[1] || "").split("#");
         var cst = ppState(String(spec[0] || "")), cmod = null;
         if(cst && cst.layout && cst.layout.modules) cmod = cst.layout.modules[Number(spec[1] || -1)];
-        if(!cmod) return;
+        if(!cmod || ppInjected(cst, cmod)) return;
         var cm = {id:"pm-" + Date.now().toString(36) + "-" + (++ppModuleCounter), type:"text", key:"",
                   label:String(cmod.label || "自写文本"), content:String(cmod.content || ""), enabled:true};
         var cat = list.length;
         for(var ci = 0; ci < list.length; ci++){
           var ct = String((list[ci] || {}).type || "");
-          if(ct === "realtime_marker" || ct === "dynamic" || ct === "system_dynamic" || ct === "module"){ cat = ci; break; }
+          if(ct === "realtime_marker" || ct === "dynamic" || ct === "system_dynamic" ||
+             (ct === "module" && (list[ci] || {}).location !== "system")){ cat = ci; break; }
         }
         list.splice(cat, 0, cm);
         ppChanged(s,true); return;
       }
       if(!Array.isArray(pair) || pair.length !== 2 || !ppTypeAllowed(s,pair[0])) return;
+      if(ppInjected(s, {type:pair[0], key:pair[1]})) return;
       // 用户 m04617 图4：新增条上选了「加到动态段」，就建一块动态段（拼在聊天记录最后）。
       if(String(zone || "") === "dynamic"){
         module = {id:"pm-" + Date.now().toString(36) + "-" + (++ppModuleCounter), type:"dynamic", key:"",
@@ -245,14 +321,14 @@
       var at = list.length;
       for(var zi = 0; zi < list.length; zi++){
         var zt = String((list[zi] || {}).type || "");
-        if(zt === "realtime_marker" || zt === "dynamic" || zt === "system_dynamic" || zt === "module"){ at = zi; break; }
+        if(zt === "realtime_marker" || zt === "dynamic" || zt === "system_dynamic" ||
+           (zt === "module" && (list[zi] || {}).location !== "system")){ at = zi; break; }
       }
       list.splice(at, 0, module);
     }else if(action === "remove" && module){
       // 用户 m02159 图3：人格 / 身份 / 实时窗口是固定段，只能放空或换人格，不能整段删掉。
-      if(module.type === "persona" || module.type === "identity" || module.type === "realtime_marker"
-         || module.type === "plugin_memory" || module.type === "plugin_memory_ctx" || module.type === "module"
-         || module.type === "plugin_seg") return;
+      if(!ppCopyableModule(module, s)) return;
+      if((s.recommendations || []).some(function(r){ return r.module.id === module.id; })) ppMarkAddition(s, module.id);
       list.splice(index,1);
       // 用户第 ⑥ 条：这一段没了，本机记的折叠状态里也别再留着它的 id。
       ppFoldPrune(s);
@@ -273,9 +349,7 @@
     else if(action === "dup" && module){
       // 用户 m27528 第 5 条：模块也能复制一份——副本排在原段后面，名字带「（副本）」后缀
       // （来源下拉里一眼认得出），正文照抄；动副本不碰原段。
-      if(module.type === "persona" || module.type === "identity" || module.type === "realtime_marker"
-         || module.type === "plugin_memory" || module.type === "plugin_memory_ctx" || module.type === "module"
-         || module.type === "plugin_seg") return;
+      if(!ppCopyableModule(module, s)) return;
       var cp = {};
       Object.keys(module).forEach(function(k){ cp[k] = module[k]; });
       cp.id = "pm-" + Date.now().toString(36) + "-" + (++ppModuleCounter);
@@ -315,14 +389,11 @@
   var PM_DRAG_FLIP_MS = 140;       // 挤压让位的过渡时长
 
   // 用户 m01358：实时窗口（realtime_marker）是布局分界线，任何段都不能跨到另一侧；
-  // 它自己也不参与拖动。语义与旧上下移里的两条限制一致，另外「用户消息里的插件段」
-  // 位置本来就钉死（沿用 lib-1.js 里 fixedPos = isRealtime || isPluginSegUser）。
+  // 它自己也不参与拖动。用户 m35627 图3：插件注入段只是不能编辑，位置可以动，
+  // 只要不跨过实时窗口（ppReorderModules 的屏障负责）。
   function pmDragFixedModule(module){
     if(!module) return true;
-    var type = String(module.type || "");
-    if(type === "realtime_marker") return true;
-    if(type === "plugin_seg" && String(module.location || "") === "user") return true;
-    return false;
+    return String(module.type || "") === "realtime_marker";
   }
   // 纯函数：把 list[from] 挪到下标 to（to 表示「拿掉 from 之后重新插入的最终下标」）。
   // 用户 m01358：实时窗口是屏障，跨侧一律拒绝；它自己也不许动。拒绝时返回 null，
@@ -907,7 +978,7 @@
         var sst0 = ppState(t.getAttribute("data-self-kind"));
         var smi0 = Number(t.getAttribute("data-self-index"));
         var sm0 = (sst0 && sst0.layout && sst0.layout.modules) ? sst0.layout.modules[smi0] : null;
-        if(sm0){ sm0.content = String(t.value); ppChanged(sst0, false); }
+        if(sm0 && !ppInjected(sst0, sm0)){ sm0.content = String(t.value); ppChanged(sst0, false); }
         return;
       }
       var pbEdit = t && t.closest ? t.closest("[data-ppb-field='content']") : null;
@@ -918,6 +989,18 @@
       if(toolName){
         var tst = ppState(root.getAttribute("data-pp-editor"));
         ppToggleTool(tst, toolName, !!t.checked);
+        return;
+      }
+      // 用户 m11792：子代理清单的勾选，勾上注入、取消排除。
+      var presetId = t.getAttribute("data-pm-preset");
+      if(presetId){
+        var pst = ppState(root.getAttribute("data-pp-editor"));
+        ppTogglePreset(pst, presetId, !!t.checked);
+        return;
+      }
+      var finalId = t.getAttribute("data-pm-preset-final");
+      if(finalId != null){
+        ppTogglePresetFinal(finalId, !!t.checked);
         return;
       }
       var field = t.getAttribute("data-pm-field");
@@ -958,6 +1041,7 @@
     box.addEventListener("change",function(e){
       var t = e.target, root = editorFor(t);
       if(root && t.getAttribute){
+        if(t.getAttribute("data-pm-add") !== null){ ppAddRegion(root, t); return; }
         var field = t.getAttribute("data-pm-field");
         if(field === "type" || field === "enabled"){
           var stPM = ppState(root.getAttribute("data-pp-editor"));
@@ -990,9 +1074,26 @@
       if(prevFold){ ppPrevFoldToggle(prevFold); e.preventDefault(); return; }
       // 用户 m9041 第 7 条：工具说明那一行当「工具清单」的名字，点一下展开 / 收起清单。
       // {{tools}} 徽标、「已选 N / M」和箭头都在这个 span 里，所以按 closest 认，不看 e.target 本身。
+      // 用户 m11792：子代理清单那一行也能点开 / 收起勾选面板。
+      var presetsTg = t.closest ? t.closest("[data-pm-presets-toggle]") : null;
+      if(presetsTg){
+        ppToggleToolsPanel(presetsTg);
+        e.preventDefault(); return;
+      }
       var toolsTg = t.closest ? t.closest("[data-pm-tools-toggle]") : null;
       if(toolsTg){
-        ppToggleToolsPanel(toolsTg);
+        if(ppToggleToolsPanel(toolsTg)){
+          var open = toolsTg.closest("section.pm-module").classList.contains("pm-tools-open");
+          var isSubagent = toolsTg.getAttribute("data-pm-tools-toggle") === "subagents";
+          if(isSubagent){
+            ppState("reply").subagentListOpen = open;
+            toolsTg.setAttribute("aria-expanded", String(open));
+          }
+          if(open && (isSubagent || toolsTg.id === "pp-toolsum-reply")){
+            var activeReply = ppState("reply");
+            if(activeReply.loaded && !activeReply.saving && !activeReply.previewPending) ppPreview(activeReply);
+          }
+        }
         e.preventDefault();
         return;
       }
@@ -1061,10 +1162,10 @@
         var exKind = expandBtn.getAttribute("data-pp-expand");
         var exPane = document.querySelector(".pp-prev[data-pp-prev='" + exKind + "']");
         if(exPane){
-          // 用户 m15201：图标按钮，放大 / 还原靠字形和悬浮说明区分。
+          // 用户 m9770：按钮改成文字「全屏显示」，点开后写「退出全屏」。
           var big = exPane.classList.toggle("big");
-          expandBtn.textContent = big ? "\u2921" : "\u2922";
-          expandBtn.setAttribute("title", big ? "还原" : "放大看");
+          expandBtn.textContent = big ? "退出全屏" : "全屏显示";
+          expandBtn.setAttribute("title", big ? "退出全屏" : "全屏显示");
         }
         e.preventDefault(); return;
       }
@@ -1076,6 +1177,14 @@
           // 点 summary 时浏览器还没翻转 open，等一拍再读。
           setTimeout(function(){ if(!isNaN(sumIx)) ppState(sumKind).open[sumIx] = !!sumDet.open; },0);
         }
+      }
+      // 用户 m13960 图11：试跑结果改成居中弹窗——右边那颗按钮打开，关闭按钮或点空白处关掉。
+      if(t.classList && t.classList.contains("pp-test-modal")){ t.hidden = true; e.preventDefault(); return; }
+      var testM = /^(dec|jev|rep)-test-(result|close)$/.exec(t.id || "");
+      if(testM){
+        var tBox = document.getElementById(testM[1] + "-test-box");
+        if(tBox) tBox.hidden = testM[2] === "close";
+        e.preventDefault(); return;
       }
       // 用户 m17185：清空试跑结果，把上面的预览空间还回去。
       if(t.id === "dec-test-clear" || t.id === "jev-test-clear" || t.id === "rep-test-clear"){
@@ -1126,6 +1235,12 @@
       if(!button || button.disabled) return;
       e.preventDefault();
       var s = ppState(button.getAttribute("data-pm-kind")), action = button.getAttribute("data-pm-action");
+      var card = button.closest("[data-pm-recommendation]");
+      if(card){
+        if(action === "recommend-view") ppToggleRecommendation(button, card);
+        else ppModuleAction(s, action, -1, card.getAttribute("data-pm-recommendation"));
+        return;
+      }
       if(action === "save"){ ppSave(s,false); return; }
       if(action === "reload"){
         if(s.dirty && !(await mdConfirm("重新读取会放弃这份未保存草稿。请先复制需要保留的改动，确定继续？",{danger:true,ok:"放弃草稿并读取"}))) return;
@@ -1134,6 +1249,13 @@
       if(action === "inherit"){
         if(!(await mdConfirm((s.sid ? "删除当前会话的提示词覆盖，恢复跟随全局？" : "删除全局提示词覆盖，恢复默认？") + "当前草稿会被替换，失败时保留草稿。",{danger:true,ok:"恢复并保存"}))) return;
         ppSave(s,true); return;
+      }
+      if(action === "show-inactive"){
+        // 用户 m25676：只切换右栏展示，不改布局、不保存。
+        s.showInactive = !s.showInactive;
+        ppPaintPreview(s);
+        ppPaintStatus(s);
+        return;
       }
       if(action === "notice-off"){ ppDismissNotice(s, button.getAttribute("data-pm-module") || ""); return; }
       if(action === "notice-adopt"){ ppAdoptDefault(s, Number(button.getAttribute("data-pm-index"))); return; }
@@ -1207,9 +1329,7 @@
     return out;
   })(SET_GROUPS);
 
-  // 用户 m06193：用户黑名单——按 QQ 号整条剔除。窗口页把鼠标放到名字上也能拉黑。
-  // 用户 m07418：总表从四列表格改成页内胶囊——一人一枚，× 就是解黑，末尾「+」手动填 QQ 拉黑。
-  // 拉黑只影响请求上下文：窗口页照常显示（默认折叠），拉黑之前的历史也照留。
+  // User blacklist entries are staged separately from the two active modes.
   // 性能：整页表单 800+ 节点，首帧缓存和 loadSettings 回包都会重画一遍。
   // 同一份 HTML 不重复写 innerHTML（跟首页 renderCtxList 的 lastListSig 一个思路）。
   // 注意：跳过写入时后面的绑定逻辑照跑——它们都幂等，也不依赖「DOM 每次都是新的」。
@@ -1406,7 +1526,7 @@
       // 从「DOM 里这个 input」读 bandsOn()，于是永远读到 false：配置里开着曲线，
       // 一进设置页就被刷成关闭（用户「回首页再回设置就变回去了」就是这一条）。
       var bCfgOn = !!(configCache && configCache.bands_enabled);
-      var h3sw = modeKey ? ("<label class='msw' data-msw='" + esc(modeKey) + "' title='切到这一档'>" +
+      var h3sw = modeKey ? ("<label class='msw' data-msw='" + esc(modeKey) + "'>" +
                            "<input type='checkbox'" + (modeKey === "bands" ? " data-k='bands_enabled'" + (bCfgOn ? " checked" : "") : "") +
                            "><span class='tr' data-on='使用中' data-off='未使用'></span></label>") : "";
       // v3.41（第 6 条）：原来那条 .subsw（计数 / 概率两个子开关）取消——两个开关已经并进
@@ -1467,7 +1587,9 @@
     // 老键（observe_* / quota_* / trace_enabled 等）早就从 schema 删了，这一手只会凭空长出第五个页签。
     // 上面那一串 used 标记照旧留着：同一个键被两个分组画两遍才是真问题。
     if(force || html !== lastSettingsSig){
+      mcClose();
       box.innerHTML = html;
+      ublkFloat(box);
       lastSettingsSig = html;
     }
     // v3.92（用户 m06951 第 5 条）：提示词页的预览自动跑，不用点按钮。
@@ -1633,12 +1755,14 @@
   // 一行算不算「本群独立配置」：只要这行涉及的任一键写在 overrideCache 里就算。
   // 抽成纯函数，离线测试能直接判，不用造一整套 DOM。
   function trgSet(v){
+    if(ADAPTIVE_PAUSED && v === "adaptive"){ paintAdaptiveRow(); return; }
     var el = document.getElementById("trg-mode");
     var nv = (v === "probability") ? "probability" : (v === "adaptive" ? "adaptive" : "count");
     if(el) el.value = nv;
     // 同步写回缓存：切页签会整块重建表单，重建时隐藏 input 的值取自 configCache，
     // 不写回的话点了开关再切页签会看到旧模式（保存的也会是旧值）。
     if(configCache) configCache.trigger_mode = nv;
+    bandStatsAfterSave = nv === "adaptive" ? scopeSid : null;
     syncModeUI();
     dirty = true;
     saveNow();   // v3.71：切模式是离散动作，立刻存（防抖会被「马上点回首页」吃掉）
@@ -1677,10 +1801,16 @@
   // MutationObserver，每次重画后把这三页里的 title 摘掉。导航条和左边那排会话卡片不在
   // #settings 里，别的页也不在名单里，都不受影响。
   var NOTIP_PAGES = { prompt: 1, log: 1, blacklist: 1 };
+  // 仅提示词页的两处插件来源角标保留原生悬停，整页重画和就地改属性走同一规则。
+  function stripPageTip(page, el){
+    if(page === "prompt" && el.classList &&
+       (el.classList.contains("pm-plugin-desc") || el.classList.contains("pp-format-source"))) return;
+    el.removeAttribute("title");
+  }
   function stripTips(root){
     if(!root || !root.querySelectorAll) return;
-    var list = root.querySelectorAll("[title]");
-    for(var i = 0; i < list.length; i++) list[i].removeAttribute("title");
+    var page = root.getAttribute("data-page"), list = root.querySelectorAll("[title]");
+    for(var i = 0; i < list.length; i++) stripPageTip(page, list[i]);
   }
   function stripNoTipPages(){
     Array.prototype.forEach.call(document.querySelectorAll("#settings .setgrp[data-page]"), function(el){
@@ -1702,7 +1832,7 @@
         if(rec.type === "attributes"){
           if(!t.hasAttribute("title") || !t.closest) continue;
           var ab = t.closest(".setgrp[data-page]");
-          if(ab && NOTIP_PAGES[ab.getAttribute("data-page")]) t.removeAttribute("title");
+          if(ab && NOTIP_PAGES[ab.getAttribute("data-page")]) stripPageTip(ab.getAttribute("data-page"), t);
           continue;
         }
         if(t === host){ all = true; continue; }
@@ -2003,6 +2133,11 @@
         if(msg) msg.textContent = resetNote ? (resetNote + " · 已自动保存") : "已自动保存";
         if(resetNote) clearResetNoteSoon();
       }
+      // 切回动态模式或改段后，旧统计没有新配置下的调参值，等保存成功再取。
+      if(bandStatsAfterSave === sid){
+        bandStatsAfterSave = null;
+        if(document.getElementById("bd-chart") && trgVal() === "adaptive") loadBandStats();
+      }
       checkConfig();
       // 用户 m01874：刚配好的模型要能把红点消掉，保存完重新问一次后端。
       loadModelCheck().then(paintModelDots);
@@ -2107,7 +2242,7 @@
     var add = (e.target && e.target.closest) ? e.target.closest("[data-jev-pageadd]") : null;
     if(add){ jevAddPage(); return; }
     var del = (e.target && e.target.closest) ? e.target.closest("[data-jev-pagedel]") : null;
-    if(del){ var pgDel = jevPage(); mdConfirm("删掉第 " + String(pgDel.id || "1") + " 页？", {title:"删除这一页", danger:true, ok:"删除"}).then(function(ok){ if(ok) jevDelPage(); }); return; }
+    if(del){ var pgDel = jevPage(); mdConfirm("删掉第 " + String(pgDel.id || "1") + " 页？", {title:"删除这一页", danger:true, ok:"删除"}).then(function(ok){ if(ok && pgDel === jevPage()) jevDelPage(); }); return; }
     // 用户 m01978 第 3 条：点「填入API」那一行的名字改名。
     var ren = (e.target && e.target.closest) ? e.target.closest("[data-jev-rename]") : null;
     if(ren){ jevRenamePage(); return; }
@@ -2138,6 +2273,7 @@
       return;
     }
     function doKeyPost(){
+      if(pgKey !== jevPage()) return;
       if(note) note.textContent = act === "save" ? "保存中…" : "清除中…";
       fetch(API + "/jev-key", {
       method: "POST", credentials: "same-origin",
@@ -2145,6 +2281,7 @@
       body: JSON.stringify({api_key: key, api_base: String(pgKey.base || ""), id: String(pgKey.id || "1")})
     }).then(function(r){ return r.json().catch(function(){ return {}; }); })
       .then(function(d){
+        if(pgKey !== jevPage()) return;
         if(!d || !d.ok){
           if(note) note.textContent = "失败：" + String((d && d.error) || "未知错误");
           return;
@@ -2334,54 +2471,206 @@
     }
     // 用户 m07715：灰胶囊（全局拉黑、本会话已解除）点一下恢复。
     // 点到的可能是里面的 <em>，所以用 closest 往上找，别只看 e.target。
-    var chipOff = (t.closest ? t.closest(".chip[data-pun], .chip[data-urestore]") : null);
+    var chipOff = t.closest ? t.closest(".chip[data-pun]") : null;
     if(chipOff){
-      if(chipOff.getAttribute("data-pun")){
-        var wordO = phraseChipText(chipOff);
-        if(!wordO) return;
-        phrasePost(phraseQs("&text=" + encodeURIComponent(wordO) + "&action=restore"))
-          .catch(function(){ /* 静默 */ });
-        return;
-      }
-      var uidR = chipOff.getAttribute("data-uid") || "";
-      if(!uidR) return;
-      ublkPost("?uid=" + encodeURIComponent(uidR) + "&action=restore").catch(function(){ /* 静默 */ });
-      return;
-    }
-    // 用户黑名单：+ 开表单 / × 解黑 / 拉黑 / 取消
-    if(t.getAttribute("data-uadd")){
-      var frmU = document.getElementById("ublk-form");
-      if(frmU){
-        frmU.hidden = false;
-        var neU = frmU.querySelector(".ub-name");
-        try{ if(neU) neU.focus(); }catch(err){}
-      }
-      return;
-    }
-    if(t.getAttribute("data-ucancel")){ closeBlkForm(blkFormOf(t)); return; }
-    if(t.getAttribute("data-uok")){ ublkCommit(); return; }
-    if(t.getAttribute("data-udel")){
-      var chipU = t.parentNode;
-      var uidU = chipU ? (chipU.getAttribute("data-uid") || "") : "";
-      if(!uidU) return;
-      var nmU = chipU.getAttribute("data-name") || "";
-      var whoU = nmU ? ("「" + nmU + "」") : ("QQ " + uidU);
-      // 用户 m07715：单群 / 私聊解除全局拉黑只影响本会话，全局名单不动
-      var qU = scopeSid
-        ? ("把" + whoU + "在本会话解除拉黑？全局名单不动，切回全局还能看到他。")
-        : ("把" + whoU + "从黑名单里放出来？");
-      mdConfirm(qU, {title:"解除拉黑", ok:"解黑"}).then(function(ok){
-        if(!ok) return;
-        // 参数走 query：后端按函数签名从 query 取值，JSON body 它读不到（实测解黑没反应）。
-        ublkPost("?uid=" + encodeURIComponent(uidU) + "&action=remove").catch(function(){ /* 静默 */ });
-      });
-      return;
+      var wordO = phraseChipText(chipOff);
+      if(!wordO) return;
+      phrasePost(phraseQs("&text=" + encodeURIComponent(wordO) + "&action=restore"))
+        .catch(function(){ /* 静默 */ });
     }
   });
+  function bindUserBlacklist(host){
+    var dragged = null;
+    function selected(){
+      var btn = host.querySelector(".ub-pick[aria-pressed='true']");
+      return btn && btn.closest(".ub-user");
+    }
+    function choose(chip, keyboard){
+      var prev = selected();
+      if(prev) prev.querySelector(".ub-pick").setAttribute("aria-pressed", "false");
+      if(chip) chip.querySelector(".ub-pick").setAttribute("aria-pressed", "true");
+      var first;
+      host.querySelectorAll(".ub-cup").forEach(function(cup){
+        var mode = cup.getAttribute("data-ubucket"), btn = cup.querySelector(".ub-drop");
+        var ready = !!chip && mode !== chip.getAttribute("data-mode");
+        cup.classList.toggle("ub-ready", ready);
+        cup.classList.remove("ub-over");
+        btn.disabled = !ready;
+        btn.textContent = ready ? "放入「" + UBLK_LABEL[mode] + "」" : chip ? "已在此处" : "拖到这里";
+        if(ready && !first) first = btn;
+      });
+      if(keyboard && first) first.focus();
+    }
+    function place(chip, cup, drop){
+      if(!chip || !host.contains(chip) || !cup || ublkSaving) return;
+      var mode = cup.getAttribute("data-ubucket");
+      var landing, uid = chip.getAttribute("data-uid");
+      if(drop && Number.isFinite(drop.clientX) && Number.isFinite(drop.clientY)){
+        var rect = cup.querySelector(".chips").getBoundingClientRect();
+        landing = {uid:uid, x:drop.clientX - rect.left, y:drop.clientY - rect.top};
+      }
+      if(mode === chip.getAttribute("data-mode")){
+        if(landing && ublkMotion) ublkMotion.land(chip, landing);
+        return;
+      }
+      choose(null);
+      return ublkPost("add", uid, chip.getAttribute("data-name"), mode, landing);
+    }
+    // 捕获在原节点上，浮影放在滚动容器外。跨槽命中取指尖，落点取鱼身中心。
+    var grab = null, skipClick = false;
+    function cupAt(e){
+      var hit = document.elementFromPoint(e.clientX, e.clientY);
+      var cup = hit && hit.closest(".ub-cup");
+      return cup && host.contains(cup) ? cup : null;
+    }
+    function finishGrab(drop){
+      var g = grab;
+      if(!g) return;
+      grab = null; ublkCancelGrab = null;
+      document.removeEventListener("keydown", cancelKey, true);
+      document.removeEventListener("visibilitychange", cancelGrab);
+      window.removeEventListener("blur", cancelGrab);
+      if(g.anchor.hasPointerCapture(g.id)) g.anchor.releasePointerCapture(g.id);
+      g.chip.classList.remove("ub-held");
+      skipClick = !drop || !!g.ghost;
+      if(!g.ghost) return;
+      g.ghost.remove();
+      g.chip.classList.remove("ub-taken");
+      choose(null);
+      if(drop) place(g.chip, cupAt(drop), {
+        clientX:drop.clientX - g.x + g.rect.left + g.rect.width / 2,
+        clientY:drop.clientY - g.y + g.rect.top + g.rect.height / 2
+      });
+    }
+    function cancelGrab(){ finishGrab(null); }
+    function cancelKey(e){
+      if(e.key === "Escape"){ e.preventDefault(); cancelGrab(); }
+    }
+    host.addEventListener("pointerdown", function(e){
+      if(grab || !e.isPrimary || e.button !== 0) return;
+      skipClick = false;
+      var chip = e.target.closest && e.target.closest(".ub-user");
+      if(!chip || ublkSaving || chip.hasAttribute("data-urestore") || e.target.closest("[data-udel]")) return;
+      // 保留原始点击目标；改抓外层会让部分内核再把一次 click 补发给原按钮。
+      try{ e.target.setPointerCapture(e.pointerId); }catch(_e){ return; }
+      grab = {chip:chip, anchor:e.target, id:e.pointerId, x:e.clientX, y:e.clientY, rect:chip.getBoundingClientRect()};
+      chip.classList.add("ub-held");
+      ublkCancelGrab = cancelGrab;
+      document.addEventListener("keydown", cancelKey, true);
+      document.addEventListener("visibilitychange", cancelGrab);
+      window.addEventListener("blur", cancelGrab);
+    });
+    host.addEventListener("pointermove", function(e){
+      var g = grab;
+      if(!g || g.id !== e.pointerId) return;
+      if(!e.buttons || !host.contains(g.chip) || ublkSaving) return cancelGrab();
+      var dx = e.clientX - g.x, dy = e.clientY - g.y;
+      if(!g.ghost){
+        if(dx * dx + dy * dy < 16) return;
+        choose(g.chip);
+        g.ghost = g.chip.cloneNode(true);
+        g.ghost.classList.add("ub-ghost");
+        g.ghost.setAttribute("aria-hidden", "true");
+        g.ghost.inert = true;
+        g.ghost.style.width = g.rect.width + "px";
+        g.ghost.style.height = g.rect.height + "px";
+        document.body.appendChild(g.ghost);
+        g.chip.classList.add("ub-taken");
+      }
+      g.ghost.style.transform = "translate3d(" + (g.rect.left + dx) + "px," + (g.rect.top + dy) + "px,0)";
+      var cup = cupAt(e);
+      host.querySelectorAll(".ub-cup").forEach(function(el){
+        el.classList.toggle("ub-over", el === cup && el.classList.contains("ub-ready"));
+      });
+    });
+    host.addEventListener("pointerup", function(e){
+      if(grab && grab.id === e.pointerId) finishGrab(e);
+    });
+    function abortPointer(e){
+      if(grab && grab.id === e.pointerId) cancelGrab();
+    }
+    host.addEventListener("pointercancel", abortPointer);
+    host.addEventListener("lostpointercapture", function(e){
+      if(grab && e.target === grab.anchor) abortPointer(e);
+    });
+    host.addEventListener("click", function(e){
+      var t = e.target;
+      if(grab || (skipClick && e.detail !== 0)){ skipClick = false; return; }
+      if(!t.closest || !t.closest("#ublk-editor") || ublkSaving) return;
+      if(t.hasAttribute("data-uretry")) return ublkLoad();
+      if(t.hasAttribute("data-uadd")){
+        choose(null);
+        var form = document.getElementById("ublk-form");
+        form.hidden = false;
+        form.querySelector(".ub-name").focus();
+        return;
+      }
+      if(t.hasAttribute("data-ucancel")) return closeBlkForm(blkFormOf(t));
+      if(t.hasAttribute("data-uok")) return ublkCommit();
+      var chip = t.closest(".ub-user");
+      if(!chip) return place(selected(), t.closest(".ub-cup"));
+      var uid = chip.getAttribute("data-uid");
+      if(chip.hasAttribute("data-urestore")) return ublkPost("restore", uid);
+      if(!t.hasAttribute("data-udel")) return choose(selected() === chip ? null : chip, e.detail === 0);
+      var nm = chip.getAttribute("data-name");
+      var who = nm ? "「" + nm + "」" : "QQ " + uid;
+      var pending = chip.getAttribute("data-mode") === "pending";
+      var question = pending ? "从全局待分配列表移除" + who + "？" : scopeSid ?
+        "在本会话解除对" + who + "的拉黑？全局名单不动。" : "把" + who + "从全局黑名单里移除？";
+      return mdConfirm(question, {title:pending ? "移除待分配用户" : "解除拉黑", ok:pending ? "移除" : "解黑"}).then(function(ok){
+        if(ok && host.contains(chip)) return ublkPost("remove", uid);
+      });
+    });
+    host.addEventListener("keydown", function(e){
+      if(e.key !== "Escape" || !e.target.closest || !e.target.closest("#ublk-chips")) return;
+      var chip = selected();
+      if(!chip) return;
+      e.preventDefault();
+      choose(null);
+      chip.querySelector(".ub-pick").focus();
+    });
+    // 没有 Pointer Events 的旧内核仍使用浏览器原生拖放。
+    host.addEventListener("dragstart", function(e){
+      var chip = e.target.closest && e.target.closest(".ub-user[draggable]");
+      if(!chip) return;
+      if(ublkSaving){ e.preventDefault(); return; }
+      dragged = chip;
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("application/x-mdp-user", "move");
+      choose(chip);
+    });
+    host.addEventListener("dragover", function(e){
+      if(!dragged || !host.contains(dragged) || ublkSaving) return;
+      var cup = e.target.closest(".ub-cup.ub-ready");
+      if(!cup) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      cup.classList.add("ub-over");
+    });
+    host.addEventListener("dragleave", function(e){
+      var cup = e.target.closest(".ub-cup.ub-over");
+      if(cup && !cup.contains(e.relatedTarget)) cup.classList.remove("ub-over");
+    });
+    host.addEventListener("drop", function(e){
+      if(!dragged) return;
+      var cup = e.target.closest(".ub-cup.ub-ready");
+      if(!cup) return;
+      e.preventDefault();
+      var chip = dragged;
+      dragged = null;
+      return place(chip, cup, e);
+    });
+    host.addEventListener("dragend", function(){
+      if(dragged) choose(null);
+      dragged = null;
+    });
+  }
+  bindUserBlacklist(document.getElementById("settings"));
   // 短语输入框：回车加一枚、Esc 收起；失焦且没填就收起（跟外号那套一个手感）
   document.getElementById("settings").addEventListener("keydown", function(e){
     var t = e.target;
     if(t && t.classList && (t.classList.contains("ub-name") || t.classList.contains("ub-qq"))){
+      if(e.isComposing || ublkSaving) return;
       if(e.key === "Escape"){ e.preventDefault(); closeBlkForm(blkFormOf(t)); return; }
       if(e.key !== "Enter") return;
       e.preventDefault();
@@ -2523,6 +2812,16 @@
   document.getElementById("settings").addEventListener("change", function(e){
     // v3.30：伪随机兜底开关变了，用不上的参数行要跟着灰/亮
     var dk0 = (e.target && e.target.getAttribute) ? e.target.getAttribute("data-k") : null;
+    if(dk0 && /^(decision|reply|jev)_rotation_(enabled|count)$/.test(dk0)){
+      var isCount = dk0.endsWith("_count");
+      var next = isCount ? mcCount(e.target.value) : !!e.target.checked;
+      if(isCount) e.target.value = String(next);
+      if(configCache[dk0] === next) return;
+      configCache[dk0] = next;
+      dirty = true;
+      scheduleSave();
+      return;
+    }
     // 用户 m15110：动图质量改了，拼图帧数那行的 token 预估要跟着重算（质量越低估得越少）。
     if(dk0 === "gif_quality") gifFramesPaint(undefined, e.target.value);
     // 用户 m09851：窗口页「图片」组里那四项是框架的图片压缩设置（system_config.json），
@@ -2587,6 +2886,30 @@
       dirty = true;
       refreshDimRows();
       saveNow();
+      return;
+    }
+    if(dk0 === "smart_trim_enabled"){
+      var trimSwitch = e.target;
+      if(!trimSwitch.checked){
+        if(configCache) configCache[dk0] = false;
+        refreshTrimBuffers();
+        dirty = true;
+        saveNow();
+        return;
+      }
+      // Until confirmed the observable control and any unrelated saves still see OFF.
+      trimSwitch.checked = false;
+      refreshTrimBuffers();
+      mdConfirm("模型智力可能会影响裁切时机，是否开启？", {
+        title: "智能裁切", ok: "开启"
+      }).then(function(ok){
+        if(!ok || !trimSwitch.isConnected) return;
+        trimSwitch.checked = true;
+        if(configCache) configCache[dk0] = true;
+        refreshTrimBuffers();
+        dirty = true;
+        saveNow();
+      });
       return;
     }
     // 用户 2026-11-06：转发图全请求是风险项，打开前先弹一次确认；取消就把开关弹回去。
@@ -2676,6 +2999,7 @@
         return;
       }
       if(mkey === "adaptive"){
+        if(ADAPTIVE_PAUSED){ e.target.checked = false; e.target.disabled = true; return; }
         if(!e.target.checked){ e.target.checked = true; return; }
         if(!bandsOn()){
           e.target.checked = false;
@@ -2783,9 +3107,10 @@
     var box = document.getElementById("pricing-box");
     if(!box){ pricingCache = pricingCache || []; return; }
     var hours = String(pricingHours);
+    var refreshCharts = !!silent || (!pricingCacheAt && !!pricingCacheHours);
     // 同一轮 renderSettings 会调两次 loadPricing；第一次已经回来时 in-flight 守卫抓不到，
     // 这里留 2 秒缓存，第二次直接重画新 DOM，不再多发一份 4.5KB。
-    if(!silent && pricingCache && pricingCacheHours === hours && pricingCacheWriteVersion === pricingWriteVersion && Date.now() - pricingCacheAt < 2000){
+    if(!silent && !pricingInFlight && pricingCache && pricingCacheHours === hours && pricingCacheWriteVersion === pricingWriteVersion && Date.now() - pricingCacheAt < 2000){
       paintPricing();
       return Promise.resolve();
     }
@@ -2798,8 +3123,10 @@
     var writeVersion = pricingWriteVersion;
     pricingInFlight = get(API + "/pricing?hours=" + encodeURIComponent(hours)).then(function(d){
       if(seq !== pricingLoadSeq) return;
+      if(!d || d.ok === false || !Array.isArray(d.rows)) throw new Error((d && d.detail) || "接口没返回价目");
+      var sameRange = !pricingCacheHours || pricingCacheHours === hours;
       var previous = pricingCache || [];
-      var rows = ((d && d.rows) || []).filter(function(r){ return !pricingRemoved[r.model]; });
+      var rows = d.rows.filter(function(r){ return !pricingRemoved[r.model]; });
       // Statistics can arrive after an acknowledgement: never replace newer prices.
       if(writeVersion !== pricingWriteVersion){
         rows.forEach(function(r){
@@ -2812,29 +3139,48 @@
         if(keep && !pricingRemoved[r.model] && !rows.some(function(n){ return n.model === r.model; })){
           // The older range can lack a newly saved row. Keep its identity/prices,
           // but do not carry token counts from a different statistics window.
-          rows.push(Object.assign({},r,{input:0,output:0,cached:0,rounds:0,decision_rounds:0,reply_rounds:0,calls:0}));
+          rows.push(Object.assign({},r,{input:0,output:0,cached:0,rounds:0,decision_rounds:0,reply_rounds:0,calls:0,plugins:[]}));
         }
       });
       pricingCache = rows;
       pricingCacheAt = Date.now();
       pricingCacheHours = hours;
       pricingCacheWriteVersion = writeVersion;
-      pricingUnit = (d && d.unit) || "元 / 百万 token";
-      pricingTimezone = (d && d.timezone) || "";
-      pricingCost = writeVersion === pricingWriteVersion && d && d.cost ? d.cost : null;
-      if(silent){
+      pricingUnit = d.unit || "元 / 百万 token";
+      // 用户 m13770：高峰时段按哪个时区算的提示已撤，时区不再往下传。
+      pricingCost = writeVersion === pricingWriteVersion && d.cost ? d.cost : null;
+      pricingHistoryRows = Array.isArray(d.history) ? d.history : [];
+      pricingHistoryCost = d.history_cost || null;
+      // Only reuse controls when the range and the visible current rows still match.
+      var visible = new Set(Array.from(box.querySelectorAll("tr[data-pmodel]"), function(tr){
+        return tr.getAttribute("data-pmodel");
+      }));
+      var active = rows.filter(function(r){ return r.active !== false; });
+      var sameRows = active.length === visible.size && active.every(function(r){ return visible.has(r.model); });
+      var archive = document.getElementById("p-history");
+      if(silent && (archive || visible.size) && sameRows && sameRange){
         var costEl = document.getElementById("p-cost");
         if(costEl) costEl.innerHTML = priceCostHtml();
+        archive.innerHTML = pricingHistoryHtml();
         paintCostCells(box);
+        paintStatCells(box);
       }else paintPricing();
       // 用户 m19357：图表跟表格是两个接口，表格画完顺手把图也拉一次（20 秒内不重复拉；
       // 保存价目后的静默刷新要强制拉，不然花费还是改价前的）。
-      loadPricingTrend(pricingTrendMode, !!silent);
-      loadPricingPies(!!silent);
+      if(refreshCharts){
+        // A request started before a price write may still hold both old ledgers.
+        pricingTrendPad = pricingTrendPadLoading = null;
+        pricingPieInflight = {};
+      }
+      loadPricingTrend(pricingTrendMode, refreshCharts);
+      loadPricingPies(refreshCharts);
     }).catch(function(e){
       if(seq !== pricingLoadSeq) return;
       // Keep the editable table and drafts on a failed range reload.
-      if(box.querySelector("tr[data-pmodel]")) setPMsg("价目读取失败：" + String((e && e.message) || e), "bad");
+      if(box.querySelector("#p-current")){
+        pricingHours = Number(pricingCacheHours) || pricingHours;
+        setPMsg("价目读取失败：" + String((e && e.message) || e), "bad");
+      }
       else box.innerHTML = "<div class='phint'>价目读取失败：" + esc(String((e && e.message) || e)) + "</div>";
     }).then(function(){
       if(seq === pricingLoadSeq){ pricingInFlight = null; pricingInFlightHours = ""; }
@@ -2845,21 +3191,15 @@
   // 用户 m14599：价目表「请求」列的几行字——0 的不写，别的插件调过的补「插件名 次数」。
   function puLinesHtml(r){
     var out = [];
-    var calls = Number(r && r.calls) || 0;
-    if(calls > 0) out.push("<span class='pl'>请求 " + esc(fmtNum(calls)) + "</span>");
+    var calls = Number(r && r.calls) || 0, plugs = rowPlugins(r);
+    if(calls > 0) out.push("<span class='pl'>" + (plugs.some(isSubagent) ? "总请求 " : "请求 ") + esc(fmtNum(calls)) + "</span>");
     var dec = Number(r && r.decision_rounds) || 0;
     if(dec > 0) out.push("<span class='pl'>决策 " + esc(fmtNum(dec)) + "</span>");
     var rep = Number(r && r.reply_rounds) || 0;
     if(rep > 0) out.push("<span class='pl'>回复 " + esc(fmtNum(rep)) + "</span>");
-    var plugs = (r && r.plugins) || [];
     for(var i = 0; i < plugs.length; i++){
-      var p = plugs[i] || {};
-      var n = Number(p.calls) || 0;
-      if(n <= 0) continue;
-      var nm = String(p.plugin_name || p.plugin_id || "");
-      if(!nm) continue;
-      out.push("<span class='pl pplug' title='" + esc(String(p.plugin_id || nm)) + "'>" +
-        esc(nm) + " " + esc(fmtNum(n)) + "</span>");
+      var p = plugs[i];
+      out.push(pluginLineHtml(p, esc(fmtNum(p.calls))));
     }
     // 一行都没有（价目表里存过价、这段时间没调用过）就写个短横，别留个空格子。
     if(!out.length) return "<span class='pl pdim'>—</span>";
@@ -2888,6 +3228,13 @@
       var inV = d.in !== undefined ? d.in : (r.in == null ? "" : r.in);
       var outV = d.out !== undefined ? d.out : (r.out == null ? "" : r.out);
       var cacheV = d.cache !== undefined ? d.cache : (r.cache == null ? "" : r.cache);
+      // 用户 m14209：按次计价拆成「开关（高峰价左边，默认关）+ 单价框」。
+      // 单价框留在输出单价后面；开关关着时框禁用、也填不进去，空着 = 按 token 算。
+      var perCallV = d.per_call !== undefined ? d.per_call : (r.per_call ? r.per_call : "");
+      // 开关读法：草稿里动过就以草稿为准（勾了还没填数字时，重绘不能立刻弹回未勾），
+      // 否则看这条已有按次单价（旧数据也只存了价，按 > 0 反推）。
+      var perOn = d.per_call_on !== undefined ? !!d.per_call_on
+        : (String(perCallV).trim() !== "" && Number(perCallV) > 0);
       // 用户 m20332：渠道可以手填（r.provider 是价目表里存的覆盖值），没填时把
       // 自动识别的结果当占位提示，一眼能看出框架认成了什么。
       // 占位符用后端单独给的 provider_auto（不受手填影响），不然保存后占位会变成刚填的值。
@@ -2899,9 +3246,6 @@
       if(i === lastVisible) trCls.push("plast");
       if(r.active === false) trCls.push("pidle");
       var lastCls = trCls.length ? " class='" + trCls.join(" ") + "'" : "";
-      // 用户 m11550：输入只算没命中的那一截，缓存单列——跟上游后台的「输入 / 缓存」口径一致。
-      // 后端 r.input 是完整 prompt（含缓存），计价公式要用它，所以这里减掉再显示。
-      var unc = Math.max(0, (Number(r.input) || 0) - (Number(r.cached) || 0));
       return "<tr" + lastCls + " data-pmodel='" + esc(r.model) + "'>" +
         "<td class='pm'><span class='pmc'>" +
           "<button type='button' class='pdel' data-pdel='" + esc(r.model) + "' title='删除这个模型的价格，要点两次确认'>删除</button>" +
@@ -2911,36 +3255,37 @@
             esc(autoSrc) + "' value='" +
             esc(d.provider !== undefined ? d.provider : (r.provider || "")) + "'></span></td>" +
         pricePairHtml("in", inV, p.in) + pricePairHtml("cache", cacheV, p.cache) + pricePairHtml("out", outV, p.out) +
+        "<td class='pper'><input data-pfield='per_call' type='number' min='0' step='0.001' placeholder='关' aria-label='按次单价' value='" + esc(perCallV) + "'" + (perOn ? "" : " disabled") + "></td>" +
         // 用户 m00443：请求 / 决策 / 回复各一行，token 拆成入 / 缓存 / 出三行，再加一列缓存命中率。
         // 用户 m14599：0 的不写（以前每行都挂「决策 0 / 回复 0」，一列全是 0 看不出重点）；
         // 别的插件调过这个模型的，按「插件名 次数」再补几行，名字跟着设置页的改名走。
         "<td class='pu'><span class='puc'>" + puLinesHtml(r) + "</span></td>" +
-        "<td class='pt'><span class='puc'>" +
-          "<span class='pl' title='输入 " + esc(fmtNum(unc)) + "（未命中）'><i class='plt plt-in'>输入</i> " + esc(fmtBig(unc)) + "</span>" +
-          "<span class='pl' title='缓存 " + esc(fmtNum(r.cached)) + "'><i class='plt plt-hit'>命中</i> " + esc(fmtBig(r.cached)) + "</span>" +
-          "<span class='pl' title='输出 " + esc(fmtNum(r.output)) + "'><i class='plt plt-out'>输出</i> " + esc(fmtBig(r.output)) + "</span></span></td>" +
+        "<td class='pt'>" + tokenCellHtml(r) + "</td>" +
         "<td class='ph'>" + hitRateCellHtml(r) + "</td>" +
         // 用户本轮：紧跟缓存命中率的「费用」列——这一行在当前区间的花费。
         "<td class='pcostc'>" +
           costCellHtml(r, costParts[r.model] || null) + "</td>" +
+        "<td class='psw'><input type='checkbox' data-pfield='per_call_on' aria-label='按次计价'" + (perOn ? " checked" : "") + "></td>" +
         "<td class='psw'><input type='checkbox' data-pfield='peak.enabled'" + (p.enabled ? " checked" : "") + "></td>" +
         "<td class='psw'><input type='checkbox' data-pfield='peak.weekends'" + (!p.weekends ? " checked" : "") + "></td>" +
         "<td class='pschedule'>" + pricingPeriodsHtml(p) + "</td></tr>";
     }).join("");
-    if(!rows) rows = "<tr><td colspan='11' class='pempty'>还没有用过的模型。插件跑过一轮之后这里会自动出现——模型名是自动识别的，不用手动添加。</td></tr>";
-    else if(lastVisible < 0) rows = "<tr><td colspan='11' class='pempty'>这段时间没有调用过任何模型，都藏起来了。</td></tr>";
+    if(!rows) rows = "<tr><td colspan='13' class='pempty'>还没有用过的模型。插件跑过一轮之后这里会自动出现——模型名是自动识别的，不用手动添加。</td></tr>";
+    else if(lastVisible < 0) rows = "<tr><td colspan='13' class='pempty'>这段时间没有调用过任何模型，都藏起来了。</td></tr>";
     pricingIdleCount = idleCount;
     box.innerHTML =
-      "<div class='ptop'><span class='prange' id='p-range'>" + priceRangeHtml() + "</span>" +
+      "<div class='ptop'>" +
+        "<span class='prange' id='p-range'>" + priceRangeHtml() + "</span>" +
         "<span class='pcost' id='p-cost'>" + priceCostHtml() + "</span>" +
         "</div>" +
-      "<table class='ptable'><thead><tr><th>模型 / 来源</th><th>输入单价</th><th>缓存命中单价</th><th>输出单价</th>" +
+      "<div id='p-current'>" +
+      "<table class='ptable'><thead><tr><th>模型 / 来源</th><th>输入单价</th><th>缓存命中单价</th><th>输出单价</th><th>按次单价</th>" +
         "<th>请求</th><th>token</th><th>缓存命中率</th>" +
         "<th>费用</th>" +
-        "<th>高峰价</th><th>周末谷价</th>" +
-        // v4.85（用户 m10425 第 3 条）：高峰时段按哪个时区算，只放在表头的悬浮提示里。
-        "<th" + (pricingTimezone ? " title='高峰时段按服务端本地时间（" + esc(pricingTimezone) + "）算，含起不含止，可跨午夜。'" : "") +
-          ">高峰时段</th></tr></thead><tbody>" + rows + "</tbody></table>" +
+        "<th>按次计价</th><th>高峰价</th><th>周末谷价</th>" +
+        // 用户 m13770：表头不再挂「按哪个时区算」的悬浮提示。
+        "<th>高峰时段</th></tr></thead><tbody>" + rows + "</tbody></table></div>" +
+      "<div id='p-history'>" + pricingHistoryHtml() + "</div>" +
       // 用户 m23331：底部那两行小字都撤了——「另有 N 个模型没调用」挪到顶部总花费右边，
       // 高峰时段按哪个时区算收进表头「高峰时段」的悬浮提示里。
       // 用户 m19357：表格下面一行两张图（柱 + 折线 / 饼图），内容由 paintPricingTrend 填。
@@ -2963,7 +3308,7 @@
       var b = (ev.target && ev.target.closest) ? ev.target.closest("[data-phours]") : null;
       if(!b) return;
       var h = Number(b.getAttribute("data-phours")) || 24;
-      if(h === Number(pricingHours)) return;
+      if(h === Number(pricingHours)) pricingCacheAt = 0;
       pricingHours = h;
       loadPricing();
     };
@@ -2976,19 +3321,32 @@
       if(!name) return;
       if(btn.getAttribute("data-armed") !== "1"){ armPricingDelete(btn); return; }
       if(pdelTimer){ clearTimeout(pdelTimer); pdelTimer = 0; }
+      var previousRow = (pricingCache || []).find(function(r){ return r.model === name; });
+      var previousDraft = pricingDraft[name];
       pricingRemoved[name] = true;
       pricingWriteVersion++;
       pricingCache = (pricingCache || []).filter(function(r){ return r.model !== name; });
       try{ delete pricingDraft[name]; }catch(e){}
       paintPricing();
       setPMsg("已删除 " + name);
-      // 只删前端不够：traces 里这个模型的 token 还在，下次刷新就被算回来，
-      // 所以同步让后端记住（Pricing.hide → pricing.json 的 hidden）。
-      post(API + "/pricing/delete?values=" + encodeURIComponent(JSON.stringify({ model: name })))
+      // Suppress only requests that could have read pre-delete state; the server owns future visibility.
+      function finishDelete(error){
+        delete pricingRemoved[name];
+        pricingCacheAt = 0;
+        if(error){
+          if(previousRow) pricingCache.push(previousRow);
+          if(previousDraft) pricingDraft[name] = previousDraft;
+          paintPricing();
+          setPMsg(error, "bad");
+        }
+        // A pending range GET can contain the old rate. Replace it with a fresh request.
+        if(!error) loadPricing(true);
+        else if(pricingInFlight) loadPricing();
+      }
+      post(API + "/pricing/delete?values=" + encodeURIComponent(JSON.stringify({model:name,hours:pricingHours})))
         .then(function(d){
-          if(!d || !d.ok){ setPMsg((d && d.detail) || "删除没落到后端，刷新后可能又出现", "bad"); }
-        })
-        .catch(function(e){ setPMsg("删除没落到后端：" + String((e && e.message) || e), "bad"); });
+          finishDelete(d && d.ok ? "" : (d && d.detail) || "删除失败");
+        }, function(e){ finishDelete("删除失败：" + String((e && e.message) || e)); });
     };
     function changed(ev){
       var target=ev.target;
@@ -3012,7 +3370,19 @@
           peak.start=peak.periods.length ? peak.periods[0].start : "";
           peak.end=peak.periods.length ? peak.periods[0].end : "";
         }else peak[key]=key === "weekends" ? !value : value;
-      }else if(["in","out","cache","provider"].indexOf(field) >= 0) d[field]=value;
+      }else if(field === "per_call_on"){
+        // 用户 m14209：开关管左侧单价框的可用性。关掉时把单价清空，保存回去就是 0（按 token 算），
+        // 不会出现「开关关着、价还留在文件里」这种看不懂的状态。
+        d.per_call_on = value;
+        var callInp = tr.querySelector("[data-pfield='per_call']");
+        if(value){
+          d.per_call = callInp ? String(callInp.value || "").trim() : "";
+          if(callInp){ callInp.disabled = false; callInp.focus(); }
+        }else{
+          d.per_call = "";
+          if(callInp){ callInp.value = ""; callInp.disabled = true; }
+        }
+      }else if(["in","out","cache","provider","per_call"].indexOf(field) >= 0) d[field]=value;
       else return;
       // 用户 m00153：时间框在原生选择器里每点一下都会发 input，只记草稿；等 change（选完）再保存。
       if(target.type === "time" && ev.type === "input") return;
@@ -3262,6 +3632,10 @@
     if(pricingTimer){ clearTimeout(pricingTimer); pricingTimer=0; }
     if(pricingSaving){ pricingSaveQueued=true; return; }
     var models=collectPricing();
+    // Saving a neighbor must not convert a returned model's default zeros into an explicit free rate.
+    (pricingCache || []).forEach(function(r){
+      if(r.price_cleared && !pricingDraft[r.model]) delete models[r.model];
+    });
     var error=validatePricing(models);
     if(error){ setPMsg(error,"bad"); return; }
     var names=Object.keys(models), deferredPeak=Object.create(null), blankOrdinary=Object.create(null);
@@ -3293,6 +3667,7 @@
       pricingWriteVersion++;
       (pricingCache || []).forEach(function(r){
         var s=saved[r.model];
+        if(s) r.price_cleared = false;
         r.in=s ? s.in : null; r.out=s ? s.out : null; r.cache=s ? s.cache : null;
         r.peak=s && s.peak ? pricingPeak(s.peak) : null;
         r.provider=s ? String(s.provider || "") : "";
@@ -3328,6 +3703,7 @@
     var sw = box.querySelector("input[data-adtrg]");
     if(sw){
       sw.onchange = function(){
+        if(ADAPTIVE_PAUSED){ paintAdaptiveRow(); return; }
         trgSet(this.checked ? "adaptive" : (lastNormal || "count"));
         // 段上的数字跟着换口径：动态模式显示「目前概率」，普通模式显示配置值
         refreshBandBox();
@@ -3361,6 +3737,7 @@
         // 现在当场把值写进 configCache、把旧统计丢掉重取，面板一定按新状态画。
         if(configCache) configCache["adaptive_weekday_bucket"] = !!this.checked;
         bandStatsData = null;
+        bandStatsAfterSave = scopeSid;
         closeBandPop();
         loadBandStats();
       };
@@ -3375,13 +3752,28 @@
     var el = document.getElementById("bands-val");
     if(el) el.value = txt;
     if(configCache) configCache.time_bands = txt;
+    if(trgVal() === "adaptive") bandStatsAfterSave = scopeSid;
     dirty = true;
     scheduleSave();
   }
-  // v4.90（用户 m03650 第 2 条）：窄屏上相邻两段的概率胶囊会叠在一起（390px 下
-  // 图只有 319px，两个窄段的中心只差 19px，胶囊却有 38px 宽），后一个把前一个的
-  // 数字盖住。渲染完按实际位置错开：跟前面任何一个胶囊横向重叠就往下挪一行，
-  // 头顶的垃圾桶跟着一起挪，保持「垃圾桶在胶囊正上方」的关系。
+  // 图内按钮和极窄段编辑器共用写回路径：休息只改变标记，不覆盖手动概率和目标。
+  function toggleBandRest(mi){
+    if(!bandBands || !bandBands[mi]) return;
+    if(bandBands[mi].rest) delete bandBands[mi].rest;
+    else bandBands[mi].rest = true;
+    bandCommit();
+    paintBandChart();
+  }
+  function deleteBand(di){
+    if(!bandBands || bandBands.length <= 1 || !bandBands[di]) return;
+    // 并进前一段；第一段并进后一段。
+    if(di > 0) bandBands[di - 1].e = bandBands[di].e;
+    else bandBands[1].s = bandBands[0].s;
+    bandBands.splice(di, 1);
+    bandSel = Math.max(0, di - 1);
+    bandCommit();
+    paintBandChart();
+  }
   function openBandPop(idx, host){
     if(!bandBands || !bandBands[idx]) return;
     closeBandPop();
@@ -3494,6 +3886,13 @@
           "<div class='bp-btns'><button type='button' data-bp='cancel'>取消</button>" +
           "<button type='button' class='pri' data-bp='ok'>保存</button></div>";
     }
+    if(host && host.classList.contains("bd-edit")){
+      h += "<div class='bp-seg'>" + bandRestButton(b, idx) +
+        (bandBands.length > 1 ? "<button type='button' class='bp-delete' data-bp='delete'>删除此段</button>" : "") +
+        "</div>";
+    }
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "编辑时段 " + slotTime(b.s) + "–" + slotTime(b.e));
     pop.innerHTML = h;
     // v3.73（用户 m24640 第 7 条）：改成屏幕正中弹出——原来贴着胶囊下方，
     // 段落在曲线底部时卡片会掉到屏幕很下面；加一层遮罩，点外面就收起。
@@ -3536,9 +3935,11 @@
       if(nv === null) return;
       var el = pop.querySelector("#bp-rp");
       if(el && String(nv) !== String(el.value)) el.value = nv;
+      if(nv === bandRestProb()) return;
       if(configCache) configCache["band_rest_probability"] = nv;
       dirty = true;
       scheduleSave();
+      paintBandChart();
     }
     var ri = pop.querySelector("#bp-rp");
     if(ri){
@@ -3603,11 +4004,18 @@
       closeBandPop();
     }
     pop.addEventListener("click", function(e){
-      var t = e.target && e.target.closest ? e.target.closest("[data-bp]") : null;
+      var t = e.target.closest("[data-bp], [data-moon]");
       if(!t) return;
-      commit(t.getAttribute("data-bp") === "ok");
+      var action = t.getAttribute("data-bp");
+      commit(action === "ok");
+      if(!bandBands || bandBands[idx] !== b) return;
+      if(t.hasAttribute("data-moon")){
+        toggleBandRest(idx);
+        openBandPop(idx, host);
+      }else if(action === "delete") deleteBand(idx);
     });
     pop.addEventListener("keydown", function(e){
+      if(e.key === "Enter" && e.target.closest("button")) return;
       if(e.key === "Enter"){ e.preventDefault(); commit(true); }
       else if(e.key === "Escape"){ e.preventDefault(); commit(false); }
     });
@@ -3699,8 +4107,7 @@
         if(bandShow.b) txt += " · bot " + sb + " 条";
         // v4.90（用户 m01875 第 2 条）：休息段只按休息概率回，段概率对它完全不起作用，
         // 悬停还写「概率 10%」会让人以为点进去改的是段概率。
-        txt += seg.rest ? (" · 休息概率 " + bandRestProb() + "%")
-                        : (" · 概率 " + bandShownP(seg) + "%");
+        txt += (seg.rest ? " · 休息概率 " : " · 概率 ") + bandShownP(seg) + "%";
       } else {
         var u = (bandSlots && bandSlots[slot]) || 0;
         var b = (bandBotSlots && bandBotSlots[slot]) || 0;
@@ -3723,7 +4130,8 @@
         var b = bandBands[i];
         if(b.s < pos && pos < b.e){
           if(b.e - b.s < 2) return false;      // 已经只有一格，切不出两段
-          bandBands.splice(i, 1, { s: b.s, e: pos, v: b.v }, { s: pos, e: b.e, v: b.v });
+          // 两个子段沿用原概率、休息标记和已保存的调参目标。
+          bandBands.splice(i, 1, Object.assign({}, b, {e:pos}), Object.assign({}, b, {s:pos}));
           bandSel = i + 1;
           bandCommit();
           paintBandChart();
@@ -3744,7 +4152,10 @@
       var x = clientX - rect.left;
       var px = rect.width / BAND_SLOTS;          // 一格（30 分钟）的像素宽
       var slot = Math.max(0, Math.min(BAND_SLOTS, Math.round(x / px)));
-      return { slot: slot, dist: Math.abs(x - slot * px) };
+      // 已有分界不可再切；小屏缩窄吸附范围，给短段本身留出编辑落点。
+      var band = bandAtSlot(slot), dist = Math.abs(x - slot * px);
+      if(!band || band.s === slot || dist > px / 4) return null;
+      return { slot: slot, dist: dist };
     }
     function moveCut(clientX){
       var cut = document.getElementById("bd-cut");
@@ -3820,38 +4231,17 @@
     chart.onclick = function(e){
       // 点概率胶囊＝弹卡片（改概率 / 看这一段的时段统计）；点段中间＝只选中这一段；
       // 点在格线上（小刀已经出现）＝在那儿切一刀。
-      // v3.73（用户 m24640 第 5 条）：点月亮＝把这一段标成 / 取消休息时段
       var mn = e.target.closest(".bd-moon");
       if(mn){
         var mi = Number(mn.getAttribute("data-moon"));
-        if(bandBands && bandBands[mi]){
-          if(bandBands[mi].rest) delete bandBands[mi].rest;
-          else bandBands[mi].rest = true;
-          bandCommit();
-          paintBandChart();
-        }
+        var keepFocus = mn.matches(":focus-visible");
+        toggleBandRest(mi);
+        var next = chart.querySelector(".bd-moon[data-moon='" + mi + "']");
+        if(keepFocus && next) next.focus({preventScroll:true});
         return;
       }
-      // v4.90（用户 m01875 第 2 条）：点概率胶囊头顶的垃圾桶＝删掉这一段。
-      // 并进前一段（保住前一段的概率）；删的是第一段就并进后一段。全天至少留一段。
       var dl = e.target.closest(".bd-del");
-      if(dl){
-        var di = Number(dl.getAttribute("data-del"));
-        if(bandBands && bandBands.length > 1 && bandBands[di]){
-          if(di > 0){
-            bandBands[di - 1].e = bandBands[di].e;
-            bandBands.splice(di, 1);
-            bandSel = di - 1;
-          }else{
-            bandBands[1].s = bandBands[0].s;
-            bandBands.splice(0, 1);
-            bandSel = 0;
-          }
-          bandCommit();
-          paintBandChart();
-        }
-        return;
-      }
+      if(dl){ deleteBand(Number(dl.getAttribute("data-del"))); return; }
       var tg = e.target.closest(".bd-tag");
       if(tg){ openBandPop(Number(tg.getAttribute("data-seg")), tg); return; }
       // v3.74（用户 m00024 第 4-a 条）：先判「是不是贴住格线要切一刀」。这里不再要求
@@ -3864,6 +4254,11 @@
           cutBandAt(e.clientX);
           return;
         }
+      }
+      var editor = e.target.closest(".bd-edit");
+      if(editor && (!bandJustDragged || e.detail === 0)){
+        openBandPop(Number(editor.getAttribute("data-edit")), editor);
+        return;
       }
       var f = e.target.closest("[data-seg]");
       if(!f) return;

@@ -14,10 +14,7 @@ flush_session_messages 让框架带着完整系统提示词跑 agent。进阶模
   （用户 m05902：那两块由「聊天规则提示词」这一栏自己写）。
 * 工具是双通道：勾选的工具既写进提示词（告诉模型能干什么），也作为原生 tool_set
   一起发；模型真发起 tool_calls 就执行并把结果回填，最多 tool_rounds 轮。
-* 模型链：主模型 → 失败重试 retry 次（每次间隔 retry_delay 秒）→ 连续
-  失败到 2 次（用户 m08153：fail_switch 改成开关，阈值固定 2）就切 fallback 模型，
-  并在 fallback_cooldown 秒内直接用 fallback；冷却结束后先试主模型。
-  开关打开时主模型最多试 2 次，第 3 次尝试直接交给 fallback。
+* 模型链：按会话选择本轮起点，重试耗尽后依次尝试可用的备用模型；成功结论才计轮。
 * 回不回都要在窗口里留一条决策记录（用户 m05834）：那是 assistant 角色的一条
   固定消息，不是动态段，所以下一轮决策还能看到它。
 """
@@ -32,10 +29,18 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 from . import compat
+from .followup_rules import FOLLOWUP_PACE, FOLLOWUP_REPEAT, PRE_R106_PACE, upgrade_stock, when_yes
+from .format_plugins import decision_sticker_ready
+from .model_pool import client_identity, plan_for, pool_for
 from .sids import bot_name
+from .image_labels import visible_image_labels
+from .prefix_projection import CHAT_FORMAT_VERSION, message_id_of_text as _mid_of_text
+from ..window.smart_trim import _read_json, decision_trim_status, parse_decision_trim
+from .image_labels import label_tool_media_images
 
 # v4.65（用户 m36234）：这条链路以前用模块自己的 logger，而插件的文件日志只挂在
 # get_logger("multi_decision") 上——「决策带图失败」这类告警压根没写进 log.log，
@@ -45,6 +50,18 @@ try:  # 离线测试里 core 不一定在
 except Exception:  # pragma: no cover - 只在离线测试里
     _plugin_logger = None  # type: ignore
 logger = _plugin_logger("multi_decision", "orange") if _plugin_logger else logging.getLogger(__name__)
+
+
+def trim_prompt_from_parts(parts):
+    """Find the smart-trim task by its persisted layout key.
+    """
+    for part in parts or []:
+        try:
+            if str(part.get("name") or "") == "summary_task":
+                return str(part.get("text") or "")
+        except AttributeError:
+            continue
+    return ""
 
 try:  # 离线测试里 core 不一定在
     from core.provider import LLMRequest  # type: ignore
@@ -60,8 +77,8 @@ except Exception:  # pragma: no cover - 老框架/测试桩没有工具结果类
 def _comparison_snapshot(messages, dynamic: str = "") -> dict:
     """只旁路观察基础聊天；记录失败不得影响模型发送。"""
     try:
-        from .prefix_projection import build_fingerprints
-        return build_fingerprints(messages, dynamic)
+        from .prefix_projection import CHAT_FORMAT_VERSION as version, build_fingerprints
+        return build_fingerprints(messages, dynamic, version=version)
     except Exception:
         logger.debug("[multi-decision] 聊天比较签名不可用，退回记录估算", exc_info=True)
         return {}
@@ -83,7 +100,7 @@ DECISION_ROLE = """### 角色设定
 # 顺着往下走」改成「插一句不会把话打断」，原来在「该接」里的「先弄清是什么意思」挪进
 # 「别接」，写成「拿不准在说什么就别硬接」。
 # 结构固定五段：该接 / 别接 / 是不是在跟我说 / 分寸 / 底线。
-DEFAULT_DECISION_PROMPT = """你在判断：这条群消息，此刻要不要开口。
+PREVIOUS_DECISION_PROMPT = """你在判断：这条群消息，此刻要不要开口。
 只判断回不回。说什么、怎么说、用什么语气，都不是这一步的事，留给下一步。
 看的是节奏：这一句接进去会不会打断，现在该不该有{{bot}}的声音。
 
@@ -130,7 +147,7 @@ DEFAULT_DECISION_PROMPT = """你在判断：这条群消息，此刻要不要开
 # 「输出规则」独立一块（用户图3）。决策那一步只回一个判断，不替角色写台词。
 # 2026-11-08（J）：reason 里不再补建议——决策只给结论，怎么回是下一步的事；
 # 早前那条「理由里再补一条对回复的建议」按此撤掉。
-DEFAULT_DECISION_FORMAT = """### 怎么回答
+PREVIOUS_DECISION_FORMAT = """### 怎么回答
 只输出一个 JSON 对象，不要写别的，不要代码块，不要解释：
 {"reply": true, "reason": "一句话理由，20 字以内，给用户看"}
 
@@ -142,20 +159,71 @@ reason 只说为什么回 / 为什么不回，半句话就够。
 群里可能同时几个人在说话。回的时候挑最该回的那一个人，只对着他说；
 不要一条里同时应付好几个人，也不要挨个都答一遍。"""
 
+DECISION_REASON_GUIDE = (
+    "reason 只写为什么回或不回，用本轮可核对的聊天内容作依据。"
+    "通常 20 字以内；确实需要同时说明关键线索和取舍时，最多 30 字。"
+)
+
+DEFAULT_DECISION_FORMAT = """### 怎么回答
+只输出一个 JSON 对象，不要写别的，不要代码块，不要解释：
+{"reply": true, "reason": "有人问了完整问题，还没人接"}
+
+""" + DECISION_REASON_GUIDE + """
+不写打算怎么回，不写往哪个方向接，不给建议——那是真正开口那一步的事。
+不回就把 reply 写成 false，理由照样写清楚。
+
+### 一次只回一个人
+群里可能同时几个人在说话。回的时候挑最该回的那一个人，只对着他说；
+不要一条里同时应付好几个人，也不要挨个都答一遍。"""
+
 # 用户 m36396：决策这一侧也补一段「强化格式遵守」，位置跟回复页那一块一模一样——贴在本轮消息最后。
 # 回复那块讲的是「用 <msg> 包气泡、空壳代表不发」；决策只回一个判断，这块讲的是「只准吐一个 JSON」。
 # 真踩过：模型不吐 JSON、只回一句聊天话（"[16:55] 判定不回（……）"），那一轮按失败算。
-DECISION_FORMAT_HARD = """## 格式强化（Format）
+PREVIOUS_DECISION_FORMAT_HARD = """## 格式强化（Format）
+只输出一个 JSON 对象，不加代码块或前后文字。
+reply 填 true 或 false，拿不准要不要回就填 false；reason 用 20 字以内说明理由，不写要怎么回。
+本轮另有明确要求的字段，也放进同一个对象；不要自加字段。"""
+
+_OLD_DECISION_FORMAT_EXAMPLE = """
+格式示例（只展示基础字段）：
+{"reply": true, "reason": "有人在问我"}"""
+PREVIOUS_DECISION_FORMAT_HARD_WITH_EXAMPLE = PREVIOUS_DECISION_FORMAT_HARD + _OLD_DECISION_FORMAT_EXAMPLE
+
+_DECISION_FORMAT_CORE = """## 格式强化（Format）
+只输出一个 JSON 对象，不加代码块或前后文字。
+reply 填 true 或 false，拿不准要不要回就填 false。
+""" + DECISION_REASON_GUIDE + """
+不写怎么回。本轮另有明确要求的字段，也放进同一个对象；不要自加字段。"""
+PRE_R106_FORMAT_HARD = _DECISION_FORMAT_CORE + _OLD_DECISION_FORMAT_EXAMPLE
+_DECISION_EXAMPLE_JSON = '{"reply": true, "reason": "有人在问{{bot}}"}'
+DECISION_FORMAT_HARD = _DECISION_FORMAT_CORE + "\n格式示例（只展示基础字段）：\n" + _DECISION_EXAMPLE_JSON
+
+
+def render_decision_format(text: str, name: str) -> tuple[str, str]:
+    """只展开新版示例中的昵称，布局里始终保留模板原文。"""
+    if _DECISION_EXAMPLE_JSON not in text:
+        return text, ""
+    example = _DECISION_EXAMPLE_JSON.replace("{{bot}}", json.dumps(name, ensure_ascii=False)[1:-1])
+    return text.replace(_DECISION_EXAMPLE_JSON, example), example
+
+
+# Match previously saved built-ins without changing custom copies.
+LEGACY_DECISION_FORMAT_HARD = """## 格式强化（Format）
 只输出一个 JSON 对象，前后不写任何字、不加代码块，字段名照抄：
 {"reply": true, "reason": "一句话理由，20 字以内"}
 {"reply": false, "reason": "一句话理由，20 字以内"}
 reply 只能是 true 或 false；想说的都写进 reason；拿不准写 false。"""
 
-# 用户 m36396：没按 JSON 回本身就是一次失败。重试时把这句话贴在最后，
-# 别让模型拿着原样的 prompt 原地重复犯错（以前重试是完全相同的消息，它照样再犯一遍）。
-DECISION_RETRY_NOTE = """（提醒）上一条没有按要求的格式回。这一次只输出一个 JSON 对象：
-{"reply": true, "reason": "一句话理由，20 字以内"}
-前面不要写解释，后面不要写别的，也不要加代码块。"""
+# Keep the original round's field requirements on format retries.
+DECISION_RETRY_NOTE = """上一条格式不对。这一次只输出一个 JSON 对象，保留本轮要求的字段，不加代码块或前后文字。"""
+
+_STICKER_EMOTION_LIMIT = 24
+DECISION_STICKER_RULE = f"""### 决策直发表情包（可选）
+上面的标签仅供参考，决策仍只输出一个 JSON 对象，不输出 XML。
+只有适合单独发一张表情包时，才在同一个对象中写 "reply": false，并增加 "sticker_plus" 字段。
+值只填一个情绪短语（最多 {_STICKER_EMOTION_LIMIT} 字，只用汉字或字母，词间可用空格），不写标签或正文。
+需要普通回复时写 "reply": true；保持沉默时写 "reply": false。这两种情况都不要写 "sticker_plus"。
+照常填写 reason；本轮如要求 trim，也一起填写。"""
 
 # 老版本的默认决策提示词（带 say 字段、偏保守那版）。用户在设置页存过一次，这段文字
 # 就落进了配置里；光改上面的常量不会生效，所以读配置时按「逐字相同」认出来换成新稿。
@@ -184,34 +252,33 @@ def migrate_prompt(text):
     got = str(text or "")
     if not got.strip():
         return DEFAULT_DECISION_PROMPT
-    if got.strip() == LEGACY_DECISION_PROMPT.strip():
-        return DEFAULT_DECISION_PROMPT
-    return got
+    if got in (PREVIOUS_DECISION_PROMPT, LEGACY_DECISION_PROMPT):
+        return _PRE_R106_DECISION_PROMPT
+    return upgrade_stock("decision_prompt", got, _PRE_R106_DECISION_PROMPT)
 
 
 # 用户 m01209 图2：决策规则可以拆成几个小模块写。这几条是「＋ 新增模块」里能直接挑的
 # 骨架，挑出来就是一块能改的正文，不用把整段判断规则全塞在一块里。
 # 2026-11-08（J）：骨架对齐默认稿的五个小标题，标题写法也跟默认稿一致（### ）。
-DECISION_SKELETONS = (
-    ("when-yes", "该接", """### 该接
-- 有人 @{{bot}}、叫{{bot}}的名字或昵称、直接回复{{bot}}的消息——一条就够；
-- 有人自我宣告（「睡了」「晚安」「早」「来了」）——一条就够；
-- 有人情绪吐槽（「好累」「不想上班」）——同一个人说到第二条再接；
-- 两三个人在实质聊天，{{bot}}插一句不会把话打断。别人在互相说话，不等于不该插话；
-- 有人分享自己的经历；
-- 有人问了个完整的问题，还没人接；
-- 明显在玩梗、接梗、双关、谐音梗；
-- 三个人以上围着同一个话题聊得很热——偶尔插一句，不逐轮跟。"""),
-    ("when-no", "别接", """### 别接
-- 两个人或几个人正在点对点说一件具体的事（约时间、吵架、交接事情、私人约定）；
-- 最近一条已经过去 5 分钟以上、中间没有新消息接着——不起话头；
-- 5 分钟内有人（包括{{bot}}自己）说过差不多的话——不重复；
+_DECISION_CONVERSATION = """- 吐槽已经说清发生了什么、话也说完了，一条就可以接；只有「好累」「好烦」这类空泛情绪，或话还没说完，先等；
+- 公开讨论有明确话头，{{bot}}接一句不会打断，就可以接，不用等点名；"""
+_WHEN_NO_START = """### 别接
+- 明确在等别人回答，或其他人正在点对点处理具体的事（约时间、吵架、交接事情、私人约定），不抢这条；同轮其他公开话题照常判断；
+"""
+_ANSWERED = ("- 群友已经答到关键点、没有明显错误，就算问题接着{{bot}}的上句话，也不抢答。"
+             "关键问题还没解决、有人明显误解，或又点名请{{bot}}确认时，再判断要不要接；\n")
+_WHEN_NO_REST = """- 最近一条已经过去 5 分钟以上、中间没有新消息接着——不起话头；
+- """ + FOLLOWUP_REPEAT + """；
 - 只是表情、「哈哈」「草」「6」这类附和，没有可接的内容；
 - 出现不认识的词、黑话、简称，拿不准在说什么——别硬接；
 - 消息里带链接：纯链接、链接加一句话、视频没有文字评论；
 - 小程序、卡片分享；
 - 被反复 @、反复点名，可翻来覆去只有「在吗」「人呢」「理我」这类，没有实质内容——可以拒回，不必每次都应付，等他说出真正想说的再接；
-- 广告、刷屏、无意义重复、完全看不懂在聊什么。"""),
+- 广告、刷屏、无意义重复、完全看不懂在聊什么。"""
+PRE_R115_WHEN_NO = _WHEN_NO_START + _WHEN_NO_REST
+DECISION_SKELETONS = (
+    ("when-yes", "该接", when_yes("该接", _DECISION_CONVERSATION)),
+    ("when-no", "别接", _WHEN_NO_START + _ANSWERED + _WHEN_NO_REST),
     ("who", "是否对我说", """### 这一句是不是在跟{{bot}}说
 - @{{bot}}、叫{{bot}}的名字或昵称、直接回复{{bot}}的消息 → 是；
 - 没有指向的「你」→ 不是；只有当「你」明显在接{{bot}}上一句时才算；
@@ -219,16 +286,38 @@ DECISION_SKELETONS = (
 - 「bot」「机器人」→ 不是；
 - @的是别人 → 不是；
 - 几点钟不影响判断，凌晨深夜一样按上面走。"""),
-    ("pace", "分寸", """### 分寸
-- 同一个人连着发的几条算一件事，别当成好几轮；
-- 同一个话题连着回不超过 3 轮；话题换了重新算；
-- 被追问时回一两轮就主动收；
-- 一模一样的话由不同人说出来，只当一次触发；
-- 上一轮答得不准，可以补一句，不算进连续轮数；
-- 不主动分析 5 分钟前的消息；旧消息只用来理解背景，除非被当前消息直接引用或追问。"""),
+    ("pace", "分寸", FOLLOWUP_PACE),
     ("bottom", "底线", """### 底线
-宁可少回，不要硬回；但话题合适时也不用等着被点名。"""),
+没点名不是不回的理由。有明确话头、接了不打断就可以接；没话头或会打断，就不硬接。"""),
 )
+
+# Build the full default from the same editable blocks used by the layout.
+_PREVIOUS_DECISION_SECTIONS = PREVIOUS_DECISION_PROMPT.split("\n\n### ")
+DEFAULT_DECISION_PROMPT = "\n\n".join((_PREVIOUS_DECISION_SECTIONS[0], *(text for _, _, text in DECISION_SKELETONS)))
+PRE_R106_DECISION_RULES = {
+    "decision-skel-when-yes": when_yes("该接", _DECISION_CONVERSATION, previous=True),
+    "decision-skel-pace": PRE_R106_PACE,
+}
+_LEGACY_RULE_TARGETS = {**PRE_R106_DECISION_RULES, "decision-skel-when-no": PRE_R115_WHEN_NO}
+_PRE_R106_DECISION_PROMPT = "\n\n".join((
+    _PREVIOUS_DECISION_SECTIONS[0],
+    *(_LEGACY_RULE_TARGETS.get("decision-skel-" + key, text) for key, _, text in DECISION_SKELETONS),
+))
+_DECISION_RULE_UPGRADES = {
+    "decision-skel-" + key: ("### " + old, _LEGACY_RULE_TARGETS.get("decision-skel-" + key, text))
+    for (key, _, text), old in zip(DECISION_SKELETONS, _PREVIOUS_DECISION_SECTIONS[1:], strict=True)
+    if "### " + old != text
+}
+
+
+def migrate_decision_rule_module(module_id: str, text: str) -> str:
+    """Upgrade exact previous stock text in its original module only."""
+    upgrade = _DECISION_RULE_UPGRADES.get(module_id)
+    if upgrade is None:
+        return text
+    old, current = upgrade
+    return current if text == old else upgrade_stock(module_id, text, current)
+
 
 # 「聊天规则提示词」默认稿。用户 m05902 要求注释里写清楚写什么（语气、喜欢聊什么），
 # 并预填一份简单的示例，所以这段既是说明也是模板。
@@ -248,8 +337,7 @@ TOOL_HEAD = """需要用到工具才能办的事（查资料、算数、看时�
 工具结果会贴回给你，看到结果后再继续判断。工具最多执行 %(rounds)d 轮，之后还有最后一轮——那一轮不能再调工具，要直接给出结论：回还是不回。
 如果到最后一轮仍没有合适的结果，就直接回复告知。"""
 
-
-# 回复链的工具说明（用户 m13442 第 3 条）：回复这一轮最后一定要开口，所以轮数要留一轮
+# 回复工具轮数不含执行器额外预留的纯回复步。
 # 给「看完工具结果再写回复」——%(rounds)d 传的是「回复侧最大循环轮数 − 1」，不是决策那边的数。
 REPLY_TOOL_HEAD = """下面是你可以使用的工具。需要用到工具才能办的事（查资料、算数、看时间，或者执行某个功能）可以调工具；一轮里可以同时调多个，最多 %(calls)d 个。
 调工具时 name 原样写下面的工具名，参数放在 arguments 里；工具名后面括号里是它的参数，标了「必填」的一定要给。不存在 tool、tools、functions 这种通用名。
@@ -516,17 +604,6 @@ def _note_line(line: str) -> str:
     return _NOTE_DECL + s
 
 
-_RE_MID = re.compile(r"\[message_id:\s*(-?\d+)\]|<msg\b[^>]*\bmessage_id=\"?(-?\d+)\"?", re.I)
-
-
-def _mid_of_text(text) -> str:
-    """这条消息在原文里带的 message_id（图靠它对号入座）。"""
-    m = _RE_MID.search(str(text or ""))
-    if not m:
-        return ""
-    return str(m.group(1) or m.group(2) or "").strip()
-
-
 def _text_of(value) -> str:
     """把消息 content 摊成纯文本（多模态只取 text 段）。"""
     if value is None:
@@ -543,7 +620,9 @@ def _text_of(value) -> str:
                     out.append(str(part.get("text") or ""))
             elif isinstance(part, str):
                 out.append(part)
-        return "\n".join(x for x in out if x)
+        # 文字分段本来就是直接相连的（如正文 +「〔同图 #N〕」编号）：中间不能补换行，
+        # 否则原文里图片编号会被挤到单独一行。
+        return "".join(x for x in out if x)
     return str(value)
 
 
@@ -625,6 +704,25 @@ def parse_decision(text: str):
     reason = str(data.get("reason") or data.get("理由") or "").strip()
     say = str(data.get("say") or data.get("说") or "").strip()
     return {"reply": bool(reply), "reason": reason[:120], "say": say[:200]}
+
+
+def _sticker_choice(text):
+    """A direct action requires the entire response, not the tolerant reply parser's excerpt."""
+    if not isinstance(text, str) or not text.lstrip().startswith("{"):
+        return None
+    data = _read_json(text)  # Reject duplicates, including escaped spellings of a key.
+    if (not isinstance(data, dict) or data.get("reply") is not False
+            or not isinstance(data.get("reason"), str)
+            or data.keys() - {"reply", "reason", "sticker_plus", "trim"}
+            or ("trim" in data and not isinstance(data["trim"], bool))):
+        return None
+    value = data.get("sticker_plus")
+    if not isinstance(value, str) or len(value) > _STICKER_EMOTION_LIMIT:
+        return None
+    emotion = value.strip(" ")
+    if not all(word.isalpha() for word in emotion.split(" ")):
+        return None
+    return emotion, data.get("trim")
 
 
 #: 单张图上限 4MB（v4.39，用户 m20816）：再大 base64 之后会把请求撑爆，干脆不带。
@@ -714,9 +812,9 @@ class DecisionOptions:
     fallback_reasoning_effort: str = ""
     retry: int = 2
     retry_delay: float = 3.0
-    # 用户 m08153：连续失败切换从「几次」改成开关，阈值固定 2。
+    # Cooldown starts when a candidate exhausts the allowed retries.
     fail_switch: bool = True
-    cooldown: float = 300.0
+    cooldown: float = 1800.0
     timeout: float = 60.0
     fail_action: str = "allow"
     tool_rounds: int = 2
@@ -725,6 +823,14 @@ class DecisionOptions:
     tool_calls_per_turn: int = 5
     tool_timeout: float = 180.0
     tool_output_tokens: int = 10000
+    model_3: str = ""
+    model_4: str = ""
+    model_5: str = ""
+    reasoning_effort_3: str = ""
+    reasoning_effort_4: str = ""
+    reasoning_effort_5: str = ""
+    rotation_enabled: bool = False
+    rotation_count: int = 3
 
 
 def options_from_config(get) -> DecisionOptions:
@@ -802,6 +908,14 @@ def options_from_config(get) -> DecisionOptions:
         tool_timeout=_num("decision_tool_timeout", 180, 0, 600),
         # 0 = 不限制，跟框架「工具输出上限」同一口径（估算 token，4 字节 ≈ 1 token）。
         tool_output_tokens=_int("decision_tool_output_tokens", 10000, 0, 200000),
+        model_3=str(get("decision_model_3", "") or "").strip(),
+        model_4=str(get("decision_model_4", "") or "").strip(),
+        model_5=str(get("decision_model_5", "") or "").strip(),
+        reasoning_effort_3=str(get("decision_reasoning_effort_3", "") or "").strip().lower(),
+        reasoning_effort_4=str(get("decision_reasoning_effort_4", "") or "").strip().lower(),
+        reasoning_effort_5=str(get("decision_reasoning_effort_5", "") or "").strip().lower(),
+        rotation_enabled=_bool("decision_rotation_enabled", False),
+        rotation_count=_int("decision_rotation_count", 3, 1, 999),
     )
 
 
@@ -842,6 +956,7 @@ class DecisionPhase:
 
     def __init__(self, plugin=None):
         self.plugin = plugin
+        self._pending_views = {}
         # 工具目录：从最近一次 llm_request 的 tool_set 里抄下来的 name / description。
         # 框架没有「列出全部工具」的公开方法（03-agent-guide.md 只写了 register/unregister），
         # 所以走这条旁路；真机跑过一轮之后设置页就有清单可勾。
@@ -849,12 +964,6 @@ class DecisionPhase:
         # 身份环境（accounts / sessions / chat_env / time 四段原文）最近一次的样子。
         self._identity = ""
         self._identity_at = 0.0
-        # 失败计数与 fallback 冷却。
-        # 2026-11-18 审查 M01：以前是阶段实例上一份标量，两个会话用不同主模型会互相
-        # 影响；而且「成功就清零」不分主备，备用模型答一次就把主模型的失败数抹平，
-        # 冷却永远攒不到 2。现在按主模型分键记，备用成功不动主模型的账。
-        self._fail_by_model: dict = {}
-        self._cool_by_model: dict = {}
         self._fail_model_key = ""
 
     # ---------- 工具目录 ----------
@@ -1176,17 +1285,18 @@ class DecisionPhase:
             rows.append("- " + head + ("：" + desc[0].strip() if desc else ""))
         return ("\n" + TOOL_ROW_SEP + "\n").join(rows)
 
-    def transcript(self, messages, sid: str = "") -> str:
+    def transcript(self, messages, sid: str = "", *, images=()) -> str:
         """把窗口消息摊成聊天记录（内容原样，只去掉空行）。
 
         2026-11-08（J）：bot 自己那几行以前统一写【我】，看不出是谁说的；改成它在这个会话里
         的名字，跟群友那几行一样能认出说话的人。决策注记不是它说的话，不挂名字（同日）。
         """
         tag = "【%s】" % self._bot_name(sid)
+        available = {(row["mid"], row["path"]) for row in images}
         rows = []
         for m in messages or []:
             role = str(_field(m, "role") or "").strip().lower()
-            body = _text_of(_field(m, "content")).strip()
+            body = _text_of(visible_image_labels(_field(m, "content"), available)).strip()
             if not body:
                 continue
             if role == "system":
@@ -1321,6 +1431,7 @@ class DecisionPhase:
             "ok": True,
             "text": text,
             "tool_calls": calls,
+            "tools_sent": bool(getattr(req, "tools", None)),
             "model": model_ref,
             "in": token_in,
             "out": token_out,
@@ -1345,7 +1456,7 @@ class DecisionPhase:
                     or text.startswith("参数不对：") or text.startswith("没有这个工具：")
                     or text.startswith("arguments 不是合法"))
 
-    async def _run_tool(self, tool, args: dict, timeout: float = 0):
+    async def _run_tool(self, tool, args: dict, timeout: float = 0, event=None):
         """跑一个工具，返回 (正文, 附件 refs)。
 
         v4.69（用户 m00969）：工具可以返回 ToolResult。以前一律 str(got)，带图的
@@ -1356,7 +1467,7 @@ class DecisionPhase:
         失败（跟框架 execute_tool 一样回一条 error 正文，不抛出去）。
         """
         try:
-            got = tool.execute(**args)
+            got = tool.execute(event, **args) if event is not None else tool.execute(**args)
             if asyncio.iscoroutine(got):
                 got = await (asyncio.wait_for(got, timeout) if timeout else got)
         except asyncio.TimeoutError:
@@ -1381,7 +1492,8 @@ class DecisionPhase:
     async def _tool_loop(self, client, messages, tools, opt: DecisionOptions, budget: dict,
                          tool_cache: dict = None, reuse: bool = False,
                          reuse_media: bool = True, effort: str = "",
-                         sid: str = "", final_hint: str = "") -> dict:
+                         sid: str = "", final_hint: str = "",
+                         spawn_allow=None, spawn_event=None) -> dict:
         """多轮工具循环。返回最后一次模型结果（带上累计 token）。
 
         H07：reuse=True 表示这是同一次决策的重试/降级尝试，同一件工具的同一个参数
@@ -1459,6 +1571,17 @@ class DecisionPhase:
                         result, media = _unknown_tool_text(name, list(names)), []
                     elif bad_args is not None:
                         result, media = _args_parse_text(name, bad_args, tool), []
+                    elif name == "spawn_agent":
+                        preset_name = str(args.get("preset_name") or "").strip()
+                        if spawn_allow is None or not preset_name or preset_name not in spawn_allow:
+                            result, media = ("子代理「%s」没有勾选注入或当前会话不可用，这次没有派发。"
+                                             % (preset_name or "未命名")), []
+                        elif spawn_event is None:
+                            result, media = "这一轮没有可用的会话事件，子代理没有派发。", []
+                        else:
+                            result, media = await self._run_tool(tool, args, timeout, event=spawn_event)
+                    elif name == "list_agents":
+                        result, media = await self._run_tool(tool, args, timeout, event=spawn_event)
                     elif _missing_required(tool, args):
                         # 用户 m29525 第 5 条：缺必填参数以前直接 execute(**{}) 抛 TypeError，
                         # 回给模型的既没说缺哪个参数，也没有正确格式。这里先拦下并回喂。
@@ -1491,11 +1614,14 @@ class DecisionPhase:
                          "text": "Media returned by tool call(s): "
                                  + ", ".join(media_names)},
                         *parts]})
+                    # 用户 m29577：附图也要带〔图 #N〕编号，接着前文最大号编，
+                    # 同图重复标〔同图 #N〕（口径同请求里的 _number_model_images）。
+                    messages[:] = label_tool_media_images(messages)
             budget["in"] += last.get("in", 0)
             budget["out"] += last.get("out", 0)
             budget["cached"] += last.get("cached", 0)
             # 用户 m8xxx：最后一轮把「最后一轮提醒」贴在本轮消息末尾，跟回复侧框架注入的位置一致。
-            if final_hint and rounds >= max(0, opt.tool_rounds):
+            if final_hint and tools and last.get("tools_sent", True) and rounds >= max(0, opt.tool_rounds):
                 messages.append({"role": "user", "content": final_hint})
                 logger.info("[multi-decision] 决策最后一轮提醒已注入：%d 字（sid=%s）",
                             len(final_hint), sid)
@@ -1503,26 +1629,35 @@ class DecisionPhase:
             budget["usage"].extend(last.get("usage") or [])
         return last
 
-    # ---------- 失败记账（按主模型分键） ----------
+    # ---------- Model health and per-session selection ----------
+
+    @property
+    def _pool(self):
+        return pool_for(self.plugin if self.plugin is not None else self)
+
+    @cached_property
+    def _tracked_models(self):
+        return set()
 
     def _streak_of(self, key: str) -> int:
-        return int(self._fail_by_model.get(key) or 0)
+        return self._pool.failures.get(key, 0)
 
     def _cool_of(self, key: str) -> float:
-        return float(self._cool_by_model.get(key) or 0.0)
+        return self._pool.cooldowns.get(key, 0.0)
 
     def _note_fail(self, key: str, streak: int) -> None:
-        self._fail_by_model[key] = int(streak)
-        self._fail_model_key = key
+        self._tracked_models.add(key)
+        self._pool.failures[key] = int(streak)
 
     def _note_cool(self, key: str, until: float) -> None:
-        self._cool_by_model[key] = float(until)
-        self._fail_model_key = key
+        self._tracked_models.add(key)
+        self._pool.cooldowns[key] = float(until)
 
     async def _chain(self, messages, tools, opt: DecisionOptions, tool_cache: dict = None,
                      reuse_first: bool = False, reuse_media: bool = True,
-                     sid: str = "", final_hint: str = "") -> dict:
-        """主模型 → 重试 → fallback。返回最后一次尝试的结果并附上用量。
+                     sid: str = "", final_hint: str = "", trim_requested: bool = False,
+                     spawn_allow=None, spawn_event=None, image_retry: bool = False) -> dict:
+        """按本轮顺序重试及切换模型，只有解析出有效结论才算成功。
 
         tool_cache 由 decide() 持有，跨「带图→纯文字降级」也共用，这样工具不会被
         第二个链重新执行一遍。reuse_first=True 是给降级那一链用的：它一进来就该吃
@@ -1532,39 +1667,39 @@ class DecisionPhase:
         if tool_cache is None:
             tool_cache = {}
         budget = {"in": 0, "out": 0, "cached": 0, "usage": []}
-        now = time.time()
-        # 用户 m08153：开关打开时阈值固定 2——第一次失败算 1，重试第一次失败算 2。
-        # 2026-11-18 审查 M01：fail_switch 关掉时不该还排备用；账也只看当前主模型。
-        key = str(opt.model or "")
-        fallback_on = bool(opt.fail_switch) and bool(opt.fallback)
-        tripped = fallback_on and self._streak_of(key) >= 2
-        until = self._cool_of(key)
-        cooling = until > 0 and now < until
-        # M17：冷却到期后放一次主模型探测。探测期间先把冷却位占住，失败不会变成探测风暴，
-        # 成功则清掉冷却；只有备用一直失败、fail_streak 没被清零时才需要这条出口。
-        probe = fallback_on and tripped and not cooling and until > 0
-        if probe:
-            self._note_cool(key, now + opt.cooldown)
-        use_fallback = fallback_on and (cooling or (tripped and not probe))
-        order = []
-        if use_fallback:
-            order.append(("fallback", opt.fallback))
-        else:
-            order.append(("main", opt.model))
-        if fallback_on and not use_fallback:
-            order.append(("fallback", opt.fallback))
+
+        def get(name, default):
+            attr = name.removeprefix("decision_")
+            attr = {"fallback_model": "fallback", "fallback_cooldown": "cooldown"}.get(attr, attr)
+            return getattr(opt, attr, default)
+
+        default_client = self._client_for("") if not str(opt.model or "").strip() else None
+        owner = self.plugin if self.plugin is not None else self
+        plan = plan_for(owner, "decision", sid, get,
+                        identity=lambda key: key or client_identity(default_client))
+        self._fail_model_key = plan.slots[0].identity
+        deferred = []
+
+        def failed(slot):
+            self._note_fail(slot.identity, self._streak_of(slot.identity) + 1)
+            plan.failure(slot)
 
         attempts = 0
         last = {"ok": False, "error": "没有可用的决策模型"}
         # 用户 m07898：每个模型这一轮的真实报错都留一份。以前 last 只存最后一次
         # 尝试的 error，切到备用并成功之后，主模型到底为什么失败就查不到了。
         errors = []
-        for idx, (kind, model) in enumerate(order):
-            client = self._client_for(model)
+        for idx, slot in enumerate(plan.order):
+            if not plan.available(slot):
+                continue
+            model = slot.key
+            kind = "main" if slot.index == 1 else "fallback"
+            client = self._client_for(model) if model else default_client
             if client is None:
-                last = {"ok": False, "error": "模型不可用：" + (model or "快速模型")}
-                errors.append({"model": model or "", "via": kind,
-                               "error": last["error"]})
+                last = {"ok": False, "error": "模型不可用：" + (model or "快速模型"),
+                        "model": model, "via": kind, "attempts": attempts}
+                errors.append({"model": model, "via": kind, "error": last["error"]})
+                failed(slot)
                 continue
             # 用户 m19406：决策也是真实 API 请求，provider 超时必须跟回复一样按
             # 当前会话的看门狗现算（看门狗 - 30 秒），外层等待仍用 opt.timeout。
@@ -1572,9 +1707,10 @@ class DecisionPhase:
                 self.plugin.apply_provider_timeout(client, sid)
             except Exception:
                 logger.debug("[multi-decision] 设置决策模型超时失败（已忽略）", exc_info=True)
-            # 第三次尝试直接交给备用模型；0 次重试时就是「主模型 1 次 + 备用 1 次」。
-            tries = (max(0, opt.retry) + 1) if kind == "main" else 1
-            if kind == "main" and bool(opt.fail_switch) and opt.fallback:
+            # Only the selected lead gets retries; each subsequent candidate gets one call.
+            primary = idx == 0 and (plan.rotate or slot.index == 1)
+            tries = max(0, opt.retry) + 1 if primary else 1
+            if plan.switch and len(plan.slots) > 1:
                 tries = min(tries, 2)
             note = ""
             for t in range(tries):
@@ -1584,13 +1720,12 @@ class DecisionPhase:
                 if note:
                     msg_copy.append({"role": "user", "content": note})
                 usage_start = len(budget["usage"])
-                # 用户 m7217：主模型和备用模型各用自己那一档思考等级。
-                effort = (opt.fallback_reasoning_effort if kind == "fallback"
-                          else opt.reasoning_effort)
+                effort = slot.effort
                 last = await self._tool_loop(client, msg_copy, tools, opt, budget,
                                              tool_cache, reuse=reuse_first or attempts > 1,
                                              reuse_media=reuse_media, effort=effort,
-                                             sid=sid, final_hint=final_hint)
+                                             sid=sid, final_hint=final_hint,
+                                             spawn_allow=spawn_allow, spawn_event=spawn_event)
                 for item in budget["usage"][usage_start:]:
                     if not item.get("model"):
                         item["model"] = model or "fast"
@@ -1604,17 +1739,20 @@ class DecisionPhase:
                 budget["out"] += last.get("out", 0)
                 budget["cached"] += last.get("cached", 0)
                 if last.get("ok"):
-                    parsed = parse_decision(last.get("text") or "")
+                    raw = last.get("text") or ""
+                    parsed = parse_decision(raw)
                     if parsed is not None:
-                        # 只有主模型自己成功才算「通了」；备用答对不代表主模型恢复。
-                        if kind == "main":
-                            self._note_fail(key, 0)
-                            if probe:
-                                self._note_cool(key, 0.0)
+                        for previous in deferred:
+                            failed(previous)
+                        self._pool.failures.pop(slot.identity, None)
+                        plan.success(slot)
                         last["parsed"] = parsed
+                        if trim_requested:
+                            last["trim_signal"] = parse_decision_trim(raw)
                         last.update(budget)
                         last["errors"] = list(errors)
                         return last
+                    last["ok"] = False
                     last["error"] = "模型没按 JSON 回（%s）" % (str(last.get("text") or "")[:80])
                     note = DECISION_RETRY_NOTE
                     logger.warning("[multi-decision] 决策第 %d 次没按 JSON 回（%s），重试：%s",
@@ -1634,16 +1772,18 @@ class DecisionPhase:
             # 用户 m07898：这一轮（含重试）到底报了什么，必须留下来。
             err_text = str(last.get("error") or "")
             errors.append({"model": model or "", "via": kind, "error": err_text})
-            # 主模型整轮（含重试）都没成，才记账；fallback 失败不再加计
-            if kind == "main":
-                streak = self._streak_of(key) + 1
-                self._note_fail(key, streak)
-                if fallback_on and streak >= 2:
-                    self._note_cool(key, time.time() + opt.cooldown)
-                if fallback_on and idx + 1 < len(order):
-                    logger.warning("[multi-decision] 决策主模型 %s 连续 %d 次失败（%s），改用备用 %s",
-                                   model or "快速模型", streak, err_text[:160] or "无报错",
-                                   opt.fallback or "")
+            # A non-transient image failure is not final until the text-only pass.
+            if image_retry and not _is_transient_error(err_text):
+                deferred.append(slot)
+            else:
+                failed(slot)
+            if idx + 1 < len(plan.order):
+                logger.warning("[multi-decision] 决策模型 %s 失败（%s），改用候选 %s",
+                               model or "快速模型", err_text[:160] or "无报错",
+                               plan.order[idx + 1].key or "快速模型")
+        if _is_transient_error(last.get("error")):
+            for previous in deferred:
+                failed(previous)
         last.update(budget)
         last["errors"] = list(errors)
         return last
@@ -1662,13 +1802,37 @@ class DecisionPhase:
         return await self._one_call(client, messages, [], timeout, effort)
 
     async def decide(self, sid: str, messages, opt: DecisionOptions,
-                     identity: str = "", images=None) -> dict:
+                     identity: str = "", images=None, *, raw_sid="") -> dict:
         """跑一次决策。返回结构给 engine / 快照 / 页面共用。"""
         started = time.time()
         # v4.89（用户 m14715 第 1 条）：决策页不再有「设置里那份人格」——人设只能由
         # 提示词布局里的人格模块显式选文件，没选就是空的。
         persona = ""
-        tools = self.pick_tools(opt.tools)
+        from .request_tool_catalog import decision_native_tools, decision_tools
+
+        tools = await decision_tools(self, opt.tools, sid, raw_sid)
+        layouts = getattr(self.plugin, "prompt_layouts", None)
+        spawn_allow = None
+        spawn_event = None
+        if layouts is not None:
+            try:
+                raw_policy = await layouts.subagent_policy_for(raw_sid or sid)
+                spawn_allow = layouts.subagent_spawn_allow("decision", layouts.layout("decision", sid)[0], raw_policy)
+            except Exception:
+                logger.debug("[multi-decision] 决策链子代理清单读取失败", exc_info=True)
+                spawn_allow = None
+            if spawn_allow:
+                try:
+                    spawn_event = self.plugin.engine._trigger_event(sid)
+                except Exception:
+                    spawn_event = None
+                native_tools = await decision_native_tools(self, tools, sid=sid, raw_sid=raw_sid,
+                                                           event=spawn_event)
+                native_off = set(layouts.native_off("decision"))
+                seen = {str(getattr(t, "name", "") or "") for t in tools}
+                tools = list(tools) + [t for t in native_tools
+                                       if getattr(t, "name", "") not in seen
+                                       and getattr(t, "name", "") not in native_off]
         help_text = self.tools_help(tools)
         if tools:
             help_text = (TOOL_HEAD % {"rounds": max(1, opt.tool_rounds),
@@ -1676,8 +1840,13 @@ class DecisionPhase:
         layouts = getattr(self.plugin, "prompt_layouts", None)
         dyn = ""
         dyn_parts = []
+        final_hint = ""
+        sticker_provider_id = 0
         if layouts is not None:
-            compiled = await layouts.assemble_decision(sid, opt)
+            compiled = await layouts.assemble_decision(sid, opt, picked_tools=tools, raw_sid=raw_sid)
+            # Use the same enabled, tool-gated module as the assembled request.
+            final_hint = next((str(part["text"]).strip() for part in compiled["parts"]
+                               if part.get("type") == "final_hint"), "")
             # 用户 m05691：系统动态段勾上「启用」以后，这些内容要拼在本轮消息的最下面一条
             # （跟回复页的动态段同一个位置）——决策看到的是同一份现场信息，不再只看 system。
             dyn_parts = [{"name": str(p.get("name") or ""), "label": str(p.get("label") or ""),
@@ -1689,21 +1858,33 @@ class DecisionPhase:
             # 后面（user 末尾）的，以前也被算进 system_parts，记录页就显示成「系统提示词 1020 字」。
             system_parts = [p["text"] for p in compiled["parts"] if not p.get("dynamic")]
             system_text = compiled["system"]
+            sticker_provider_id = next((
+                p["_sticker_provider_id"] for p in compiled["parts"]
+                if p.get("_sticker_provider_id") and p.get("type") == "framework"
+                and not p.get("dynamic") and not p.get("inactive")
+                and p["text"].strip() and p["text"].strip() in system_text
+            ), 0)
         else:
             system_parts = self.build_system(opt, persona, help_text,
                                              identity or self.identity_text(), sid)
             system_text = "\n\n".join(system_parts)
-        # 用户 m8xxx：决策页也有「最后一轮提醒」，默认停用；只有开启时才在最后一步贴一句。
-        final_hint = ""
-        try:
-            if layouts is not None:
-                final_hint = str(layouts.final_hint_text(sid, "decision") or "")
-        except Exception:
-            logger.debug("[multi-decision] 读决策最后一轮提醒失败（已吞掉）", exc_info=True)
-        body = self.transcript(messages, sid)
-        user_text = body or "（这段时间没人说话）"
-        if dyn:
-            user_text = user_text + "\n\n" + dyn
+            dyn, _ = render_decision_format(DECISION_FORMAT_HARD, self._bot_name(sid))
+            dyn_parts = [{"name": "dynamic", "label": "强化格式遵守", "text": dyn}]
+
+        # An extra timing signal is opt-in to the actual request, not to the model.
+        trim_prompt = trim_prompt_from_parts(dyn_parts)
+
+        def request_parts(selected_images):
+            chat, used = self.chat_payload(messages, selected_images, dyn)
+            # 记录与本次实际挂载的图片同源；纯文字重判不能沿用首次的图号。
+            body = self.transcript(messages, sid, images=used)
+            prompt = body or "（这段时间没人说话）"
+            if dyn:
+                prompt += "\n\n" + dyn
+            if not chat:
+                chat.append({"role": "user", "content": prompt})
+            return [{"role": "system", "content": system_text}] + chat, used, body, prompt
+
         # v4.64（用户 m35742）：决策请求改成跟回复请求一个样子——[system] + 一条聊天一条消息，
         # 图挂在自己那条消息里，动态段拼在最后一条 user 后面。
         # 以前的写法是「整段摊成一条 user、图夹在正文前后」：正文每轮都要长几条，一长就把
@@ -1711,15 +1892,19 @@ class DecisionPhase:
         # 窗口一裁，最旧那张图没了，整串前缀立刻全废（实测 16:30/16:34 两轮都只剩 system
         # 的 384 命中）。拆成一条条消息以后，老消息和它自己的图都停在原位，新消息只接在
         # 后面，前缀就是追加式的——跟回复侧同一个道理。
-        payload_msgs, img_rows = self.chat_payload(messages, images or [], dyn)
-        payload = [{"role": "system", "content": system_text}] + payload_msgs
-        if len(payload) < 2:
-            payload.append({"role": "user", "content": user_text})
+        payload, img_rows, body, user_text = request_parts(images or [])
         # 只存逐条摘要，不保存 data URL；动态段与工具续轮不属于基础聊天前缀。
         chat_comparison = _comparison_snapshot(payload[1:], dyn)
         tool_cache: dict = {}
+        request_start = time.monotonic()
+        if trim_prompt:
+            notify = getattr(getattr(self.plugin, "engine", None), "note_decision_trim_request", None)
+            if callable(notify):
+                notify(sid)
         got = await self._chain(payload, tools, opt, tool_cache, sid=sid,
-                                final_hint=final_hint)
+                                image_retry=bool(img_rows),
+                                final_hint=final_hint, trim_requested=bool(trim_prompt),
+                                spawn_allow=spawn_allow, spawn_event=spawn_event)
         # 用户 m07898：主模型这一轮的真实报错要跟着结果走，切到备用并成功之后
         # 也不能丢——记录页 / 快照里要能看出「为什么换备用了」。
         model_errors = list(got.get("errors") or [])
@@ -1749,18 +1934,15 @@ class DecisionPhase:
                 logger.warning("[multi-decision] 决策带图失败（%d 张图，试了 %d 次）：%s，退回纯文字重判一次",
                                len(img_rows), img_tries, img_err[:200])
                 img_fallback = True
-                no_img, _unused = self.chat_payload(messages, None, dyn)
-                payload = [{"role": "system", "content": system_text}] + no_img
-                if len(payload) < 2:
-                    payload.append({"role": "user", "content": user_text})
+                payload, img_rows, body, user_text = request_parts(None)
                 chat_comparison = _comparison_snapshot(payload[1:], dyn)
                 got = await self._chain(payload, tools, opt, tool_cache,
                                         reuse_first=True, reuse_media=False, sid=sid,
-                                        final_hint=final_hint)
+                                        final_hint=final_hint, trim_requested=bool(trim_prompt),
+                                        spawn_allow=spawn_allow, spawn_event=spawn_event)
                 model_errors.extend(got.get("errors") or [])
                 usage.extend(got.get("usage") or [])
                 parsed = got.get("parsed")
-                img_rows = []
         out = {
             "ok": bool(parsed) and bool(got.get("ok")),
             "reply": bool(parsed.get("reply")) if parsed else False,
@@ -1776,6 +1958,7 @@ class DecisionPhase:
             "effort": str(got.get("effort") or ""),
             "attempts": int(got.get("attempts") or 0),
             "elapsed": round(time.time() - started, 3),
+            "request_elapsed": round(time.monotonic() - request_start, 3),
             "input_tokens": sum(int(item.get("input") or 0) for item in usage),
             "output_tokens": sum(int(item.get("output") or 0) for item in usage),
             "cached_tokens": sum(int(item.get("cached") or 0) for item in usage),
@@ -1799,12 +1982,31 @@ class DecisionPhase:
             # v4.67（用户 m02347）：这一轮是「上游临时故障」而不是「图有问题」时标出来，
             # 记录页 / 快照里能一眼分清。
             "upstream_busy": img_busy,
+            "trim_requested": bool(trim_prompt),
+            "trim_signal": got.get("trim_signal") if trim_prompt else None,
+            "trim_status": decision_trim_status(got.get("text"), bool(trim_prompt)),
             "sid": sid,
         }
+        if sid and getattr(self.plugin, "window", None) is not None:
+            try:
+                from ..window.record_view import capture_decision
+                capture_decision(self, sid, payload, img_rows, out)
+            except Exception:
+                logger.debug("[multi-decision] 未取得决策展示副本", exc_info=True)
         if not out["ok"]:
             # 失败时按配置决定放行还是拦下。放行 = 当成没装进阶模式，走原来的完整流程。
             out["reply"] = (opt.fail_action != "block")
             out["failed"] = True
+        elif sticker_provider_id and not out["reply"] and not out["error"]:
+            choice = _sticker_choice(got.get("text"))
+            current = getattr(self.plugin, "prompt_layouts", None)
+            enabled = (choice and current is not None and any(
+                part.get("type") == "framework" and part.get("key") == "format:sticker_plus"
+                and part.get("enabled") for part in current.layout("decision", sid)[0]["modules"]))
+            if enabled and decision_sticker_ready(getattr(self.plugin, "ctx", None), sticker_provider_id):
+                out["sticker_plus"], trim = choice
+                if trim_prompt:
+                    out["trim_signal"] = trim
         return out
 
     def _image_rows(self, images) -> list:
@@ -1827,32 +2029,19 @@ class DecisionPhase:
                          "b64": _b64, "bytes": _src, "url": url})
         return rows
 
-    def image_parts(self, images):
-        """把所有图编成一串多模态 parts（老写法，留作兜底）。"""
-        rows = self._image_rows(images or [])
-        if not rows:
-            return [], []
-        parts = []
-        for i, r in enumerate(rows):
-            label = "图 %d" % (i + 1)
-            if r["ts"]:
-                label += " · [%s]" % r["ts"]
-            if r["who"]:
-                label += " %s" % r["who"]
-            parts.append({"type": "text", "text": label})
-            parts.append({"type": "image_url", "image_url": {"url": r["url"]}})
-        head = {"type": "text", "text": ("【本轮图片】下面这些图是这段聊天里刚发过来的，"
-                                         "看清楚再决定要不要接话：")}
-        return [head] + parts, [dict((k, v) for k, v in r.items() if k != "url") for r in rows]
 
-    def chat_payload(self, messages, images=None, dyn: str = "") -> tuple:
+    def chat_payload(self, messages, images=None, dyn: str = "", *,
+                     version: int = CHAT_FORMAT_VERSION) -> tuple:
         """把窗口消息编成一条条聊天消息（v4.64，用户 m35742）。
 
         跟回复请求同一个形状：一条聊天一条消息，user / assistant 分开，
         图挂在自己那条消息里；动态段拼在最后一条 user 的正文后面。
+        正文与回复请求同一份窗口原文（时间、message_id、昵称/user_id、原始标签都在）；
+        version=1 只用于旧决策记录按当时的精简格式回放核对。
         返回 (payload_msgs, image_rows)，image_rows 是不带 base64 的那份，给记录页用。
         """
         rows = self._image_rows(images or [])
+        available = {(row["mid"], row["path"]) for row in rows}
         by_mid = {}
         loose = []
         for r in rows:
@@ -1899,9 +2088,13 @@ class DecisionPhase:
                 msgs.append({"role": "tool", "tool_call_id": cid,
                              "content": _text_of(_field(m, "content"))})
                 continue
-            content = _field(m, "content")
-            raw = _text_of(content).strip()
-            body = "\n".join(_clean_bot(raw)) if role == "assistant" else _clean_user(raw)
+            content = visible_image_labels(_field(m, "content"), available)
+            raw = _text_of(content)
+            if version >= 2:
+                body = raw
+            else:
+                body = ("\n".join(_clean_bot(raw)) if role == "assistant"
+                        else _clean_user(raw))
             # 只发配对齐全的调用：有调用没结果的，上游同样会拒（tool_calls 后面
             # 必须跟 tool 消息）。
             mine_calls = ([c for c in _tool_calls_of(m) if c["id"] in paired]
@@ -1924,7 +2117,9 @@ class DecisionPhase:
                     if typ == "text" or (not typ and "text" in p):
                         text = str(p.get("text") or "")
                         if not head_cleaned and text.strip():
-                            text = "\n".join(_clean_bot(text)) if role == "assistant" else _clean_user(text)
+                            if version < 2:
+                                text = ("\n".join(_clean_bot(text)) if role == "assistant"
+                                        else _clean_user(text))
                             head_cleaned = True
                         if text:
                             parts.append({"type": "text", "text": text})
@@ -1943,16 +2138,16 @@ class DecisionPhase:
                             used.append(row)
                 if selected:
                     _push(role, parts, mine_calls)
-                elif body:
+                elif body.strip():
                     _push(role, body, mine_calls)
             elif got and not inline:
                 # 旧记录只有正文时仍按编号兜底；有 prepared refs 的消息不得补回旧图。
-                parts = [{"type": "text", "text": body or "[图片]"}]
+                parts = [{"type": "text", "text": body.strip() and body or "[图片]"}]
                 for r in got:
                     parts.append({"type": "image_url", "image_url": {"url": r["url"]}})
                     used.append(r)
                 _push(role, parts, mine_calls)
-            elif body:
+            elif body.strip():
                 # images=None/[]（包括视觉失败后的纯文字降级）不发送 content 内图片。
                 _push(role, body, mine_calls)
             elif mine_calls:
@@ -2001,6 +2196,7 @@ class DecisionPhase:
         }
 
     def reset_fail(self) -> None:
-        self._fail_by_model.clear()
-        self._cool_by_model.clear()
+        for key in self._tracked_models:
+            self._pool.reset(key)
+        self._tracked_models.clear()
         self._fail_model_key = ""

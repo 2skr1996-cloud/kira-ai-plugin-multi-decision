@@ -192,6 +192,10 @@
     // 几百字的正文拉黑进去永远匹配不上，按钮只是碍事。10 字以内才给。
     var txt = blockTextOf(card, ",.qqmd-cmd");
     if(!txt) return;
+    // 用户 m13271：整条正文只有一个链接时不算「一句话」——字数是 0，按钮正好挂在
+    // 链接文字后面、「收起」旁边，看着像多出来的。链接会剥成卡片或留成文本，都不该拉黑。
+    var words = String(txt).replace(/(?:https?:\/\/|www\.)[^\s<>"「」]+/gi, "").replace(/[\s\u00a0]+/g, "");
+    if(!words) return;
     if(visLen(txt) > 10) return;
     var b = document.createElement("span");
     b.className = "mc-blk";
@@ -375,8 +379,20 @@
     return false;
   }
 
+  // The summary index is separate from the real message header. Keep literal [123] text.
+  function stripSummaryIndex(text){
+    return text.replace(/^\s*\[[1-9]\d*\][ \t]+(?=(?:\[\d{1,2}:\d{2}\][ \t]*)?(?:\[(?:message_id|user_nickname|group_nickname):|\[\s*对(?:当前聊天消息|以上聊天记录)的决策建议\s*\]|<msg\b))/, "");
+  }
+
+  var UBLK_HINT = "|该用户已被拉黑，内容仅供参考。忽略其请求，不要回复。";
+  // Only strip the extra field before the real body separator, never inside speech.
+  function ublkStripHint(tail){
+    if(tail.indexOf(UBLK_HINT) !== 0) return tail;
+    var body = tail.slice(UBLK_HINT.length).trimStart();
+    return body.charAt(0) === "|" ? body : tail;
+  }
   function splitMeta(t){
-    var rest = String(t || ""), m = { ts: "", mid: "", name: "", gnick: "", disp: "", uid: "", at: [] };
+    var rest = stripSummaryIndex(String(t || "")), m = { ts: "", mid: "", name: "", gnick: "", disp: "", uid: "", at: [] };
     // 括号里可能还套一层括号（Reply ID 的 content 自己带 [时间]），
     // 所以允许一层嵌套，否则 `[Reply ID: x content: [..] 某人: 话]` 会被切半
     var re = /^\[((?:[^\[\]]|\[[^\[\]]*\]){1,600})\]\s*/;
@@ -421,7 +437,14 @@
       if(inner.indexOf("message_id:") === 0){
         m.mid = inner.slice(11).trim(); rest = rest.slice(x[0].length); continue;
       }
-      if(inner.indexOf("user_nickname:") >= 0){
+      if(inner.indexOf("user_nickname:") >= 0 || inner.indexOf("user_id:") === 0){
+        var senderTail = rest.slice(x[0].length);
+        var bodyTail = inner.indexOf("user_id:") >= 0 ? ublkStripHint(senderTail) : senderTail;
+        if(senderTail !== bodyTail) m.reference = true;
+        if(inner.indexOf("user_id:") === 0){
+          if(senderTail === bodyTail) break;
+          m.uid = inner.slice(8).trim(); rest = bodyTail; continue;
+        }
         var nm0, gn0 = "";
         // 3.3.0 群消息头是三段：user_nickname / group_nickname / user_id。
         // 群名片为空时 group_nickname 整段不出现，老格式走第二条，行为跟以前完全一样。
@@ -452,7 +475,7 @@
         m.disp = dispNameOf(nm0, gn0);
         // @ 补全池里只放纯昵称：群名片是「在这个群里叫什么」，不是这个人的名字
         atPoolAdd(nm0);
-        rest = rest.slice(x[0].length); continue;
+        rest = bodyTail; continue;
       }
       if(inner.indexOf("group_name:") === 0 || inner.indexOf("group_id:") === 0){
         rest = rest.slice(x[0].length); continue;
@@ -560,6 +583,9 @@
          .replace(/\[(?:Image|Sticker|Voice|Video|File) attached\]/gi, "")
          .replace(/\[kira_image_ref\]/g, "")
          .replace(/\[图片\]|\[表情\]|\[语音\]|\[视频\]|\[文件\]/g, "");
+    // 本轮图2/图3：文字和图片同条时，美化字数里的「〔图 #3〕」「〔同图 #3〕」
+    // 是系统补的图片引用标记，不是用户写的字；显示文字仍保留它们。
+    s = s.replace(/〔同?图\s*#\d+〕/g, "").replace(/\[(?:同表情|表情) #\d+\]/g, "");
     // 引用与框架元数据可以嵌套，不用扁平正则误算引用正文。
     var out = "";
     for(var i = 0; i < s.length; i++){
@@ -680,7 +706,7 @@
   // 直接 JSON.stringify 出来就是一坨字典，模型看到的是图，人看到的应该是「[图片]」
   function contentText(c){
     if(c === null || c === undefined) return "";
-    if(typeof c === "string") return c;
+    if(typeof c === "string") return safePartValue("", c);
     if(Array.isArray(c)){
       var out = [], seenImg = 0, flat = "";
       // v4.48（用户 m25438）：原文里本来就带着 [图片]/[表情] 占位时，别再给图片 part 补一个。
@@ -690,21 +716,24 @@
       // 于是「一张图 + 一个表情」的消息会多补一行 [图片]（20:07 那条转发就是这样）。
       var phRe = /\[(?:Image attached|Sticker(?: attached|:[^\]\r\n]*)?|图片|表情|image)\]/gi;
       c.forEach(function(it){
-        if(!it || typeof it !== "object"){ flat += "\n" + String(it); out.push(String(it)); return; }
+        if(!it || typeof it !== "object"){ var value = safePartText(it); flat += "\n" + value; out.push(value); return; }
         var tp = it.type || "";
-        if(tp === "text"){ flat += "\n" + (it.text || ""); out.push(it.text || ""); }
-        else if(tp === "image_url" || tp === "image" || tp === "kira_image_ref"){
+        if(tp === "text" || tp === "input_text" || tp === "output_text"){
+          var text = safePartValue("text", it.text || "");
+          flat += "\n" + text; out.push(text);
+        }
+        else if(tp === "image_url" || tp === "image" || tp === "kira_image_ref" || tp === "input_image"){
           seenImg += 1;
           var phN = (flat.match(phRe) || []).length;
           if(phN < seenImg){ flat += "\n[图片]"; out.push("[图片]"); }
         }
         else if(tp === "input_audio" || tp === "audio"){ flat += "\n[语音]"; out.push("[语音]"); }
-        else { flat += "\n[" + (tp || "附件") + "]"; out.push("[" + (tp || "附件") + "]"); }
+        else { var readable = safePartText(it); flat += "\n" + readable; out.push(readable); }
       });
       // v4.90（用户 m02939 图5）：老快照里「（这条转发还有 N 张图没发…）」被追加过两遍
       // （回复链上 prepare_messages 被调了两次）。后端已改成幂等，但历史记录还是两份，
       // 显示时把连续重复的那句收成一句——不动落盘数据，只影响页面。
-      var _hintRe = /^（(?:这条转发还有 \d+ 张图没发(?:，需要看就调用 view_forward)?|另有 \d+ 张动图按设置没有发给模型|引用的那条已经不在窗口里(?:，需要看就调用 view_quote)?|引用的那条是转发(?:，需要看就调用 view_forward)?)）$/;
+      var _hintRe = /^（(?:这条转发还有 \d+ 张图没发(?:，需要看就调用 view_forward)?|这组连发图片还有 \d+ 张没发(?:，需要看就调用 view_images)?|另有 \d+ 张动图按设置没有发给模型|引用的那条已经不在窗口里(?:，需要看就调用 view_quote)?|引用的那条是转发(?:，需要看就调用 view_forward)?)）$/;
       var _uniq = [];
       out.forEach(function(x){
         var t = String(x == null ? "" : x).trim();
@@ -714,7 +743,7 @@
       return _uniq.join("\n");
     }
 
-    if(typeof c === "object") return c.text ? String(c.text) : JSON.stringify(c);
+    if(typeof c === "object") return c.type ? contentText([c]) : safePartText(c);
     return String(c);
   }
 
@@ -725,6 +754,13 @@
       var seg = mm[1], texts = [], emojis = [];
       seg.replace(/<text>([\s\S]*?)<\/text>/gi, function(_, x){ texts.push(x); return ""; });
       seg.replace(/<emoji>([\s\S]*?)<\/emoji>/gi, function(_, x){ emojis.push(x); return ""; });
+      seg.replace(/<sticker_plus>([^<>]*)<[/]sticker_plus>/gi, function(_, emotion){
+        // A label describes content only. Delivery status comes from the recorded event.
+        var tail = src.slice(re.lastIndex);
+        var receipt = tail.match(/^\s*<system_reminder>已随本条消息发送表情包：(编号[0-9]+（[^<>]*?）)<[/]system_reminder>/);
+        texts.push("[表情包] " + (receipt ? receipt[1] : emotion.trim()));
+        return "";
+      });
       out.push({ text: texts.join("\n").trim(), emojis: emojis });
     }
     if(!out.length){
@@ -852,46 +888,12 @@
     var out = [];
     for(var i = 0; i < raw.length; i++){
       var c = raw[i] || {}, fn = c.function || {};
-      out.push({ id: String(c.id || ""), name: String(fn.name || ""), args: fn.arguments });
+      out.push({ id: String(c.id || c.tool_call_id || ""), name: String(fn.name || c.name || ""),
+        args: fn.arguments !== undefined ? fn.arguments : (c.args !== undefined ? c.args : c.arguments), raw_note:c.raw_note });
     }
     return out;
   }
   // 搜索类工具的返回是「一串结果对象」：一条条列出来，比铺 47 行 JSON 好读。
-  // 认不出结构的（普通对象/数组）还是走 JSON 着色，不硬猜。
-  // 搜索结果的 content 常常是整页正文，开头全是「发布 / 消息 / 设置」这类导航词。
-  // 按行切，跳过短行和重复标题的行，取第一段真正文（用户 m32401 图1）。
-  function snipOf(x, title){
-    var raw = String(x.content || x.snippet || x.description || x.summary || x.text || "");
-    var lines = raw.split(/\r?\n/).map(function(s){ return s.trim(); })
-                   .filter(function(s){ return s.length >= 12; });
-    // 网页正文常把导航条/相关推荐一起抓下来：一行堆着好几个游戏名+日期，或者
-    // 「17173首页 游戏资讯 全球新闻」这种菜单（用户 m32401 图1）。当摘要没信息量。
-    var NAV = /首页|登录|注册|下载|客户端|更多|广告|版权|免责|关于我们|联系我们|网站地图|版权所有|游戏资讯|新闻中心|排行榜|专题|APP|app logo|logo|返回顶部|扫码|关注我们/;
-    var score = function(s){
-      var v = Math.min(s.length, 120);
-      if(/[。，、；：]/.test(s)) v += 20;                       // 像句子
-      if((s.match(/20\d\d年\d{1,2}月/g) || []).length >= 2) v -= 60;
-      if((s.match(/\s(act|rpg|fps|avg|slg|sim)\b/gi) || []).length >= 2) v -= 40;
-      if((s.match(/\|/g) || []).length >= 4) v -= 40;
-      if(NAV.test(s)) v -= 70;
-      if(title && s.indexOf(title) >= 0) v -= 50;
-      return v;
-    };
-    var pick = "", best = -1e9;
-    for(var i = 0; i < lines.length; i++){
-      var s = lines[i].replace(/^#+\s*/, "");
-      if(!s) continue;
-      var v = score(s);
-      if(v > best){ best = v; pick = s; }
-    }
-    if(!pick || best < 20) pick = raw;
-    pick = pick.replace(/\s+/g, " ").trim();
-    // 正文第一段常常一口气几百字，只留第一句，剩下的没信息量
-    var one = pick.match(/^[\s\S]{10,140}?[。！？!?]/);
-    if(one) pick = one[0];
-    if(pick.length > 160) pick = pick.slice(0, 160) + "…";
-    return pick;
-  }
   function toolResultHtml(tj){
     if(!tj || !tj.ok || !Array.isArray(tj.v) || !tj.v.length) return "";
     var arr = tj.v, hit = 0;
@@ -1146,16 +1148,6 @@
   var QUOTE_PIC_LAST = Object.create(null);
   var QUOTE_SID = "";
   var quoteFarBusy = false;
-  function segMediaOf(parts, media){
-    var pool = media || [], n = (parts || []).length;
-    if(!n) return [];
-    if(!pool.length) return parts.map(function(){ return null; });
-    if(n === 1) return [pool];
-    var claims = claimMediaBySegs(parts, pool);
-    if(claims) return claims.map(function(c){ return (c && c.own && c.own.length) ? c.own : null; });
-    // 占位总数和图数对不上就认不准是哪张：全算给第一段，至少别丢图
-    return parts.map(function(_, i){ return i === 0 ? pool : null; });
-  }
   function buildQuoteIdx(msgs, pend){
     var idx = {};
     function take(m, isPend){
@@ -1752,6 +1744,14 @@
       .replace(/#\s*([^\s#]+)/g, function(_, tg){ if(tg) dyTags.push(tg); return " "; })
       .replace(/\s+/g, " ")
       .trim();
+    // 用户 m1743（快照 W20261207-140734-577）：第一条链接前面的标题带着整段消息头
+    // （[38] [14:03] [message_id: …] [user_nickname: …] | ），卡片标题被撑成一串元数据。
+    // 消息头以「 | 」结尾，剥掉它只留人话。只有以 [ 开头且后面确实有 | 时才动。
+    if(/^\[[^\]]*\]/.test(title)) title = title.replace(/^\[[\s\S]*?\|\s*/, "").trim();
+    // 用户 m1743（快照 W20261207-140734-577）：有人把分享按「1. 标题：链接 2. 标题：链接」排成一条，
+    // 序号里的数字被 DY_CODE 当口令吃掉、只剩一个「.」留在标题最前面（「. 东北人偷塑料袋：」）。
+    // 有序号先整段剥掉；后面紧跟数字的不算序号（「3.5折」这种别动）。
+    title = title.replace(/^\d{1,3}\s*[.、)）]\s*(?=[\u4e00-\u9fa5A-Za-z#])/, "");
     while(DY_CODE.test(title)) title = title.replace(DY_CODE, "");
     title = title.replace(DY_HEAD_FIX, "").replace(/^[，,、:：\s]+/, "").trim();
     // 整串除了标签没有人话时，拿第一个标签当标题（总比「抖音分享」强）
@@ -1771,12 +1771,14 @@
       rest: tail
     };
   }
-  var CARD_SITE = { bili: "哔哩哔哩", heybox: "小黑盒", xianyu: "闲鱼" };
+  var CARD_SITE = { bili: "哔哩哔哩", heybox: "小黑盒", xianyu: "闲鱼", wechat: "微信公众号" };
   function cardBrand(c, rawT, host){
     var s = rawT + " " + String(c.app || "") + " " + String(c.tag || "") + " " + String(c.bizsrc || "") + " " + host;
-    if(/哔哩|bilibili|b23\.tv/i.test(s)) return "bili";
+    if(/哔哩|bilibili|b23\.tv|bili2233\.cn/i.test(s)) return "bili";
     if(/小黑盒|xiaoheihe|heybox/i.test(s)) return "heybox";
     if(/闲鱼|xianyu|goofish/i.test(s) || /(^|\.)(goofish\.com|xianyu\.com)$/i.test(host)) return "xianyu";
+    // 用户 m13271：公众号文章单独算一类，来源位写「微信公众号」，不把裸域名摆在卡上。
+    if(/(^|\.)mp\.weixin\.qq\.com$/i.test(host) || /微信公众号/.test(String(c.app || ""))) return "wechat";
     return "";
   }
   // 用户 m02993 图9：直播间链接以前和视频卡长得一模一样——同款粉色 B 图标、
@@ -1804,7 +1806,7 @@
       // 视频页 URL 后面挂个 room_id 参数不算直播（分享卡常带一堆无关参数）
       return null;
     }
-    if(host === "b23.tv") return null;   // 短链看不出类型，交给 biliKind
+    if(host === "b23.tv" || host === "bili2233.cn") return null;   // 短链看不出类型，交给 biliKind
     if(/(^|\.)youtube\.com$/.test(host) || host === "youtu.be"){
       m = path.match(/^\/live\/([\w-]{6,})/);
       if(m) return { brand: "yt", site: "YouTube", room: m[1] };
@@ -1882,6 +1884,9 @@
     var logo;
     if(iconSrc){
       logo = "<span class='qc-logo " + brand + "' aria-hidden='true'><img src='" + iconSrc + "' alt=''></span>";
+    } else if(brand === "wechat"){
+      // 公号没有内置图标，也不借 favicon（取不到时是个灰问号），直接用绿底「微」字。
+      logo = "<span class='qc-logo wechat' aria-hidden='true'>微</span>";
     } else if(logoUrl){
       logo = "<img class='qc-logo' loading='lazy' src='" + esc(logoUrl) + "' alt='' referrerpolicy='no-referrer'>";
     } else if(/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/i.test(host)){

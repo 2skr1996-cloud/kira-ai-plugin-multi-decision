@@ -861,38 +861,66 @@ html[data-theme="dark"] .h3use.todo{background:rgba(251,191,36,.15);color:#fbbf2
   .pp-left .pp-left-head .pm-toolbar .dmini.pp-mc:hover{color:var(--accent);
     border-color:rgba(59,130,246,.55);background:rgba(59,130,246,.18);}
   .pp-mc .pp-mc-st{font-size:10px;opacity:.72;}
-  .dcard.mc-collapsed .jev-cols>.jev-col:nth-child(2){display:none;}
-  .dcard.mc-collapsed .jev-cols>.jev-col:first-child{border:0;padding:0;background:none;}
-  .dcard.mc-collapsed .jev-cols .drow:not(.mc-keep){display:none;}
-  /* 用户 m3096：折叠后主模型和备用模型并排一行，一左一右，不再各占一行。 */
-  .dcard.mc-collapsed .jev-cols{grid-template-columns:1fr;}
-  .dcard.mc-collapsed .jev-cols .drows{display:grid;grid-template-columns:1fr 1fr;column-gap:8px;row-gap:0;}
-  .dcard.mc-collapsed .jev-cols .drow.mc-keep{display:flex;align-items:center;gap:8px;padding:0;min-width:0;}
-  .dcard.mc-collapsed .jev-cols .drow.mc-keep>.dlb{flex:0 0 56px;white-space:nowrap;}
-  .dcard.mc-collapsed .jev-cols .drow.mc-keep>.dipt{flex:1 1 auto;min-width:0;}
-  /* 用户 m7217：模型行独占整卡宽度——左边模型、右边它自己的思考等级，两行对齐。
-     左栏只有 265px 宽，塞四列每列只剩 60 多像素，所以模型行挪到 .jev-cols 外面。 */
-  /* 用户 m03412：模型行的标签列以前是 max-content（实测 50px），跟下面两列的标签列对不上，
-     模型下拉比别的控件左偏 34px；这里固定 76px，跟下面两列的标签列同宽（用户 m13066：模型和思考等级的下拉要跟其他框同步拉伸）。 */
-  .drows.mtop{display:grid;grid-template-columns:76px minmax(0,1fr) 76px minmax(0,1fr);
-    column-gap:8px;row-gap:8px;align-items:center;margin:0 0 8px;}
-  .drows.mtop>.drow.mrow{display:contents;}
-  .drows.mtop>.drow.mrow>.dlb{white-space:nowrap;}
-  .drows.mtop>.drow.mrow>.dlb.eff{color:var(--muted);font-weight:500;}
-  .drows.mtop>.drow.mrow>.dipt{min-width:0;}
-  #dec-card.mc-collapsed .jev-cols,#rep-card.mc-collapsed .jev-cols{display:none;}
-  .dcard.mc-collapsed .drows.mtop{margin:0;}
-  /* 用户 m02969：JEV 卡折叠后 .jev-cols 还留着 4px 上边距，比决策/回复卡高 4px，这里抹平。 */
-  .dcard.mc-collapsed .jev-cols{margin:0;}
-  /* 用户 m02825：思考等级收在折叠里——折叠时只露主模型和备用模型，跟以前一样一行两个。 */
-  /* 用户 m03412：折叠态的下拉框以前跟着标签宽度走（48–50px），比展开态左偏 27px；
-     标签列固定 76px、间距 8px，折叠和展开的下拉落在同一条竖线上。 */
-  .dcard.mc-collapsed .drows.mtop{grid-template-columns:1fr 1fr;column-gap:8px;row-gap:0;}
-  .dcard.mc-collapsed .drows.mtop>.drow.mrow{display:flex;align-items:center;gap:8px;padding:0;min-width:0;}
-  .dcard.mc-collapsed .drows.mtop>.drow.mrow>.dlb{flex:0 0 76px;white-space:nowrap;}
-  .dcard.mc-collapsed .drows.mtop>.drow.mrow>.dipt{flex:1 1 auto;min-width:0;}
-  .dcard.mc-collapsed .drows.mtop>.drow.mrow>.dlb.eff,
-  .dcard.mc-collapsed .drows.mtop>.drow.mrow>.dipt.eff{display:none;}
+  /* 三张卡共用一行多选入口，折叠时仍能编辑模型和等级。 */
+  .mcard.mc-collapsed .jev-cols,.mcard.mc-collapsed .mc-rotation{display:none!important;}
+  .mcard .mtop{display:grid;gap:8px;margin-bottom:8px;min-width:0;}
+  .mcard.mc-collapsed .mtop{margin-bottom:0;}
+  .mcard .mtop>.drow{display:flex;align-items:center;gap:8px;padding:0;min-width:0;}
+  .mcard .mtop>.drow>.dlb{flex:0 0 76px;white-space:nowrap;}
+  #jev-card .mtop>.drow>.dlb{flex-basis:56px;}
+  .mcard .mc-trigger{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;min-height:32px;text-align:left;}
+  .mc-trigger[aria-expanded=true]{border-color:var(--accent);}
+  .mc-trigger:after,.mc-effort:after{content:"";flex:none;width:0;height:0;border:4px solid transparent;}
+  .mc-trigger:after{border-bottom:0;border-top:5px solid var(--muted);}
+  .mc-name{flex:1 1 auto;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;}
+  .mc-total{flex:none;font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted);}
+  /* Keep a mode and its value together, even inside a narrow desktop pane. */
+  .mc-rotation{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;min-width:0;
+    border-bottom:1px solid var(--line);padding-bottom:6px;}
+  .mc-controls,.mc-mode,.mc-amount{display:flex;align-items:center;gap:8px;min-width:0;font-size:12.5px;}
+  .mc-controls{gap:12px;flex-wrap:wrap;}
+  .mc-mode{flex:none;}
+  .mcard .mc-mode>.dlb{flex:none;width:76px;white-space:nowrap;}
+  #jev-card .mc-mode>.dlb{width:56px;}
+  .mc-amount{flex:1 1 116px;max-width:143px;white-space:nowrap;}
+  .mc-controls .sw2{min-height:32px;}
+  .mc-controls .num{font-variant-numeric:tabular-nums;}
+  .mc-controls .num:disabled{opacity:1;color:var(--text);-webkit-text-fill-color:currentColor;cursor:not-allowed;}
+  @container (max-width:559px){
+    .mc-rotation{grid-template-columns:minmax(0,1fr);}
+    .mcard .mc-mode>.dlb{width:56px;}
+    .mc-controls{gap:8px;}
+  }
+  #mc-menu,#mc-efforts{position:fixed;z-index:1200;padding:4px;box-sizing:border-box;min-width:0;
+    color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:10px;font-size:13px;
+    box-shadow:0 6px 20px rgba(15,23,42,.16);}
+  #mc-menu{display:flex;flex-direction:column;}
+  .mc-list,#mc-efforts,.mc-note{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;}
+  .mc-list{min-height:0;}
+  .mc-note{flex:none;box-sizing:border-box;min-height:28px;max-height:48px;border-top:1px solid var(--line);
+    padding:5px 8px;color:var(--muted);font-size:12px;line-height:18px;overflow-wrap:anywhere;}
+  .mc-option{display:flex;align-items:center;border-radius:6px;}
+  .mc-option:hover,.mc-option:focus-within,#mc-efforts button:hover{background:var(--soft);}
+  #mc-menu button,#mc-efforts button{display:flex;align-items:center;gap:8px;min-height:34px;
+    border:none;border-radius:6px;background:transparent;color:inherit;padding:4px 8px;}
+  #mc-menu .mc-pick{text-align:left;flex:1 1 auto;min-width:0;}
+  .mc-index{display:grid;place-items:center;box-sizing:border-box;flex:0 0 20px;height:20px;border-radius:6px;
+    border:1px solid var(--line);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;}
+  .mc-pick[aria-pressed=true] .mc-index{background:var(--accent);border-color:var(--accent);color:#fff;}
+  html[data-theme="dark"] .mc-pick[aria-pressed=true] .mc-index{color:var(--bg);}
+  #mc-menu .mc-effort{flex:0 0 88px;justify-content:space-between;gap:4px;font-size:12px;color:var(--muted);}
+  .mc-effort:after{border-right:0;border-left:5px solid currentColor;}
+  #mc-menu .mc-effort[aria-expanded=true],#mc-efforts [aria-checked=true]{background:rgba(59,130,246,.12);color:var(--text);}
+  #mc-efforts{width:110px;max-height:calc(100vh - 16px);z-index:1201;}
+  #mc-efforts button{width:100%;justify-content:space-between;}
+  #mc-efforts [aria-checked=true]:after{content:"✓";font-weight:600;}
+  .mc-trigger:focus-visible,#mc-menu button:focus-visible,#mc-efforts button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}
+  @media (max-width:1023px),(pointer:coarse){
+    #mc-menu button,#mc-efforts button,.mcard .mc-trigger,.mc-controls .sw2{min-height:40px;}
+  }
+  @media (max-width:640px){
+    .mcard .mc-controls{gap:6px;}
+  }
   .drow{display:flex;align-items:center;gap:10px;padding:7px 0;}
   .drow + .dtip{margin:-2px 0 8px;}
   .drow.col{display:block;}
@@ -1001,15 +1029,32 @@ html[data-theme="dark"] .h3use.todo{background:rgba(251,191,36,.15);color:#fbbf2
      这样「300 秒」那个框的右边缘正好和「未选择模型」下拉的右边缘对齐。 */
   .jev-col .drow > .dipt{flex:1 1 auto;min-width:0;}
   /* 用户 m01978 第 1 条：单位（次 / 秒）搬进框里，跟基础设置页 .ipt.has-unit 一套做法。 */
-  .jev-col .ipt.has-unit{position:relative;display:inline-flex;align-items:center;flex:1 1 auto;min-width:0;}
-  .jev-col .ipt.has-unit > input{width:100%;min-width:0;padding-right:24px;}
-  .jev-col .ipt.has-unit.uw2 > input{padding-right:36px;}
+  :is(.jev-col,.mc-amount) .ipt.has-unit{position:relative;display:inline-flex;align-items:center;flex:1 1 auto;min-width:0;}
+  :is(.jev-col,.mc-amount) .ipt.has-unit > input{width:100%;min-width:0;padding-right:24px;}
+  :is(.jev-col,.mc-amount) .ipt.has-unit.uw2 > input{padding-right:36px;}
   /* 用户 m09611：token 这种长单位（5 个字母）36px 留白不够，数字会贴上去，单独再放宽一档。 */
-  .jev-col .ipt.has-unit.uw3 > input{padding-right:48px;}
-  .jev-col .ipt.has-unit > .unit{position:absolute;right:8px;top:50%;transform:translateY(-50%);
+  :is(.jev-col,.mc-amount) .ipt.has-unit.uw3 > input{padding-right:48px;}
+  :is(.jev-col,.mc-amount) .ipt.has-unit > .unit{position:absolute;right:8px;top:50%;transform:translateY(-50%);
     pointer-events:none;color:var(--muted);font-size:12px;font-weight:600;line-height:1;}
-  .jev-col .ipt.has-unit > input::-webkit-inner-spin-button,
-  .jev-col .ipt.has-unit > input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
+  :is(.jev-col,.mc-amount) .ipt.has-unit > input::-webkit-inner-spin-button,
+  :is(.jev-col,.mc-amount) .ipt.has-unit > input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
+  /* Each tool pair is one row, in keyboard order, rather than two independent columns. */
+  .mcard .jev-cols.mc-tools{display:flex;flex-direction:column;gap:8px;}
+  .mc-tools .jev-col.flat.dcol{grid-template-columns:repeat(2,76px minmax(0,1fr));grid-template-rows:auto;}
+  .mc-tools .jev-col.flat.dcol:last-child>.drows>.drow:first-child{display:contents;}
+  .mcard .mc-tools>.drow{display:grid;grid-template-columns:76px minmax(0,1fr);gap:8px;padding:0;}
+  .mc-tools>.drow>.dipt{min-width:0;width:100%;}
+  #jev-card .jev-cols{grid-template-columns:repeat(2,minmax(0,1fr));}
+  #jev-card .jev-foot{flex-wrap:wrap;}
+  #jev-card .jev-api-tabs{min-width:0;}
+  @container (max-width:559px){
+    .mc-tools .jev-col.flat.dcol{grid-template-columns:76px minmax(0,1fr);}
+    #jev-card .jev-cols{grid-template-columns:minmax(0,1fr);}
+  }
+  @media (max-width:640px){
+    .mcard .mc-tools .jev-col.dcol .drow{display:contents!important;}
+    .mcard .mc-tools>.drow{display:grid!important;align-items:center!important;}
+  }
   /* 用户 m01978 第 3 条：这一行的标签就是接口页的名字，点一下改名。 */
   .jev-pgname{display:inline-flex;align-items:center;gap:3px;cursor:pointer;border-bottom:1px dashed var(--line);}
   .jev-pgname svg{width:9px;height:9px;flex:0 0 auto;opacity:.55;}
@@ -1281,7 +1326,8 @@ html[data-theme="dark"] .bp-line .lline{stroke:rgba(255,255,255,.32);}
 .band-dlg{width:min(940px,94vw);max-height:92vh;overflow:auto;}
 .bd-hint{font-size:12.5px;color:var(--muted);line-height:1.75;margin:2px 0 0;}
 .bd-ylim{font-size:11.5px;color:var(--muted);margin-top:8px;}
-.bd-chart{position:relative;height:252px;margin:4px 0 4px;border-radius:10px;background:var(--soft);overflow:hidden;touch-action:none;user-select:none;}
+.bd-scroll{min-width:0;max-width:100%;container-type:inline-size;}
+.bd-chart{position:relative;height:252px;margin:4px 0 4px;border-radius:10px;background:var(--soft);overflow:hidden;touch-action:pan-x pan-y;user-select:none;}
 .bd-grid{position:absolute;inset:0;pointer-events:none;}
 .bd-grid span{position:absolute;top:0;bottom:0;width:1px;background:var(--line);opacity:.75;}
 .bd-line{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;}
@@ -1296,36 +1342,37 @@ html[data-theme="dark"] .bp-line .lline{stroke:rgba(255,255,255,.32);}
 .bd-fill.solo{pointer-events:none;}
 html[data-theme="dark"] .bd-line .larea{fill:rgba(255,255,255,.07);}
 html[data-theme="dark"] .bd-line .lline{stroke:rgba(255,255,255,.24);}
-/* v3.74（用户 m00024 第 4-a 条）：手柄原来整条 16px 都能吃指针，正好把格线 ±8px 全盖住——
-   用户想「贴格线点一下切开」时，点到的永远是手柄，不是段，小刀看着在、点了没反应。
-   现在手柄本身不吃指针，只有中间那个 10×24 的小胶囊能拖。 */
-.bd-handle{position:absolute;top:0;bottom:0;width:16px;margin-left:-8px;pointer-events:none;}
-.bd-handle:before{content:"";position:absolute;left:7px;top:0;bottom:0;width:2px;background:var(--accent);border-radius:2px;opacity:.55;}
-.bd-handle:after{content:"";position:absolute;left:3px;top:50%;width:10px;height:24px;margin-top:-12px;border-radius:5px;background:var(--accent);opacity:.9;pointer-events:auto;cursor:col-resize;}
-.bd-tag{position:absolute;top:6px;transform:translateX(-50%);padding:1px 7px;border-radius:7px;background:var(--card);border:1px solid var(--line);font-size:11.5px;color:var(--accent);cursor:pointer;white-space:nowrap;}
+/* 拖动只认中间手柄；在窄屏上给相邻半小时段留出点击空间。 */
+.bd-handle{position:absolute;top:0;bottom:0;--grip:min(10px,100% / 72);width:var(--grip);margin-left:calc(var(--grip) / -2);pointer-events:none;touch-action:none;}
+.bd-handle:before{content:"";position:absolute;left:calc(50% - 1px);top:0;bottom:0;width:2px;background:var(--accent);border-radius:2px;opacity:.55;}
+.bd-handle:after{content:"";position:absolute;left:0;top:50%;width:100%;height:24px;margin-top:-12px;border-radius:5px;background:var(--accent);opacity:.9;pointer-events:auto;cursor:col-resize;}
+.bd-pair{position:absolute;inset-inline:0;top:clamp(var(--pair-min,40px),calc(var(--prob-y) - 50px),calc(100% - 64px));
+  display:flex;flex-direction:column;align-items:center;gap:4px;pointer-events:none;z-index:5;}
+.bd-pair > *{pointer-events:auto;}
+.bd-tag{width:max-content;padding:1px 7px;border-radius:7px;background:var(--card);border:1px solid var(--line);font-size:11.5px;color:var(--accent);cursor:pointer;white-space:nowrap;}
 .bd-tag input{width:46px;border:0;background:transparent;font:inherit;color:inherit;text-align:center;outline:none;}
-.bd-axis{position:relative;height:17px;font-size:10px;color:var(--muted);}
+.bd-axis{position:relative;height:19px;font-size:10px;line-height:16px;color:var(--muted);}
 .bd-axis span{position:absolute;top:3px;transform:translateX(-50%);white-space:nowrap;}
-.bd-axis span:first-child{transform:none;}
-.bd-axis span:last-child{transform:translateX(-100%);}
+.bd-axis span:first-child,.bd-axis span:last-child{transform:none;}
+@container (max-width:399px){.bd-axis span:nth-child(even){display:none;}}
+@container (max-width:199px){.bd-axis span:nth-child(4n+3){display:none;}}
 .bd-ylegend{position:absolute;left:6px;top:4px;font-size:10px;color:var(--muted);line-height:1.5;pointer-events:none;}
 /* v3.75（用户本轮第 1/2 条）：左边一列 Y 轴刻度尺（写消息条数）+ 几条横向刻度线，
    两条曲线（用户消息 / bot 回复）共用同一把尺子，才比得出谁高。 */
 .bd-hgrid{position:absolute;inset:0;pointer-events:none;}
 .bd-hgrid span{position:absolute;left:0;right:0;height:0;border-top:1px dashed var(--line);opacity:.5;}
-.bd-ys{position:absolute;left:0;top:0;bottom:0;width:38px;pointer-events:none;z-index:6;
-  background:linear-gradient(90deg,var(--soft) 58%,transparent);}
-.bd-ys span{position:absolute;right:6px;transform:translateY(-50%);font-size:10px;line-height:1;
-  color:var(--muted);font-variant-numeric:tabular-nums;}
+.bd-ys{position:absolute;left:0;top:0;bottom:0;width:38px;pointer-events:none;z-index:6;}
+.bd-ys span{position:absolute;right:6px;margin-top:-5px;font-size:10px;line-height:1;
+  color:var(--muted);background:var(--soft);font-variant-numeric:tabular-nums;}
 /* v3.75（用户本轮第 2 条）：bot 回复曲线用青色，跟灰色的「用户消息」区分开 */
 .bd-line .larea{fill:rgba(100,116,139,.14);}
 .bd-line.bot .larea{fill:rgba(6,182,212,.12);}
 .bd-line.bot .lline{stroke:rgba(6,182,212,.8);stroke-width:1.6;}
 html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
 /* v3.75（用户本轮第 1 条）：鼠标停在哪个位置，就把那个 30 分钟格的条数报出来 */
-.bd-tip{position:fixed;padding:2px 8px;border-radius:7px;
+.bd-tip{position:fixed;width:max-content;max-width:calc(100vw - 8px);padding:2px 8px;border-radius:7px;
   background:var(--card);border:1px solid var(--line);box-shadow:0 2px 9px rgba(15,23,42,.14);
-  font-size:11.5px;line-height:1.5;color:var(--text);white-space:nowrap;pointer-events:none;z-index:8;}
+  font-size:11.5px;line-height:1.5;color:var(--text);pointer-events:none;z-index:8;}
 .bd-tip b{font-variant-numeric:tabular-nums;}
 /* v3.75（用户本轮第 2 条）：「隐藏划分」左边那个「曲线」下拉——勾哪个画哪条，默认全勾 */
 .bd-curves{position:relative;flex:0 0 auto;}
@@ -1372,14 +1419,11 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .bd-helps{display:flex;flex-wrap:wrap;gap:6px 20px;padding:9px 2px 7px;font-size:13px;color:var(--text);}
   .bd-help{display:inline-flex;align-items:center;gap:6px;line-height:1.55;}
   .bd-help b{font-weight:700;color:var(--accent);font-size:14px;line-height:1;}
-  /* v3.74（用户 m00024 第 4-e 条）：说明行右边一个「隐藏划分」开关，只影响这张图的显示，不进配置。 */
-  .bd-head{display:flex;align-items:flex-start;gap:12px;margin:2px 0 0;}
-  .bd-head .bd-hint{flex:1;min-width:0;}
-  /* v3.75（用户本轮第 3 条）：用户要「隐藏划分」写在开关左边——.sw2 默认 row-reverse（轨道在前），
-   这里单独改回正序。 */
-.bd-head .bd-hide{flex:0 0 auto;margin-top:1px;flex-direction:row;gap:8px;}
-.bd-head .bd-curves{margin-top:1px;}
-  .bd-head .bd-hide .ad-lb{font-size:12.5px;color:var(--text);}
+  .bd-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:2px 0 0;}
+  .bd-head .bd-hint{flex:1 1 18rem;min-width:0;}
+  .bd-head-actions{display:flex;flex:0 0 auto;align-items:center;gap:12px;margin-left:auto;}
+  .bd-head .bd-hide{flex-direction:row;gap:8px;}
+  .bd-hide-label{display:block;flex:none;white-space:nowrap;font-size:12.5px;color:var(--text);}
   .bd-chart.no-seg .bd-seg,.bd-chart.no-seg .bd-handle,.bd-chart.no-seg .bd-tag,.bd-chart.no-seg .bd-del{display:none;}
 /* v3.75（用户本轮第 1 条）：隐藏划分时那条贯穿全图的概率横线也要一起藏掉，
    否则「隐藏」之后中间还压着一根线，用户以为没生效。 */
@@ -1387,27 +1431,31 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .bd-tag.dyn{font-weight:600;}
 /* v4.90（用户 m01875 第 2 条）：概率胶囊头顶挂一个垃圾桶——切多了的段点它删掉。
    平时淡一点，鼠标停上去变红；只剩一段时禁用（全天至少要有一段）。 */
-.bd-del{position:absolute;transform:translateX(-50%);width:16px;height:16px;padding:0;border:0;
+.bd-del{width:16px;height:16px;padding:0;border:0;
   border-radius:5px;background:transparent;color:var(--muted);opacity:.55;cursor:pointer;
   display:flex;align-items:center;justify-content:center;z-index:6;
   transition:opacity .12s,background .12s,color .12s;}
 .bd-del:hover{opacity:1;background:rgba(239,68,68,.14);color:#ef4444;}
 .bd-del:disabled{opacity:.16;cursor:default;background:transparent;color:var(--muted);}
-  /* v3.73（用户 m24640 第 5 条）：休息时段回到第一版——每段右上角一个月亮，
-     点一下这一段就是休息时段（可以标好几段，标过的常显）；鼠标停到段上月亮才显形。 */
-  .bd-moon{position:absolute;top:3px;right:3px;width:19px;height:19px;padding:0;border:0;border-radius:6px;
-    background:transparent;color:var(--muted);font-size:13px;line-height:19px;text-align:center;cursor:pointer;
-    opacity:0;transition:opacity .12s,background .12s,color .12s;z-index:5;}
-  .bd-seg:hover .bd-moon{opacity:.85;}
-  .bd-moon:hover{background:rgba(99,102,241,.18);color:#4f46e5;opacity:1;}
-  /* v3.74（用户 m00024 第 4-b 条）：标了休息的月亮要一眼看出来——实底紫、白字、带一点光晕；
-     原来只是把字染成紫、跟没标时区别太小。 */
-  .bd-seg.rest .bd-moon{opacity:1;color:#fff;background:#6366f1;
-    box-shadow:0 1px 5px rgba(99,102,241,.55);}
-  .bd-seg.rest .bd-moon:hover{background:#4f46e5;color:#fff;}
+  .bd-moon{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:32px;
+    border:1px solid var(--line);border-radius:8px;padding:0 7px;background:var(--card);
+    color:var(--text);white-space:nowrap;font-size:12px;line-height:1;cursor:pointer;}
+  .bd-seg .bd-moon{position:absolute;top:4px;right:4px;z-index:7;width:max-content;box-sizing:border-box;}
+  .bd-moon-icon{flex:none;}
+  .bd-moon.compact{width:32px;padding:0;}
+  .bd-moon.compact span,.bd-seg.no-times .bd-time,.bd-seg.tiny .bd-moon,.bd-seg.no-tag .bd-pair{display:none;}
+  .bd-seg.no-times .bd-tag{padding-inline:3px;}
+  .bd-moon.below-scale{top:24px;}
+  .bd-moon.below-scale ~ .bd-pair{--pair-min:60px;}
+  .bd-edit{display:none;position:absolute;inset:0;width:100%;height:100%;border:0;padding:0;background:none;cursor:pointer;}
+  .bd-seg.no-tag .bd-edit{display:block;}
+  .bd-chart.near-edge .bd-edit{cursor:inherit;}
+  .bd-edit:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}
+  .bd-moon[aria-pressed="true"]{color:#fff;background:#4f46e5;border-color:#4f46e5;}
+  .bd-moon:hover{border-color:var(--accent);}
+  .bd-moon:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
   .bd-seg.rest .bd-fill2{box-shadow:inset 0 3px 0 -1px rgba(99,102,241,.85);}
   .bd-seg.rest .bd-fill2{background:#6366f1 !important;opacity:.2;}
-  html[data-theme="dark"] .bd-seg.rest .bd-moon{color:#a5b4fc;}
   html[data-theme="dark"] .bd-seg.rest .bd-fill2{opacity:.26;}
   /* v3.71（用户第 7 条）：动态调整那几项平铺在曲线说明下面一行，字号 / 颜色跟 .bd-note 同款 */
   /* v3.72（用户第 7 条）：这一行要能一行塞下——框压到 52px、数字靠右、单位放进框内右侧、
@@ -1515,6 +1563,8 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
     background:var(--card);color:var(--text);font-size:12.5px;cursor:pointer;}
   .bd-pop .bp-btns button:hover{border-color:var(--accent);color:var(--accent);}
   .bd-pop .bp-btns button.pri{background:var(--accent);border-color:var(--accent);color:#fff;}
+.bd-pop .bp-seg{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:12px;}
+.bd-pop .bp-delete{border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--bad);min-height:32px;cursor:pointer;}
   /* v3.37（用户 m02080 第 4 条）：API 价目表——模型单价手填，插在缓存记录页后面那一页 */
   /* 普通 / 高峰单价成对显示；窄窗口换行时段控制，避免继续横向扩表。 */
   .pricing{padding:2px 0 4px;overflow-x:auto;}
@@ -1538,6 +1588,10 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   /* 用户 m10749 第 3 条：价目页顶部——左边区间胶囊（24 小时 / 7 天 / 30 天），右边区间总花费。 */
   .ptop{display:flex;align-items:center;gap:16px;flex-wrap:nowrap;overflow-x:auto;min-width:0;padding:2px 0 12px;}
   .ptop .prange{flex-shrink:0;}
+  .pricing .ptop .prange{flex-shrink:0;}
+  .pricing .ptop .prange{height:auto;flex-wrap:wrap;max-width:100%;}
+  .pricing .ptop .prange button{min-height:32px;white-space:nowrap;}
+  .pricing #p-scope button:focus-visible{outline:2px solid var(--text);outline-offset:-2px;}
   .prange{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:11px;
     background:var(--soft);border:1px solid var(--line);height:30px;}
   .prange button{height:24px;padding:0 11px;border:0;border-radius:8px;background:transparent;
@@ -1558,12 +1612,13 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .ptable th:first-child,.ptable td:first-child{text-align:left;}
   .ptable input[type=number]{text-align:center;}
   /* 用户 m00153：一行固定两行高——单价普通/高峰两行、时段固定两段两行；
-     高峰价与周末谷价各占一列，时段仍在最右；缓存命中率后面是「费用」，共十一列。 */
+     高峰价与周末谷价各占一列，时段仍在最右；缓存命中率后面是「费用」，共十三列
+    （输出单价后面那列是按次单价、高峰价左边那列是它的开关，用户 m13945 / m14209）。 */
   .pricing{overflow-x:visible;min-width:0;}
   .ptable,.ptable thead,.ptable tbody{display:block;width:100%;}
   .ptable tr{display:grid;grid-template-columns:
-      minmax(150px,1.45fr) repeat(3,minmax(84px,.9fr)) minmax(84px,.8fr) minmax(92px,.88fr)
-      minmax(72px,.62fr) minmax(64px,.56fr) minmax(56px,.44fr) minmax(64px,.5fr) minmax(196px,.95fr);align-items:center;}
+      minmax(132px,1.45fr) repeat(3,minmax(80px,.9fr)) minmax(62px,.58fr) minmax(86px,.8fr) minmax(84px,.88fr)
+      minmax(104px,.94fr) minmax(110px,1fr) minmax(52px,.44fr) minmax(52px,.44fr) minmax(60px,.5fr) minmax(188px,.95fr);align-items:center;}
   /* 用户 m00669：格子各自的下边框会跟着格子高度错位，看起来像断开的灰线——统一去掉，行分隔交给 tr。 */
   .ptable th,.ptable td{min-width:0;padding:7px 5px;border-top:0;border-bottom:0;}
   /* 用户 m09143：模型计价改成卡片——每行一张带边框的卡，行与行之间留缝。
@@ -1599,6 +1654,14 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .ppair label>span{color:var(--muted);font-size:10px;flex-shrink:0;width:20px;}
   .ptable .ppair input[type=number]{width:100%;min-width:0;height:26px;padding:0 4px;font-size:12px;}
   .ppair .ppeak input{border-style:dashed;}
+  /* 用户 m13945 / m14209：按次计价只有一个单价框，由高峰价左边的开关控制；开关关着时框不能填。 */
+  .ptable .pper input[type=number]{width:100%;min-width:0;height:26px;padding:0 4px;font-size:12px;}
+  .ptable .pper input[type=number]:disabled{color:var(--muted);opacity:.55;cursor:not-allowed;}
+  .ptable .pper input::placeholder{color:var(--muted);opacity:.8;}
+  /* 用户 m20145 第 1 条：number 框右侧原本给 spinner 留了约 16px，占位「关」因此偏左；
+     跟缓存表同一套做法隐藏 spinner，字形才会落在框正中。 */
+  .ptable input[type=number]::-webkit-inner-spin-button,
+  .ptable input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
   /* 用户 m00443：请求/决策/回复、入/缓存/出 各占三行，字小所以整行高度不变。
      三行包在一个 inline-block 里：整块在格子里居中，行与行的左边缘又对得齐。 */
   .ptable .puc{display:inline-block;text-align:left;vertical-align:top;max-width:100%;}
@@ -1606,16 +1669,17 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
   /* 用户 m14599：请求列里「别的插件调过这个模型」的那几行，用强调色跟自己的请求/决策/回复分开。 */
   .ptable .pu .pl.pplug{color:var(--accent);}
+  .ptable .pl.pplug{white-space:normal;overflow-wrap:anywhere;unicode-bidi:isolate;}
   .ptable .pt .pl{color:var(--muted);}
   .ptable .pt .pl .plt{font-style:normal;font-weight:600;margin-right:2px;}
   .ptable .pt .pl .plt-in{color:#3b82f6;}
   .ptable .pt .pl .plt-hit{color:#10b981;}
   .ptable .pt .pl .plt-out{color:#8b5cf6;}
   .ptable .ph{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;}
-  .ptable .puc-hit{display:inline-grid;grid-template-columns:max-content max-content;column-gap:10px;align-items:baseline;justify-content:start;text-align:left;}
+  .ptable .puc-hit{display:inline-grid;grid-template-columns:minmax(0,1fr) max-content;column-gap:6px;align-items:baseline;justify-content:start;text-align:left;}
   .ptable .puc-hit .pl{display:contents;}
-  .ptable .puc-hit .pln{color:var(--accent);font-weight:400;}
-  .ptable .puc-hit .plv{display:block;text-align:right;font-variant-numeric:tabular-nums;}
+  .ptable .puc-hit .pln{min-width:0;color:var(--accent);font-weight:400;}
+  .ptable .puc-hit .plv{display:block;text-align:right;grid-column:2;font-variant-numeric:tabular-nums;}
   .ptable .ph .pdim{color:var(--muted);font-weight:400;}
   /* 用户本轮：第 8 列「费用」——当前区间这一行花了多少钱；数字写法与顶部总计同一套（数字 + 小号单位）。 */
   .ptable .pcostc{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}
@@ -1635,34 +1699,56 @@ html[data-theme="dark"] .bd-line.bot .lline{stroke:rgba(34,211,238,.8);}
   .pschedule .ptimes{display:flex;align-items:center;justify-content:center;gap:3px;min-width:0;}
   .pschedule .ptimes .psep{color:var(--muted);font-size:11px;flex-shrink:0;}
   .ptable .pschedule input[type=time]{width:82px;min-width:0;height:26px;padding:0 2px;font-size:11px;text-align:center;}
-    /* 中等窗口先撤统计两列，保证单价与时段不被挤扁。 */
-  @media(max-width:1240px) and (min-width:621px){
-    .ptable tr{grid-template-columns:minmax(132px,1.35fr) repeat(3,minmax(80px,.9fr))
-      minmax(68px,.6fr) minmax(64px,.56fr) minmax(52px,.44fr) minmax(60px,.5fr) minmax(188px,.95fr);}
-    .ptable tr>:nth-child(5),.ptable tr>:nth-child(6){display:none;}
-  }
-  @media(max-width:620px){
+  /* 中等窗口让四个统计格并排；手机每排两格。不隐藏请求和 Token，也不另加明细格。 */
+  @media(max-width:1279px){
     .ptable thead{display:none;}
-    .ptable tr{grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;}
+    .ptable tr{grid-template-columns:repeat(12,minmax(0,1fr));gap:3px;}
     .ptable td.pm{grid-column:1/-1;}
-    .ptable .pprice:before{display:block;font-size:11px;color:var(--muted);margin-bottom:4px;}
+    .ptable .pprice,.ptable .pper,.ptable .pu,.ptable .pt,.ptable .ph,.ptable .pcostc{grid-column:span 3;}
+    .ptable .pu,.ptable .pt,.ptable .ph,.ptable .pcostc{align-self:start;text-align:left;}
+    .ptable .pprice:before,.ptable .pper:before,.ptable .pu:before,.ptable .pt:before,.ptable .ph:before,.ptable .pcostc:before{
+      display:block;font-size:11px;font-weight:400;color:var(--muted);margin-bottom:4px;}
     .ptable .pprice:nth-child(2):before{content:"输入单价";}
     .ptable .pprice:nth-child(3):before{content:"缓存命中单价";}
     .ptable .pprice:nth-child(4):before{content:"输出单价";}
-    .ptable .pu{grid-column:1/3;text-align:left;}
-    .ptable .pu small{display:inline;margin-left:6px;}
-    .ptable .psw{display:flex;align-items:center;justify-content:flex-start;gap:6px;font-size:11px;color:var(--muted);}
-    .ptable .psw:nth-child(9):before{content:"高峰价";}
-    .ptable .psw:nth-child(10):before{content:"周末谷价";}
-    .ptable .ph{display:flex;align-items:baseline;gap:6px;justify-content:flex-start;font-weight:600;}
-    .ptable .ph:before{content:"缓存命中率";color:var(--muted);font-size:11px;font-weight:400;}
-    .ptable .pcostc{display:flex;align-items:baseline;gap:4px;justify-content:flex-start;grid-column:2/4;font-weight:600;}
-    .ptable .pcostc:before{content:"费用";color:var(--muted);font-size:11px;font-weight:400;}
-    .ptable .pschedule{grid-column:1/-1;}
+    .ptable .pper:before{content:"按次单价";}
+    .ptable .pu:before{content:"请求";}
+    .ptable .pt:before{content:"Token";}
+    .ptable .ph:before{content:"缓存命中率";}
+    .ptable .pcostc:before{content:"费用";}
+    .ptable .psw{grid-column:span 2;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);}
+    .ptable .psw:nth-child(10):before{content:"按次计价";}
+    .ptable .psw:nth-child(11):before{content:"高峰价";}
+    .ptable .psw:nth-child(12):before{content:"周末谷价";}
+    .ptable .pschedule{grid-column:span 6;}
     .pschedule .ptimes{justify-content:flex-start;}
+  }
+  @media(max-width:620px){
+    .ptable .pprice,.ptable .psw{grid-column:span 4;}
+    .ptable .pper,.ptable .pschedule{grid-column:1/-1;}
+    .ptable .pper{display:flex;align-items:center;gap:6px;}
+    .ptable .pper:before{margin:0;flex-shrink:0;}
+    .ptable .pper input[type=number]{max-width:var(--ipt-w);}
+    .ptable .pu,.ptable .pt,.ptable .ph,.ptable .pcostc{grid-column:span 6;}
   }
   /* 用户 m19842：不做折叠了，只把所选区间里一次都没调用过的模型藏起来（tr.pidle）。 */
   .ptable tbody tr.pidle{display:none;}
+  .parchive{font-variant-numeric:tabular-nums;}
+  .parchive td{overflow-wrap:anywhere;line-height:1.5;}
+  .parchive .parchive-time,.parchive .parchive-rate{font-size:12px;text-align:left;}
+  .parchive .parchive-time{color:var(--muted);}
+  @media(min-width:1280px){
+    .parchive tr{grid-template-columns:1.2fr 1.5fr 2.5fr 1fr 1fr 1fr 1fr;}
+    .parchive th:nth-child(2),.parchive th:nth-child(3){text-align:left;}
+  }
+  @media(max-width:1279px){
+    .parchive .parchive-name,.parchive .parchive-time,.parchive .parchive-rate{grid-column:span 4;}
+    .parchive .parchive-time:before{content:"删除前账期（本地时间）";display:block;}
+    .parchive .parchive-rate:before{content:"归档单价";display:block;color:var(--muted);}
+  }
+  @media(max-width:620px){
+    .parchive .parchive-name,.parchive .parchive-time,.parchive .parchive-rate{grid-column:1/-1;}
+  }
   /* 用户 m23331：「另有 N 个模型没调用」挪到顶部总花费右边，紧挨着「近似估算」。 */
   .pcost .cmore{min-width:0;color:var(--muted);font-size:11.5px;white-space:nowrap;}
   /* 用户 m19357：表格下面两张图。用户 m23216：柱图铺满整行、饼图挪到下面，柱子才宽得下柱底那两行字。 */
@@ -1950,6 +2036,19 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   @media(min-width:1551px) and (max-width:1720px){
     .pleg-left{width:96px;}
   }
+  /* 七行以上让左侧图例单独滚动，首行不被日期按钮遮住；放大后可直接读全名。 */
+  .pchart-pie .pleg-left{max-height:119px;overflow-y:auto;justify-content:flex-start;scrollbar-width:thin;}
+  .pleg-left .pleg{flex:none;}
+  .ppie-mleft .ppie-mn{white-space:normal;overflow-wrap:anywhere;}
+  @media(max-width:620px){
+    .pchart-pie .ppie-wrap{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;
+      height:auto;padding-top:18px;align-items:start;}
+    .pchart-pie .ppie-svg{grid-row:1;justify-self:center;max-width:100%;}
+    .pchart-pie .ppie-leads{display:none;}
+    .pchart-pie .plegend{grid-row:2;width:auto;margin:0;}
+    .pchart-pie .pleg-left{max-height:136px;}
+    .ppie-modal .ppie-svg{max-width:calc(50% - 5px);}
+  }
   /* 用户本轮第 4 条：设置页「统计」组下面加一块插件命名——先按插件自己报的名字自动命名，
      想改的在这里单独覆盖，留空就是恢复自动。 */
   .pm-probe{margin:10px 0 4px;padding:10px 12px 11px;border:1px solid var(--line);border-radius:12px;
@@ -2006,6 +2105,100 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   .blk-form .blk-x{width:26px;height:26px;padding:0;border:none;border-radius:50%;background:transparent;
     color:var(--muted);font-size:15px;line-height:1;cursor:pointer;}
   .blk-form .blk-x:hover{background:var(--soft);color:var(--text);}
+  /* The two open rims share the page theme; the water is also the keyboard target. */
+  #ublk-editor{margin:0;border:0;min-width:0;}
+  #ublk-editor[disabled]{opacity:.72;cursor:progress;}
+  #ublk-editor :focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+  #ublk-editor .blk-form{padding:4px 0 10px;flex-wrap:wrap;}
+  #ublk-editor .blk-form input{max-width:100%;}
+  .ub-pending strong{font-size:13px;font-weight:600;}
+  .ub-pending .chip-add{width:34px;height:34px;}
+  .ub-desc{font-size:12.5px;color:var(--muted);line-height:1.6;overflow-wrap:anywhere;}
+  #ublk-status:not(:empty){margin-top:6px;}
+  .ub-cups{display:grid;margin-top:12px;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;}
+  .ub-cup{--ub-rim:var(--accent);--ub-water:var(--accent-soft);min-width:0;min-height:174px;
+    display:flex;flex-direction:column;overflow:hidden;border:2px solid var(--line);border-top:0;
+    border-radius:2px 2px 26px 26px;background:var(--card);}
+  .ub-cup[data-ubucket=reference]{--ub-rim:var(--ok);--ub-water:color-mix(in srgb,var(--ok) 12%,transparent);}
+  .ub-title{display:flex;align-items:center;gap:8px;margin:6px 14px 2px;font-weight:600;}
+  .ub-title:before{content:"";width:8px;height:8px;border-radius:50%;background:var(--ub-rim);}
+  .ub-title span{font-size:12px;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums;}
+  .ub-cup .ub-desc{padding:0 14px;}
+  .ub-cup .chips{position:relative;isolation:isolate;margin:8px 0 0;padding:10px 12px;
+    min-height:164px;align-content:center;align-items:center;justify-content:center;}
+  .ub-cup .chips::before{content:"";position:absolute;inset:46% -8% 0;z-index:-1;pointer-events:none;
+    background:var(--ub-water);border-radius:50% 50% 0 0 / 12px 12px 0 0;
+    border-top:1px solid color-mix(in srgb,var(--ub-rim) 25%,transparent);}
+  .ub-cup .chips.ub-floating{display:block;height:164px;padding:0;}
+  .ub-floating .ub-user{position:absolute;top:0;left:0;width:max-content;max-width:calc(100% - 8px);will-change:transform;}
+  .ub-cup .ub-drop{border:0;border-radius:0;margin-top:auto;
+    min-height:38px;padding:8px 10px 6px;background:var(--ub-water);color:var(--text);font-size:12.5px;}
+  .ub-cup .ub-drop:disabled{cursor:default;pointer-events:none;color:var(--muted);opacity:1;}
+  #ublk-editor .ub-drop:focus-visible{outline-offset:-4px;}
+  .ub-cup.ub-ready{cursor:pointer;border-color:var(--ub-rim);}
+  .ub-ready .ub-drop{font-weight:600;}
+  .ub-cup.ub-over,.ub-ready .ub-drop:hover{background:var(--ub-water);}
+  .ub-cup.ub-over{box-shadow:inset 0 0 0 2px var(--ub-rim);}
+  .ub-cup.ub-over .ub-drop:before{content:"松开";}
+  .ub-user{padding:0;gap:0;max-width:100%;min-width:0;}
+  .ub-user button{font:inherit;min-height:32px;padding:0;border:0;background:transparent;}
+  .ub-user .ub-pick,.ub-user.off{display:inline-flex;flex-wrap:wrap;align-items:center;gap:0 6px;
+    min-width:0;padding:4px 2px 4px 10px;overflow-wrap:anywhere;text-align:left;cursor:grab;}
+  .ub-user.off{cursor:pointer;padding-right:10px;opacity:1;color:var(--muted);background:var(--soft);}
+  .ub-user.off .aq{color:inherit;}
+  .ub-user:has([aria-pressed=true]){border-color:var(--accent);background:var(--accent-soft);}
+  .ub-user [data-udel]{flex:none;width:32px;color:var(--muted);font-size:16px;}
+  .ub-user [data-udel]:hover{color:var(--bad);}
+  /* 只有鱼身装饰会转向、俯仰、摆尾；文字、恢复和解除按钮保持正向。 */
+  .ub-user:not(.off){touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:grab;}
+  .ub-user.ub-taken{opacity:0;}
+  .ub-user.ub-ghost{position:fixed;inset:0 auto auto 0;z-index:9999;pointer-events:none;opacity:.96;
+    filter:drop-shadow(0 5px 5px rgba(0,0,0,.15));}
+  .ub-user.ub-fish{--scales:var(--accent);position:relative;isolation:isolate;flex:none;min-height:46px;
+    padding:5px 25px;gap:0;flex-wrap:nowrap;border:0;background:none;box-shadow:none;}
+  .ub-fish[data-mode=reference]{--scales:var(--ok);}
+  .ub-user.ub-fish.off{--scales:var(--muted);padding-inline:30px;}
+  .ub-floating .ub-fish{position:absolute;}
+  .ub-fish.ub-ghost{position:fixed;}
+  .ub-fish .ub-pick,.ub-fish .ub-identity{display:flex;flex-flow:column nowrap;align-items:flex-start;justify-content:center;gap:0;
+    line-height:1.23;min-width:0;padding:3px 0 3px 6px;}
+  .ub-fish .ub-identity{align-items:center;padding-inline:0;}
+  .ub-fish .ub-pick span,.ub-fish .ub-identity span{max-width:min(100%,10em);white-space:nowrap;overflow:hidden;
+    text-overflow:ellipsis;font-weight:600;}
+  .ub-fish .aq{max-width:100%;font-variant-numeric:tabular-nums;}
+  .ub-fish .aq:only-child{color:var(--text);}
+  .ub-fish [data-udel]{border-radius:50%;color:var(--text);}
+  .ub-fish [data-udel]:hover{background:var(--card);color:var(--bad);}
+  .ub-art{position:absolute;inset:5px 0;pointer-events:none;z-index:-1;color:var(--scales);
+    transform:scaleX(var(--ub-dir,1)) rotate(var(--ub-pitch,0deg));}
+  .ub-left .ub-art{--ub-dir:-1;}
+  .ub-art svg{position:absolute;fill:currentColor;}
+  .ub-art::before{content:"";position:absolute;inset:0 0 0 18px;border:1px solid color-mix(in srgb,currentColor 58%,var(--line));
+    border-radius:33px 23px 25px 40px / 55% 60% 43% 45%;background:linear-gradient(175deg,
+    color-mix(in srgb,currentColor 29%,var(--card)),var(--card) 73%);
+    box-shadow:inset 0 2px 0 rgba(255,255,255,.25),0 3px 6px color-mix(in srgb,currentColor 14%,transparent);}
+  .ub-art::after{content:"";position:absolute;left:42%;bottom:-4px;width:15px;height:7px;
+    background:currentColor;border-radius:0 0 90% 20%;transform:skewX(-35deg);opacity:.78;}
+  .ub-art .ub-tail{width:27px;top:50%;left:0;margin-top:-17px;transform-origin:95% 50%;
+    transform:rotate(calc(var(--ub-swing,0) * 13deg)) scaleX(calc(.89 + var(--ub-swing,0) * .11));}
+  .ub-art .ub-fin{left:34%;top:-6px;width:28px;z-index:-1;transform-origin:80% 100%;
+    transform:skewX(calc(var(--ub-swing,0) * -14deg));}
+  .ub-art .ub-face{width:26px;top:50%;right:0;margin-top:-17px;}
+  .ub-fish.off .ub-art::before{border-style:dashed;}
+  .ub-fish:hover .ub-art::before,.ub-fish:has([aria-pressed=true]) .ub-art::before{
+    border-color:currentColor;box-shadow:0 0 0 2px color-mix(in srgb,currentColor 26%,transparent);}
+  @media (max-width:1023px){
+    #ublk-editor .ub-user button,#ublk-editor .blk-form button{min-height:40px;}
+    .ub-user [data-udel],#ublk-editor .blk-form .blk-x{width:40px;}
+  }
+  @media (max-width:620px){
+    .ub-cups{grid-template-columns:minmax(0,1fr);}
+    .ub-cup{min-height:150px;}
+    #ublk-box .setrow.inline{grid-template-columns:minmax(0,1fr) auto;row-gap:6px;}
+    #ublk-box .setrow.inline .ds{grid-column:1/-1;grid-row:2;}
+    #ublk-box .setrow.inline .ctl{grid-column:2;grid-row:1;}
+    #ublk-editor .blk-form input{flex:1 1 105px;}
+  }
   .cachebox{padding:2px 0 2px;}
   /* v4.9x（用户本轮图1）：缓存表 + 「页面显示条数」卡片左右并排——表格 : 卡片 = 2 : 1，
      卡片宽度正好是表格的一半，整块总宽不变；卡片不再靠右挂在表格下面。
@@ -2017,6 +2210,14 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   /* 用户 m09847 第 2 条：缓存表跟价目表统一成卡片风格——表头一张浅色卡，每行一张白卡。
      用 border-spacing 撑出行间距，圆角/边框挂在首尾格上（表格布局里 tr 画不出圆角）。 */
   .cachebox .ctable{width:100%;border-collapse:separate;border-spacing:0 8px;}
+  /* 用户 m20145 第 5 条：切群聊 / 私聊时列宽不再跟着内容重算——固定表格布局 + 列组定宽，
+     只有「缓存类型」一列吃余量；窄窗口在左侧列内横向滚动，不把字挤爆。 */
+  .cachebox .ctable{table-layout:fixed;min-width:920px;}
+  .cachebox .ctable col.cc-num{width:118px;}
+  .cachebox .ctable col.cc-size{width:92px;}
+  .cachebox .ctable col.cc-set{width:108px;}
+  .cachebox .ctable col.cc-days{width:96px;}
+  .cachebox .ctable col.cc-act{width:210px;}
   .cachebox .ctable th,.cachebox .ctable td{padding:7px 10px;border:0;}
   .cachebox .ctable thead th{color:var(--muted);font-weight:500;white-space:nowrap;
     background:var(--soft);}
@@ -2071,18 +2272,19 @@ html[data-theme="dark"] .pcal-d.ho{background:rgba(245,158,11,.22);color:#fbbf24
   /* 清空按钮：小号、灰着，第一次点变红的「确认」，3 秒复位 */
   .cachebox .cclr{padding:2px 10px;border-radius:7px;font-size:12px;border:1px solid var(--line);
     background:var(--card);color:var(--muted);cursor:pointer;line-height:1.6;}
-  .cachebox .cclr:hover{color:var(--bad);border-color:var(--bad);}
+  .cachebox .cclr:not(:disabled):hover{color:var(--bad);border-color:var(--bad);}
+  .cachebox .cclr:disabled{opacity:.42;color:var(--muted);border-color:var(--line);cursor:not-allowed;}
   .cachebox .cclr[data-armed="1"]{background:rgba(229,72,77,.12);border-color:#e5484d;color:#e5484d;
     font-weight:600;}
-  /* 用户 m21482 / m22005：底部两个「总的」清理按钮和合计排同一行，合计靠右 */
-  .cachebox .cbulk{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
-    padding:10px 10px 0;}
-  .cachebox .cbulk .cclr{padding:4px 12px;}
-  .cachebox .cbulk .csum{margin-left:auto;padding:0;}
-  .cachebox .csum{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;
-    color:var(--muted);padding:9px 10px 3px;}
-  .cachebox .csum b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums;}
-  .cachebox .chint{color:var(--muted);font-size:12px;padding:0 10px 8px;line-height:1.6;}
+  /* 用户 m20145 第 2 条：合计从表下搬到表头末列，原来的「操作」二字和底部统计条一起撤掉 */
+  .cachebox .ctable th.ctot{text-align:right;white-space:normal;line-height:1.45;
+    font-variant-numeric:tabular-nums;}
+  .cachebox .ctable th.ctot b{color:var(--text);font-weight:600;}
+  /* 用户 m20145 第 3/4 条：只按全局值算的行（派生缓存、中期摘要）在单会话里标一个「全局」 */
+  .cachebox .cg{display:inline-block;margin-left:6px;padding:1px 5px;border-radius:6px;
+    font-size:10.5px;font-weight:500;line-height:1.3;vertical-align:middle;
+    background:var(--soft);color:var(--muted);border:1px solid var(--line);}
+  .cachebox .chint{color:var(--muted);font-size:12px;padding:4px 10px 8px;line-height:1.6;}
   .cachebox .chint.bad{color:var(--bad);}
   .cachebox .chint.ok{color:var(--ok);}
   .cachebox .chint.warn{color:var(--warn);}
@@ -2208,18 +2410,39 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 .pp-left .dtool{padding:3px 2px;font-size:12px;}
 /* 右栏：一条标题带（复制 / 放大）→ 一行 chips → 整块等宽正文 → 状态 / 警告 / 分段。 */
 .pp-prev{display:flex;flex-direction:column;overflow:hidden;}
-.pp-prev-h{display:flex;align-items:center;gap:8px;margin:-10px -12px 0;padding:8px 12px;border-bottom:1px solid var(--line);}
+/* 用户 m13960 图9：标题行在窄屏自动换行，按钮不再被挤出卡片。 */
+.pp-prev-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap;row-gap:6px;margin:-10px -12px 0;padding:8px 12px;border-bottom:1px solid var(--line);}
+.pp-prev-h .pp-prev-btns{flex-wrap:wrap;justify-content:flex-end;row-gap:6px;max-width:100%;}
+.pp-prev-h .pp-prev-stats{flex:1 1 220px;}
+@media (max-width:980px){
+  .pp-prev-h .pp-prev-stats,.pp-prev-h .pp-prev-status{order:5;flex:1 1 100%;white-space:normal;overflow:visible;}
+  .pp-prev-h .pp-prev-btns{margin-left:0;flex:1 1 100%;justify-content:flex-start;}
+}
 .pp-prev-h h4{margin:0;font-size:12.5px;font-weight:600;}
 .pp-prev-h .pp-h4s{font-size:11px;font-weight:400;color:var(--muted);}
 /* 用户 m20154 图2：标题行右侧统计正文字符数与固定 / 动态占比；实时窗口不计入分母。 */
 .pp-prev-h .pp-prev-stats{flex:0 1 auto;min-width:0;font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .pp-prev-h .pp-prev-stats:empty{display:none;}
-.pp-prev-acts{margin-left:6px;display:flex;gap:3px;}
+.pp-prev-acts{margin-left:0;display:flex;gap:6px;}
+/* 用户 m9770：标题行按钮统一尺寸、整组靠右；没改动时左边空着也不会把按钮拆开。 */
+.pp-prev-h .pp-prev-btns{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none;}
+.pp-prev-h .dmini{margin-left:0;height:24px;line-height:22px;padding:0 9px;font-size:11.5px;border-radius:7px;white-space:nowrap;}
+.pp-prev-h .dmini:disabled{opacity:.45;cursor:default;}
+/* 用户 m9770：有没保存的改动时，保存按钮变红提醒。 */
+.pp-prev-h .pp-save-all.is-dirty{border-color:#e5484d;background:rgba(229,72,77,.14);color:#e5484d;font-weight:600;}
+.pp-prev-h .pp-save-all.is-dirty:hover{background:rgba(229,72,77,.2);}
+.pp-blk-h .pp-blk-save.is-dirty{border-color:#e5484d;background:rgba(229,72,77,.14);color:#e5484d;font-weight:600;}
 /* 用户 m03644：恢复默认挪到预览卡标题行，排在复制 / 放大图标左边。 */
-.pp-prev-h .dmini[data-pm-action="inherit"]{flex:none;margin-left:auto;height:20px;line-height:18px;padding:0 8px;
-  font-size:10.5px;border-radius:7px;border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;}
+.pp-prev-h .dmini[data-pm-action="inherit"]{flex:none;margin-left:0;height:24px;line-height:22px;padding:0 9px;
+  font-size:11.5px;border-radius:7px;border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;}
 .pp-prev-h .dmini[data-pm-action="inherit"]:hover{border-color:var(--accent);background:var(--accent-soft2);}
-/* 用户 m15201：复制 / 放大改成两个图标，紧凑靠右（以前是文字按钮，占得宽）。 */
+/* 用户 m25676：预览未启用开关，默认关闭；打开后右栏按原位置补出未启用块。 */
+.pp-prev-h .dmini[data-pm-action="show-inactive"]{flex:none;margin-left:0;height:24px;line-height:22px;padding:0 9px;
+  font-size:11.5px;border-radius:7px;}
+.pp-prev-h .dmini[data-pm-action="show-inactive"].on{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;}
+/* 用户 m25676：复制改成文字按钮，保留原来的复制正文口径。 */
+.pp-prev-acts .pp-copy-all{height:24px;min-width:104px;padding:0 9px;font-size:11.5px;white-space:nowrap;}
+.pp-prev-acts .pp-copy-all.ok{color:var(--ok);border-color:var(--ok);}
 .pp-prev-acts .pm-ico{width:22px;min-width:0;padding:0;font-size:13px;height:22px;}
 .pp-prev-acts .pm-ico.ok{color:var(--ok);}
 .psegbox{display:flex;flex-direction:column;gap:4px;}
@@ -2292,12 +2515,19 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 /* 用户 m1899：「展开」按钮自带 3px 内边距，负 2px 抵掉后，字到序号的净距正好 5px。 */
 .pp-blk-n{flex:none;width:13px;font-size:10.5px;color:var(--muted);text-align:left;margin-left:-2px;}
 .pp-blk-t{min-width:0;font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pp-blk.is-unsaved{border-color:var(--warn,#d19b3d);}
+.pp-blk.is-unsaved>.pp-blk-h{background:rgba(209,155,61,.12);}
+.pp-blk-tag.dirty{color:#8a5a00;border-color:rgba(209,155,61,.55);background:rgba(209,155,61,.16);}
 .pp-blk-tag{flex:none;font-size:10px;line-height:15px;padding:0 6px;border-radius:999px;border:1px solid var(--line);color:var(--muted);}
 .pp-blk-tag.dyn{color:var(--accent);border-color:rgba(59,130,246,.45);}
 .pp-blk-tag.edt{color:var(--ok);border-color:rgba(52,199,123,.4);}
 .pp-blk-tag.lock{color:var(--muted);border-color:var(--line);background:var(--soft);}
 /* 用户 m19866（A84）：root_tags 当前为空，标题里的令牌旁加一句小字，说明不是模板没展开。 */
 .pp-blk-tag.rtempty{color:#f59e0b;border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.10);}
+/* 用户 m25676：未启用的提示词块用虚线边框和淡琥珀底标出来，不压暗正文。 */
+.pp-blk.inactive{border-style:dashed;border-color:rgba(245,158,11,.5);background:rgba(245,158,11,.045);}
+.pp-blk.inactive .pp-blk-h{background:rgba(245,158,11,.075);}
+.pp-blk-tag.off{color:#f59e0b;border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.08);}
 .pp-blk-c{margin-left:auto;flex:none;font-size:10.5px;color:var(--muted);white-space:nowrap;}
 .pp-blk-pre{margin:0;padding:6px 9px 8px;max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11.5px;line-height:1.65;color:var(--text);}
 .pp-blk-edit{display:block;width:100%;box-sizing:border-box;border:0;background:transparent;color:var(--text);padding:6px 9px 8px;min-height:46px;max-height:none;resize:none;overflow:hidden;font-family:inherit;font-size:11.5px;line-height:1.65;outline:none;}
@@ -2345,6 +2575,7 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 .pm-module-head{display:flex;align-items:center;gap:5px;padding:3px 5px 2px 7px;margin:0;}
 .pm-idx{flex:none;min-width:14px;font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;}
 .pm-enabled{flex:none;display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);white-space:nowrap;}
+.pm-enabled-ghost{visibility:hidden;width:13px;}
 .pm-enabled input{width:13px;height:13px;margin:0;accent-color:var(--accent);}
 .pm-label{flex:1 1 auto;min-width:60px;height:25px;border:1px solid transparent;background:transparent;color:var(--text);
   padding:0 6px;font-size:12.5px;font-weight:600;border-radius:6px;font-family:inherit;}
@@ -2392,11 +2623,34 @@ html[data-theme="dark"] .warnpill{color:#fbbf24;background:rgba(251,191,36,.13);
 .pm-updnotice-x:hover{color:var(--accent);border-color:transparent;}
 .pm-fmtcheck{display:flex;align-items:flex-start;gap:8px;margin:0 0 8px;padding:6px 10px;border:1px solid rgba(245,158,11,.45);border-left:3px solid #f59e0b;border-radius:8px;background:rgba(245,158,11,.10);font-size:11.5px;line-height:1.55;color:#ffd48a;}
 .pm-fmtcheck-t{flex:1 1 auto;min-width:0;}
-.pm-modnotice{display:flex;align-items:center;gap:8px;margin:2px 0 6px;padding:4px 8px;border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:7px;background:rgba(59,130,246,.07);font-size:11.5px;line-height:1.5;color:var(--text);}
+  .pm-fmtinfo{margin:0 0 10px;color:var(--muted);font-size:12.5px;line-height:1.55;}
+.pm-reminder-sources{margin:0 0 8px;padding:6px 10px;background:var(--soft);border-radius:8px;font-size:12px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere;}
+.pm-reminder-sources strong,.pm-reminder-sources li{color:var(--text);}
+.pm-reminder-sources ul{display:flex;flex-wrap:wrap;gap:2px 16px;margin:2px 0 0;padding:0;list-style:none;}
+.pm-reminder-sources li{min-width:0;max-width:100%;overflow-wrap:anywhere;}
+.pm-reminder-sources div{margin-top:4px;}
+.pp-blk-h:has(.pp-format-source,.pp-blk-state){flex-wrap:wrap;}
+.pp-blk-tag.pp-format-source{max-width:100%;overflow-wrap:anywhere;color:var(--text);border-color:rgba(224,165,46,.55);cursor:help;}
+.pp-blk-state{min-width:0;overflow-wrap:anywhere;font-size:12px;color:var(--muted);}
+.pm-modnotice{display:flex;align-items:center;gap:8px;margin:2px 0 6px;padding:4px 8px;border:1px solid var(--bad);border-left-width:3px;border-radius:7px;background:rgba(59,130,246,.07);font-size:11.5px;line-height:1.5;color:var(--text);box-shadow:inset 0 0 0 1px var(--bad),inset 0 0 8px color-mix(in srgb,var(--bad) 20%,transparent);}
+@keyframes pmNoticePulse{50%{border-color:color-mix(in srgb,var(--bad) 56%,transparent);box-shadow:none;}}
+@media (prefers-reduced-motion:no-preference){
+.pm-modnotice{animation:pmNoticePulse 2.8s ease-in-out infinite;}
+}
 .pm-modnotice-t{flex:1 1 auto;min-width:0;}
 .pm-modnotice-go{flex:0 0 auto;}
 .pm-modnotice-x{flex:0 0 auto;border:0;background:none;padding:0 2px;font-size:13px;line-height:1.2;color:var(--muted);cursor:pointer;}
 .pm-modnotice-x:hover{color:var(--accent);}
+.pm-recommendation-status:empty{display:none;}
+.pm-recommendation-status{font-size:12px;white-space:normal;overflow-wrap:anywhere;}
+.pm-recommendation{min-width:0;flex-wrap:wrap;gap:6px 10px;margin:0;padding:7px 9px;font-size:12px;overflow-wrap:anywhere;}
+.pm-recommendation-info{min-width:0;flex:1 1 12rem;}
+.pm-recommendation-info>div{color:var(--muted);}
+.pm-recommendation-actions{display:flex;flex-wrap:wrap;gap:5px;min-width:0;}
+.pm-recommendation-actions .dmini{margin:0;min-height:32px;}
+.pm-recommendation [data-pm-action="recommend-add"]{color:var(--accent);border-color:currentColor;}
+.pm-recommendation pre{flex:1 1 100%;min-width:0;max-height:16em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+  margin:0;padding:6px 8px;border-radius:6px;background:var(--soft);font:inherit;}
 .pm-state{font-size:11.5px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);}
 .pm-warning{font-size:11px;line-height:1.55;color:var(--accent);white-space:pre-wrap;overflow-wrap:anywhere;}
 .pm-warning:empty{display:none;}
@@ -2509,6 +2763,14 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 .pp-prev:has(.pp-test:not([hidden])) .pm-dyn{max-height:180px;}
 /* 用户 m16904 第 2、3 条：试跑结果改成「一行信息胶囊 + 分段块」。 */
 .pp-test{flex:0 1 auto;min-height:0;overflow:auto;margin:0 -12px;padding:8px 12px 10px;border-top:1px solid var(--line);}
+/* 用户 m13960 图11：试跑结果改成居中弹窗，不再占页面下方那块位置。 */
+.pp-test.pp-test-modal{position:fixed;inset:0;z-index:80;margin:0;padding:24px;border-top:0;background:rgba(12,14,20,.48);display:flex;align-items:center;justify-content:center;overflow:auto;}
+.pp-test.pp-test-modal[hidden]{display:none;}
+.pp-test-card{width:min(720px,100%);max-height:min(78vh,760px);display:flex;flex-direction:column;padding:0;border:1px solid var(--line);border-radius:14px;background:var(--panel,var(--bg,#fff));box-shadow:0 18px 48px rgba(0,0,0,.28);overflow:hidden;}
+.pp-test-head{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);}
+.pp-test-head h4{flex:1;margin:0;}
+.pp-test-card .pp-test-meta{padding:10px 14px 0;}
+.pp-test-card .pp-test-body{padding:10px 14px 14px;overflow:auto;}
 .pp-test h4{margin:0 0 7px;font-size:12.5px;font-weight:600;}
 .pp-test-meta{display:flex;flex-wrap:wrap;gap:5px;margin:0 0 9px;}
 .pp-test-chip{display:inline-flex;align-items:baseline;gap:5px;max-width:100%;padding:2px 8px;border:1px solid var(--line);border-radius:7px;background:rgba(127,127,127,.06);font-size:11px;line-height:16px;color:var(--muted);}
@@ -2627,9 +2889,47 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
   .pm-tools-head{display:flex;gap:6px;align-items:baseline;font-size:11px;color:var(--muted);margin-bottom:3px;}
   .pm-tools-sum{margin-left:auto;color:var(--text);font-size:11px;}
   .pm-tool{display:flex;align-items:flex-start;gap:6px;padding:2px 4px;border-radius:6px;font-size:12px;line-height:1.35;cursor:pointer;}
+  /* 用户 m11792：子代理专用工具只给子代理，这里只能看，不能勾。 */
+  .pm-tool.pm-tool-locked{opacity:.62;cursor:default;}
+  .pm-tool-lock{margin-left:auto;flex:none;font-size:10px;padding:1px 6px;border-radius:6px;border:1px solid var(--line);color:var(--muted);white-space:nowrap;}
+  .pm-tools-sub{margin:8px 0 2px;font-size:11px;color:var(--muted);}
+  /* 用户 m17221：工具清单按来源分组（插件注入 / Kira 原生 / 子代理专用），
+     每组单独精简，不按裸名字合并；锁定段只留名字和一行省略描述。 */
+  .pm-tools-group{margin-top:6px;}
+  .pm-tools-group+.pm-tools-group{border-top:1px solid var(--line);padding-top:2px;}
+  .pm-tools-group-head{display:flex;align-items:baseline;gap:6px;margin:2px 0 1px;font-size:11px;color:var(--muted);}
+  .pm-tools-group-name{font-weight:600;color:var(--text);}
+  .pm-tools-group-count{font-size:10px;color:var(--muted);}
+  .pm-tools-group-tip{margin-left:auto;font-size:10px;color:var(--muted);}
+  .pm-tools-group-native .pm-tools-group-name{color:var(--accent);}
+  .pm-tools-group-locked .pm-tools-group-name{color:var(--muted);}
+  .pm-tool.pm-tool-compact .pm-tool-desc{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .pm-presets-panel .pm-tools-head{display:block;font-size:12px;line-height:1.45;overflow-wrap:anywhere;}
+  .pm-preset-final-status{color:var(--text);}
+  .pm-preset-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;column-gap:6px;}
+  .pm-preset-row .pm-tool,.pm-preset-final{min-width:0;min-height:32px;padding:6px 4px;line-height:1.5;white-space:normal;overflow-wrap:anywhere;}
+  .pm-preset-row .pm-tool>span{min-width:0;}
+  .pm-preset-final{display:flex;align-items:flex-start;gap:5px;cursor:pointer;border-radius:6px;font-size:12px;color:var(--text);}
+  .pm-preset-final:hover{background:var(--soft);}
+  .pm-preset-final:has(input:disabled){cursor:default;color:var(--muted);}
+  .pm-preset-row input{flex:none;margin:2px 0 0;}
+  .pm-preset-row input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+  @container (max-width:300px){
+    .pm-preset-row{grid-template-columns:minmax(0,1fr);}
+    .pm-preset-final{justify-self:end;}
+  }
   .pm-tool:hover{background:var(--soft);}
   .pm-tool.on{background:var(--soft);}
   .pm-tool input{flex:none;margin:1px 0 0;}
+  .pm-tool-native,.pm-tool-excluded{cursor:default;}
+  .pm-tool-excluded{position:relative;isolation:isolate;min-height:26px;cursor:not-allowed;background:var(--soft);}
+  .pm-tool-excluded .pm-tool-name,.pm-tool-excluded .pm-tool-desc{color:var(--muted);}
+  .pm-tool-policy{flex:none;white-space:nowrap;font-size:12px;line-height:1.4;color:var(--text);}
+  .pm-tool-policy span{display:inline-block;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);}
+  .pm-tool-excluded .pm-tool-policy{position:absolute;inset:0 0 0 min(44%,146px);display:flex;align-items:center;
+    justify-content:center;pointer-events:none;border-radius:0 6px 6px 0;
+    background:linear-gradient(90deg,transparent 0%,var(--soft) 25%,var(--soft) 100%);}
+  @media(max-width:540px){.pm-tool-native{flex-wrap:wrap;}.pm-tool-native .pm-tool-desc{order:2;flex-basis:100%;padding-left:19px;}}
   .pm-tool-name{flex:none;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;}
   /* 用户 m2450：身份 / 人格 / 工具 / 记忆 / 时间这几段是插件自己填的，卡片里只显示占位符。 */
   .pm-token{display:inline-block;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.5;color:var(--accent);background:rgba(59,130,246,.10);border-radius:5px;padding:0 5px;white-space:nowrap;vertical-align:baseline;}
@@ -2637,6 +2937,13 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 
   /* 用户 m02105：工具说明以前一行省略号截断，1920 下也有三条看不全——改成整段折行。 */
   .pm-tool-desc{flex:1 1 auto;min-width:0;color:var(--muted);font-size:11px;line-height:1.45;white-space:normal;overflow:visible;text-overflow:clip;}
+  .pm-subagent-panel .pm-tool{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;min-height:32px;gap:2px 8px;padding:4px 6px;}
+  .pm-subagent-panel .pm-tool-name{font:inherit;color:var(--text);overflow-wrap:anywhere;}
+  .pm-subagent-panel .pm-tool-desc{grid-column:2;font-size:12px;overflow-wrap:anywhere;}
+  .pm-subagent-panel .pm-tool-desc:empty{display:none;}
+  .pm-subagent-panel .pm-tools-head,.pm-subagent-panel .pm-hint{font-size:12px;}
+  .pm-subagent-list .pm-tools-btn:focus-visible,.pm-subagent-panel input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+  .pm-subagent-sum{font-variant-numeric:tabular-nums;}
   .pm-module-head .pm-lock{flex:none;margin-left:1px;}
   .pm-module.pm-locked .pm-label{color:var(--muted);}
   .pm-dynamic .pm-dyn-note{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px;}
@@ -2752,11 +3059,14 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     border-radius:999px;cursor:pointer;border:1px solid var(--line);background:transparent;
     color:var(--muted);transition:background .12s,color .12s,border-color .12s;}
   .pm-zone-b:hover{color:var(--text);}
+  .pm-zone-b:disabled{cursor:default;}
   .pm-zone-b.on[data-pm-zone-pick='system']{color:#7fd6bd;background:rgba(56,178,140,.14);border-color:rgba(56,178,140,.32);}
   .pm-zone-b.on[data-pm-zone-pick='dynamic']{color:#c8a6ff;background:rgba(160,107,255,.16);border-color:rgba(160,107,255,.36);}
   .pm-newcard-row .pm-zone-src{display:none;}
   @media (max-width:640px){
     .pm-newcard-row{flex-wrap:wrap;}
+    .pm-newcard-row [data-pm-add]{flex-basis:100%;max-width:100%;}
+    .pm-recommendation-actions .dmini{min-height:40px;}
   }
   /* 用户 m05124 图1：模块头做成固定三列——标题区（弹性）｜来源下拉（定宽、左对齐）｜
      右侧标签列（位置标签 + N 字 + ↑↓ + 锁/✕，整列靠右对齐）。 */
@@ -2896,7 +3206,7 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     .setrow .ctl{gap:8px;}
     .drow{gap:8px;}
     /* 图内微控件（垃圾桶 / 月亮 / 概率胶囊里的输入）不能跟着放大，否则会盖住曲线 */
-    .bd-chart button,.bd-chart input{min-height:0!important;}
+    .bd-chart button:not(.bd-moon),.bd-chart input{min-height:0!important;}
     /* 圆形按钮放大后要保持正圆，别拉成椭圆 */
     .chips .chip-add{width:40px;height:40px;}
     .chips .adform .adx{width:40px;height:40px;}
@@ -2925,7 +3235,7 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     .cachebox .cmain-l,.cachebox .cmain-r{flex:1 1 auto;width:100%;}
     .cachebox .cmain-l{overflow-x:auto;-webkit-overflow-scrolling:touch;}
     .cachebox .ctable{min-width:520px;}
-    /* 8) 价目表：窄屏横向滑（≤620 已有卡片化规则，这里兜 621–1023） */
+    /* 8) 价目表已按卡片重排，超宽图表只在本区域滚动。 */
     .pricing{overflow-x:auto;-webkit-overflow-scrolling:touch;}
     /* 9) 固定宽度的浮层 / 网格轨道，改成不超过视口 */
     .bd-pop{max-width:calc(100vw - 24px);}
@@ -2940,9 +3250,6 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
     .dipt.wide{min-width:0;max-width:100%;}
     .pm-toolbar{flex-wrap:wrap;row-gap:8px;}
     .pm-module-head .pm-src{min-width:0;}
-  }
-  @media (min-width:621px) and (max-width:1023px){
-    .ptable{min-width:810px;}
   }
   /* ---- 手机竖屏（≤640）：设置行 / 数据行改成上下堆叠，控件占满整行 ---- */
   @media (max-width:640px){
@@ -3046,8 +3353,10 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 .pm-toolbar .pm-legend-dot.cust{background:#3d9bd6;}
 .pm-module.pm-custom:not(.pm-sys):not(.pm-plugin):not(.pm-sysdyn){background:linear-gradient(90deg,rgba(61,155,214,.09),rgba(61,155,214,0) 62%);border-color:rgba(61,155,214,.22);}
 .pm-module.pm-custom .pm-idx{color:#7cc4ef;font-weight:600;}
-.pm-module.pm-sysdyn.pm-dynseg{background:linear-gradient(90deg,rgba(160,107,255,.10),rgba(160,107,255,0) 62%);border-color:rgba(160,107,255,.24);}
-.pm-module.pm-sysdyn.pm-dynseg .pm-idx{color:#c8a6ff;}
+.pm-module.pm-dynseg,.pp-blk.pm-dynseg{background:linear-gradient(90deg,rgba(160,107,255,.10),rgba(160,107,255,0) 62%);border-color:rgba(160,107,255,.24);}
+.pm-module.pm-dynseg .pm-idx,.pp-blk.pm-dynseg .pp-blk-n{color:#c8a6ff;}
+.pp-blk.pm-dynseg>.pp-blk-h{background:rgba(160,107,255,.10);}
+.pp-blk.pm-dynseg .pp-blk-tag.dyn{color:#c8a6ff;border-color:rgba(160,107,255,.35);}
 .pm-module.pm-realtime{background:transparent;border-color:transparent;box-shadow:none;border-top:1px dashed rgba(79,124,255,.42);border-radius:0;}
 .pm-module.pm-realtime .pm-idx{color:#4f7cff;font-weight:600;}
 /* 工具清单：标题就是摘要，点标题展开勾选清单 */
@@ -3074,11 +3383,15 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
   .pm-module.pm-realtime .pm-module-head,.pm-module.pm-realtime .pm-module-head:active{cursor:default;}
   .pm-module-head .pm-idx:hover{background:var(--soft);}
   .pm-module-head .pm-idx .pm-grip{font-size:18px;line-height:1;letter-spacing:0;opacity:.62;}
-  .pm-module-head .pm-idx .pm-num{font-size:10.5px;line-height:1;font-variant-numeric:tabular-nums;}
+  .pm-module-head .pm-idx .pm-num{font-size:10.5px;line-height:1;font-variant-numeric:tabular-nums;min-width:12px;text-align:right;}
   .pm-module-head .pm-idx .pm-num:empty::after{content:"0";visibility:hidden;}
+  /* 用户 m27601：编号列原先按内容宽度自适应，1~9 号比两位数窄一截，勾选框与标题跟着左右跳；
+     统一按两位数宽（12px，够放两位数字）右对齐留列——几位数、有没有编号，勾选框都落在同一列。
+     用 px 而不是 ch：ch 随行内字体回退浮动 0.3px，会让同一列出现 33.9/34.2 两种宽度。 */
   .pm-module-head .pm-enabled{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;min-width:14px;height:22px;margin:0;padding:0;gap:0;cursor:pointer;}
   .pm-module-head .pm-enabled input{width:14px;height:14px;margin:0;}
-  .pm-module-head .pm-rtcheck{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;min-width:18px;height:22px;margin:0;padding:0;cursor:default;}
+  /* 用户 m27437：实时窗勾选框原来占 18px（普通行 14px），用来抵没有序号的空当；编号列统一成两位后收回 14px，标题才和其它行同列。 */
+  .pm-module-head .pm-rtcheck{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;min-width:14px;height:22px;margin:0;padding:0;cursor:default;}
   .pm-module-head .pm-rtcheck input{-webkit-appearance:none;appearance:none;box-sizing:border-box;width:14px;height:14px;margin:0;border:1px solid #111;border-radius:3px;opacity:1;cursor:not-allowed;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.6 5.1l2.1 2.1 4.7-4.7' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"),linear-gradient(#111,#111);background-position:center,center;background-size:10px 10px,100% 100%;background-repeat:no-repeat,no-repeat;}
   .pm-module-head .pm-chars{order:2;flex:0 0 46px;width:46px;min-width:46px;text-align:right;font-size:10.5px;color:var(--muted);line-height:22px;white-space:nowrap;font-variant-numeric:tabular-nums;}
   .pm-module-head .pm-desc.pm-desc-end{order:3;flex:0 0 auto;max-width:none;margin:0;white-space:nowrap;overflow:visible;text-overflow:clip;line-height:22px;}
@@ -3089,6 +3402,10 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
   .pm-module-head .pm-pick-short::before{content:"";position:absolute;right:6px;top:50%;width:5px;height:5px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:translateY(-70%) rotate(45deg);pointer-events:none;z-index:2;}
   .pm-module-head .pm-end{display:contents;}
   .pm-module-head .pm-end .pm-pos{order:1;flex:0 0 12px;width:12px;max-width:12px;margin-left:0;text-align:right;white-space:nowrap;}
+  /* 用户 m26574 图1：「摘要任务」这类模块行只有一个位置胶囊，被上面 12px 的
+     收紧规则压成了色块；模块行按内容给宽度，其它行（· 空槽）仍旧 12px 不占地方。
+     用户 m27437：模块行的位置胶囊已撤掉，模块行现在也走 12px 空槽，这条规则留给仍带位置文字的 pm-pos-plugin 行。 */
+  .pm-module-head .pm-end .pm-pos.pm-pos-plugin{order:1;flex:0 0 auto;width:auto;max-width:none;padding:0 6px;text-align:center;}
   .pm-module-head .pm-end .pm-slot{order:1;flex:0 0 12px;width:12px;max-width:12px;}
   .pm-module-head .pm-acts{order:4;display:inline-flex;align-items:center;justify-content:flex-end;gap:2px;flex:0 0 36px;width:36px;}
   .pm-module-head .pm-end .pm-acts:first-child{margin-left:auto;}
@@ -3117,7 +3434,19 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
   .pm-module-head .pm-plugin-meta{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex:0 0 auto;min-width:0;}
   .pm-module-head .pm-plugin-meta .pm-chars{order:0;flex:none;width:auto;min-width:38px;text-align:right;}
   .pm-module-head .pm-plugin-desc{font-size:14px;color:var(--muted);white-space:nowrap;max-width:none;}
+  /* 用户 m27871：摘要注入 / 消息层两处说明跟「插件注入」同字号、同右边界；
+     摘要功能没开时，摘要任务的勾选框显示为未启用且不可点。 */
+  .pm-module.pm-tail-desc .pm-end .pm-pos,
+  .pm-module.pm-tail-desc .pm-end .pm-slot{display:none;}
+  .pm-module-head .pm-desc.pm-desc-tail{margin-left:auto;flex:0 0 auto;max-width:none;font-size:14px;line-height:22px;white-space:nowrap;overflow:visible;text-overflow:clip;padding-right:2px;}
+  .pm-module-head .pm-enabled.pm-enabled-off{cursor:not-allowed;}
+  .pm-module-head .pm-enabled.pm-enabled-off input{opacity:.45;cursor:not-allowed;}
   .pm-module.pm-plugin .pm-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .pm-plugin-desc{cursor:help;}
+  .pm-module.pm-plugin .pm-head-main{min-width:0;flex-wrap:wrap;}
+  .pm-module.pm-plugin .pm-title,.pm-module:has(.pm-enabled-off) .pm-meta .pm-src-note{overflow-wrap:anywhere;white-space:normal;height:auto;max-width:100%;}
+  .pm-module.pm-plugin:has(.pm-idx-static) .pm-module-head{cursor:default;}
+.pp-blk-h:has(.pp-format-source)>.pp-blk-t{height:auto;white-space:normal;overflow-wrap:anywhere;}
   .pm-module-head .pm-rtmeta{margin-left:auto;display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;min-width:0;font-size:10.5px;color:var(--muted);white-space:nowrap;}
   .pm-module.pm-realtime .pm-end .pm-pos{display:none;}
   .pm-module-head .pm-rtmeta .pm-rtinfo{overflow:hidden;text-overflow:ellipsis;min-width:0;line-height:20px;}
@@ -3129,11 +3458,11 @@ html[data-theme="dark"] .pm-enabled input,html[data-theme="dark"] .dtool input{c
 <div class="wrap">
   <header>
     <span class="navseg">
-      <button id="btn-home" class="navbtn" title="回到首页">首页</button>
-      <button class="navbtn on" title="当前页">设置</button>
+      <button id="btn-home" class="navbtn">首页</button>
+      <button class="navbtn on">设置</button>
       <!-- 用户 m19731：重载并进导航胶囊当第三段，紫色 + 刷新图标，跟页面切换区分开 -->
       <span class="navsep"></span>
-      <button id="btn-reload" class="navbtn nav-reload" title="重载插件：改完设置或代码后不用回桌面端重启"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>重载</button>
+      <button id="btn-reload" class="navbtn nav-reload"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>重载</button>
     </span>
     <button id="btn-reset" style="display:none">恢复跟随全局</button>
     <!-- v3.93（用户 m07570 图8）：再要一个「恢复默认」——一次只重置当前这一页，

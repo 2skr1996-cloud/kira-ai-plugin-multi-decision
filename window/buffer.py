@@ -280,8 +280,9 @@ def drop_tool_rounds(messages):
         if not calls:
             out.append(m)
             continue
-        body = _flat_text(_get(m, "content")).strip()
-        if not body:
+        content = _get(m, "content")
+        # Native media can be the whole visible reply even without a text part.
+        if not _flat_text(content).strip() and not (isinstance(content, (list, dict)) and content):
             gone += 1
             continue
         copy = clone_message(m)
@@ -314,6 +315,8 @@ class WindowState:
     skipped: List[dict] = field(default_factory=list)
     # 已见过的框架消息身份独立于可裁切正文，热重载后也不能把旧回复当新消息。
     framework_seen_ids: List[str] = field(default_factory=list)
+    # Per-turn display evidence, deliberately outside messages and pending.
+    observations: List[dict] = field(default_factory=list)
 
     def size(self) -> int:
         return len(self.messages)
@@ -341,6 +344,7 @@ class WindowState:
             # 跳过记录也留着：热重载后页面那一组不能凭空消失
             "skipped": [s for s in self.skipped if isinstance(s, dict)],
             "framework_seen_ids": list(self.framework_seen_ids[-4096:]),
+            "observations": list(self.observations),
         }
 
     @classmethod
@@ -354,6 +358,8 @@ class WindowState:
             decisions=[d for d in (data.get("decisions") or []) if isinstance(d, dict)],
             skipped=[s for s in (data.get("skipped") or []) if isinstance(s, dict)],
             framework_seen_ids=[str(mid) for mid in (data.get("framework_seen_ids") or [])][-4096:],
+            observations=[o for o in (data.get("observations") or [])
+                          if isinstance(o, dict) and o.get("owner") and isinstance(o.get("parts"), list)],
         )
 
 
@@ -364,7 +370,7 @@ def _msg_to_json(msg: Any) -> dict:
         # v4.40（用户 m22856）：以前只留 role/content/name，注记自己的 ts（判定那一刻）
         # 一热重载就没了，原文/对照里那几条注记于是没有 [HH:MM]。ts/dec/files 一并留住。
         for k in ("role", "content", "tool_calls", "tool_call_id", "name",
-                  "ts", "dec", "files"):
+                  "ts", "dec", "files", "decision_timing"):
             if k in msg:
                 out[k] = msg[k]
         return out
@@ -828,4 +834,3 @@ def merge_trusted_messages(state: WindowState, messages) -> int:
     if not incoming:
         return 0
     return _merge_tail(state, [(m, True) for m in incoming], None)
-

@@ -92,7 +92,12 @@ class PluginSegs:
         now = time.time()
         item = segs.get(raw)
         if not isinstance(item, dict):
-            if len(segs) >= MAX_SEGS:
+            # 只数现在仍然有效的插件段：历史上登记过的旧格式段（如 format:*）已经不算插件注入，
+            # 不能继续占着名额把后来真正要建卡的插件注入（aiimg_media_hint 等）挡在门外。
+            active = sum(1 for key, value in segs.items()
+                         if key != raw and isinstance(value, dict)
+                         and self.is_plugin_name(key))
+            if active >= MAX_SEGS:
                 logger.warning("[multi-decision] 插件注入段已满 %d 个，%s 只走兜底保留、不再建卡",
                                MAX_SEGS, raw)
                 return False

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from functools import lru_cache
 from datetime import datetime
 import hashlib
@@ -13,9 +14,13 @@ import time
 from pathlib import Path
 
 from . import compat
+from .format_plugins import (PLUGIN_SUFFIX, ROOT_TAG_HEAD, decision_sticker_ready,
+                             disabled_format_providers, tag_values)
 from .plugin_seg_cards import PluginSegCards
 from .plugin_segs import PluginSegs
 from .sids import bot_name, normalize_sid
+from .summary_module import summary_task_kind
+from .subagent_reply_modules import PRESET_LIST_MODULE, RETIRED_SYSTEM_MODULES, excluded_preset_ids
 
 # 用户实测（23:45）：这里原来是模块自己的 logger，插件的文件日志只挂在
 # get_logger("multi_decision", "orange") 上——「最后一轮提醒已追加/已替换」这类 INFO 压根没写进
@@ -48,6 +53,10 @@ DYNAMIC = {"sessions", "chat_env", "memory", "time"}
 #: （decision/engine.py 的 _NOISY_PROMPT_NAMES），系统动态段再显示出来就是
 #: 「早就删掉的东西又回来了」。预览和真实请求必须是同一份。
 NOISY_NAMES = ("sessions", "chat_env")
+# 宿主原生子代理工具：随子代理清单出现，默认勾上、可取消；
+# 与插件注入的普通工具分开统计和排版（用户 m17221）。
+NATIVE_TOOL_NAMES = ("spawn_agent", "list_agents", "send_message",
+                     "followup_task", "interrupt_agent")
 # 用户 m3284：占位符只列「框架 / 插件在请求时自动填进去」的那几段。
 # 静态默认提示词不在这里——它们是给玩家改的正文，不是占位符。
 # sessions / chat_env 也不列：它们在真实请求里被 _drop_noisy_prompts 删掉了（见 NOISY_NAMES）。
@@ -95,10 +104,6 @@ READONLY_TYPES = {"identity", "system_dynamic", "system_memory", "system_time",
                   "plugin_memory", "plugin_memory_ctx"}
 # 只有这几种存正文；其余都是「引用」，保存时不落正文，所以永远覆盖不了默认模板。
 BODY_TYPES = {"text", "custom", "realtime_marker", "dynamic", "final_hint"}
-# 只标位置、不进 system 的两种占位（用户 m02159 图1）：实时窗口 + 动态段。
-# dynamic_marker 留在 TYPES 里只为兼容旧文档，读到就丢掉（用户 m02993：动态段改成真模板）。
-MARKER_TYPES = {"realtime_marker", "dynamic", "system_dynamic", "system_memory", "system_time",
-                "plugin_memory", "plugin_memory_ctx"}
 
 # 用户 m10789：format 模板里有 {{ message_types }} / {{ root_tags }}，真实请求要等框架在 assemble
 # 阶段把标签清单填进去才渲染得出来。预览里先填一份：能用上最近一次真实请求的值就用真的，
@@ -109,9 +114,6 @@ _TAG_FILL_NOTE = "（这一段由框架按当前语言与适配器支持的标�
 # 卡片正文要显示成占位符，不能只留一句说明。花括号分开拼，源码里不出现连写的两对。
 _PH_OPEN, _PH_CLOSE = "{" * 2, "}" * 2
 _TAG_TOKENS = ("message_types", "root_tags")
-# 框架 assemble 阶段给 root_tags 加的那句抬头（_kira_src/core/workflow/src/im/stages/assemble.py），
-# 预览要跟真实请求一模一样，所以照抄一份。
-ROOT_TAG_HEAD = "此外，你可以在<msg>标签外使用以下控制标签（与<msg>同级）：\n"
 
 
 def _tag_token(name):
@@ -141,7 +143,7 @@ def _sticker_list_from_prompt(text):
             if pos < 0:
                 continue
             line = line[pos:]
-        elif line.lstrip().startswith("<") and not line.lstrip().startswith("<sticker"):
+        elif line.lstrip().startswith("<") and not line.lstrip().startswith("<sticker>"):
             break
         hit = _STICKER_ITEM_RE.search(line)
         if hit:
@@ -168,10 +170,10 @@ def _sticker_list_from_tag_set(tag_set):
         return ""
 
 
-def _sticker_display_text(text):
+def _sticker_display_text(text, tags):
     """把表情包块里的当前清单换回占位符，编辑框显示的就是可保存的动态版本。"""
     body = str(text or "")
-    sticker = str(_TAG_FILL.get("sticker_list") or "").strip("\n")
+    sticker = str(tags.get("sticker_list") or "").strip("\n")
     token = _tag_token("sticker_list")
     if sticker and sticker in body:
         return body.replace(sticker, token)
@@ -187,11 +189,9 @@ def _format_body(rendered, template):
     for name in _TAG_TOKENS:
         body = re.sub(r"\{\{\s*" + name + r"\s*\}\}", _tag_token(name), body)
     return body
-DYNAMIC_NOTE = ("（这一段不注入固定 system：会话信息、聊天环境、记忆、时间会由框架拼在"
-                "实时窗下方，实时窗本身又接在系统提示词后面。）")
 # 用户 m02993：动态段默认就是这段「强化格式遵守」——拼在本轮聊天记录最后，紧贴模型开口的位置，
 # 专门提醒模型把回复包进 <msg>（记录里出现过只回裸文本、发不出去的情况）。
-DYNAMIC_TEMPLATE_DEFAULT = (
+LEGACY_REPLY_FORMAT_HARD = (
     "## 格式强化（Format）\n"
     "1. 你的全部输出必须包在 <msg> 里，一个气泡一个标签：\n"
     "   <msg message_id=\"\"><text>要说的话</text></msg>\n"
@@ -203,7 +203,25 @@ DYNAMIC_TEMPLATE_DEFAULT = (
     "5. 确实不该开口时（判断错了、群里已经说完、话题插不进），只输出一个空壳\n"
     "   <msg></msg>，一个字都别多写——空壳代表「这条不发」，群里不会出现任何东西。\n"
 )
+
+DYNAMIC_TEMPLATE_DEFAULT = (
+    "## 格式强化（Format）\n"
+    "1. 要发给用户的聊天内容都放在 <msg> 里，一个气泡一个标签：\n"
+    "   <msg><text>要说的话</text></msg>\n"
+    "2. 不要在标签外写聊天正文。只有本轮附带任务明确要求内部控制段时，"
+    "才按该任务的格式写在最后一个 </msg> 之后，不放进气泡。\n"
+    "3. 想说几句就写几个 <msg>，别把几句话塞进同一个 <text>。\n"
+    "4. 直接开口说话：不要解释为什么这么回，也不要复述这段规则。\n"
+    "5. 确实不该开口时，用空壳 <msg></msg> 表示不发，空壳里不要写字。\n"
+)
 DYNAMIC_TEMPLATE_NAME = "强化格式遵守"
+REFERENCE_DEFAULT = (
+    "### 强化引用\n"
+    "你要回的那条消息之后，如果有其他人插话，第一条回复就引用目标原消息，让人看得出你在回哪句。"
+    "紧接着回，或中间只是同一个人连续发言，不必特意引用。同一组回复只在第一条引用一次。\n"
+    "写法：<msg><reply>消息ID</reply><text>正文</text></msg>。<reply> 必须放在 <msg> 内的第一位，"
+    "不能单独发送。照抄目标原消息的 message_id，负号也要保留；找不到真实 ID 就不要编造。"
+)
 
 # 用户 m8xxx：框架在工具循环最后一步往 messages 末尾追加一条 <system_reminder> 收尾提示。
 # 以前它是写死在框架里的英文；现在做成可编辑模块，运行时用这段正文替换掉（外壳标签保留）。
@@ -345,6 +363,43 @@ def module(mid, typ, label, key="", content="", enabled=True, location="", backu
     return out
 
 
+# 只有新安装或用户主动恢复才套用当时的出厂清单。后续增量按侧和代次声明，
+# 不进入 _prepared 的自动补块链，也不从「当前缺少哪块」推测用户意愿。
+PROMPT_GENERATION = 1
+PROMPT_ADDITIONS = {
+    "reply": (
+        {"generation": 1, "after": "dynamic-tail", "region": "dynamic",
+         "description": "有其他人插话时，提醒模型在第一条回复里引用原消息。",
+         "module": module("reply-reference", "dynamic", "强化引用", content=REFERENCE_DEFAULT)},
+    ),
+}
+
+
+def _managed_additions(doc, kind):
+    raw = doc.get("managed_additions")
+    managed = {mid for mid in raw if isinstance(mid, str) and 0 < len(mid) <= 100} if isinstance(raw, list) else set()
+    ids = {row["id"] for row in doc.get("modules", [])}
+    managed.update(item["module"]["id"] for item in PROMPT_ADDITIONS.get(kind, ()) if item["module"]["id"] in ids)
+    return managed
+
+
+def _insert_additions(modules, kind, generation):
+    # 同一锚点下保持声明顺序。找不到锚点时放在对应区域末尾。
+    tails = {}
+    for item in PROMPT_ADDITIONS.get(kind, ()):
+        row = item["module"]
+        if item["generation"] > generation or any(m["id"] == row["id"] for m in modules):
+            continue
+        anchor = tails.get(item["after"], item["after"])
+        at = next((i + 1 for i, m in enumerate(modules) if m["id"] == anchor), None)
+        if at is None:
+            at = len(modules)
+            if item["region"] == "system":
+                at = next((i for i, m in enumerate(modules) if m["type"] == "realtime_marker"), at)
+        modules.insert(at, copy.deepcopy(row))
+        tails[item["after"]] = row["id"]
+
+
 _CN2KEY = {v: k for k, v in LABELS.items()}
 
 
@@ -362,8 +417,6 @@ def seg_key(name):
 
 # 用户 m00954（图2）/ m01358：输出格式一整段太长，按框架原模板的行结构拆成 12 块。
 # 切点只认模板里的这几句固定话术，认不出来就整块不拆——宁可少拆，不能把提示词切坏。
-FORMAT_PART_ORDER = ("struct", "text", "img", "voice", "emoji", "poke", "file",
-                     "forward", "sticker", "rules", "examples", "input")
 FORMAT_PART_LABELS = {
     "struct": "结构",
     "text": "文本与引用",
@@ -374,10 +427,13 @@ FORMAT_PART_LABELS = {
     "file": "文件",
     "forward": "转发",
     "sticker": "表情包",
+    "sticker_plus": "表情包增强",
     "rules": "使用规则",
     "examples": "示例",
     "input": "输入消息解析",
 }
+# Keep the original twelve native slots; the extension exists only with its request-local tag.
+FORMAT_PART_ORDER = tuple(name for name in FORMAT_PART_LABELS if name != "sticker_plus")
 FORMAT_PART_PREFIX = "format:"
 _FORMAT_TAG_GROUPS = (
     ("text", ("text", "at", "reply")),
@@ -388,6 +444,7 @@ _FORMAT_TAG_GROUPS = (
     ("file", ("file",)),
     ("forward", ("forward",)),
     ("sticker", ("sticker",)),
+    ("sticker_plus", ("sticker_plus",)),
 )
 # 旧 8 块的 media / misc 在 12 块版本里各拆成哪几块；只给布局迁移用。
 _FORMAT_LEGACY_SPLIT = {
@@ -399,6 +456,11 @@ _FORMAT_INTRO_MARK = "其中可以有多个<msg>"
 _FORMAT_MSGID_MARK = "message_id参数"
 _FORMAT_EXAMPLE_MARK = "发送单条消息示例"
 _FORMAT_INPUT_MARK = "你收到的用户消息部分解释如下"
+_FORMAT_EN_MARKS = ("You may output multiple `<msg>` tags", "Do not add `message_id`",
+                    "Examples:", "User message annotations:")
+_FORMAT_TAG_RE = re.compile(r"^<([a-z][a-z0-9_-]*)(?:[\s>/])", re.IGNORECASE)
+_FORMAT_TAG_TO_PART = {tag: part for part, tags in _FORMAT_TAG_GROUPS for tag in tags}
+_FORMAT_OPTIONAL_TAGS = frozenset(tag for tag, part in _FORMAT_TAG_TO_PART.items() if part != "text")
 
 
 def format_part_suffix(key):
@@ -407,55 +469,137 @@ def format_part_suffix(key):
     if not raw.startswith(FORMAT_PART_PREFIX):
         return ""
     suffix = raw[len(FORMAT_PART_PREFIX):]
-    return suffix if suffix in FORMAT_PART_LABELS else ""
+    return suffix if suffix in FORMAT_PART_LABELS or PLUGIN_SUFFIX.fullmatch(suffix) else ""
+
+
+def _plugin_format_key(key):
+    suffix = format_part_suffix(key)
+    return FORMAT_PART_PREFIX + suffix if suffix == "sticker_plus" or PLUGIN_SUFFIX.fullmatch(suffix) else ""
+
+
+def _disabled_format_tags(layout, providers=()):
+    """None means the user has not chosen a split native format."""
+    refs = [m for m in layout.get("modules", ())
+            if m.get("type") == "framework" and str(m.get("key", "")).startswith(FORMAT_PART_PREFIX)]
+    if not refs:
+        return None
+    enabled = {format_part_suffix(m["key"]) for m in refs
+               if m.get("enabled") and m["key"].split("#")[0] not in providers}
+    return frozenset(tag for tag in _FORMAT_OPTIONAL_TAGS if _FORMAT_TAG_TO_PART[tag] not in enabled)
+
+
+_FORMAT_XML_TAG_RE = re.compile(r"</?([a-z][a-z0-9_-]*)(?=[\s>/])", re.IGNORECASE)
+_FORMAT_EXAMPLE_MSG_RE = re.compile(r"^[ \t]*<msg(?:[ \t]+[^>\n]*)?>.*?</msg>[ \t]*(?=\n|$)",
+                                    re.IGNORECASE | re.MULTILINE | re.DOTALL)
+
+
+def _filter_format_examples(text, unavailable):
+    """Filter the host's examples, not the user's custom prompt or input guide."""
+    def has_unavailable(value):
+        return any(tag.lower() in unavailable for tag in _FORMAT_XML_TAG_RE.findall(value))
+
+    if not has_unavailable(text):
+        return text
+    kept = []
+    for paragraph in re.split(r"\n[ \t]*\n", text):
+        if not has_unavailable(paragraph):
+            kept.append(paragraph)
+            continue
+        if _FORMAT_EXAMPLE_MSG_RE.search(paragraph):
+            paragraph = _FORMAT_EXAMPLE_MSG_RE.sub(
+                lambda match: "" if has_unavailable(match[0]) else match[0], paragraph)
+            if not _FORMAT_EXAMPLE_MSG_RE.search(paragraph):
+                # The caption and its only message belong to the same example.
+                continue
+        lines = []
+        for line in paragraph.splitlines():
+            if not has_unavailable(line):
+                lines.append(line)
+            elif line.startswith("Never use bare text, nested tags such as "):
+                # The English template has all three warnings on this one line.
+                lines.append("Never use bare text, nested tags, or unwrapped text.")
+        if lines:
+            kept.append("\n".join(lines).strip("\n"))
+    return "\n\n".join(kept)
+
+
+def _filter_format_rules(text, disabled):
+    """A managed tag can also be advertised as a root tag in the rules."""
+    if not disabled:
+        return text
+    out, skip = [], False
+    for line in text.splitlines():
+        tag = _FORMAT_TAG_RE.match(line.lstrip())
+        if tag:
+            skip = tag[1].lower() in disabled
+        elif not line.strip():
+            skip = False
+        if not skip:
+            out.append(line)
+    # The host adds a heading before the optional root list only.
+    head = ROOT_TAG_HEAD.rstrip("\n")
+    return "\n".join(line for i, line in enumerate(out)
+                     if line != head or (i + 1 < len(out) and out[i + 1].strip()))
+
+
+def _select_format_parts(parts, disabled, *, live=False):
+    parts = dict(parts)
+    if not parts or disabled is None:
+        return parts
+    rules = _filter_format_rules(parts.get("rules", ""), disabled)
+    if "rules" in parts:
+        parts["rules"] = rules
+    unavailable = disabled
+    if live:
+        # Enabled cards still cannot promise tags the current adapter omitted.
+        supported = {tag[1].lower() for key, text in parts.items()
+                     if key not in ("struct", "examples", "input")
+                     for line in text.splitlines() if (tag := _FORMAT_TAG_RE.match(line.lstrip()))}
+        unavailable = disabled | (_FORMAT_OPTIONAL_TAGS - supported)
+    if "examples" in parts:
+        parts["examples"] = _filter_format_examples(parts["examples"], unavailable)
+    return parts
 
 
 @lru_cache(maxsize=8)
-def _format_split_parts(text, allow_missing=False):
+def _format_split_parts(text, allow_missing=False, *, detach_from=frozenset(), registered=False):
     """把输出格式整段切成 12 块，返回 (parts, missing)。
 
     parts 是 ((后缀, 正文), ...)；切不准就回空元组，missing 说明是哪一块出了问题。
-    只按整行切，拼回去必须跟原文逐行一致——差一行就说明切点不对，
-    这时候整段保持原样，不拿半截提示词去冒险。
+    Each nonblank source line appears once with its original multiplicity.
+    Layout order need not match the order of adapter tag registration.
     """
     body = str(text or "").rstrip()
     if not body.strip():
         return (), ("正文为空",)
-    lines = body.split("\n")
-    i_intro = next((i for i, s in enumerate(lines) if _FORMAT_INTRO_MARK in s), -1)
-    i_msgid = next((i for i, s in enumerate(lines) if i > i_intro >= 0 and _FORMAT_MSGID_MARK in s), -1)
-    i_example = next((i for i, s in enumerate(lines) if i > i_msgid >= 0 and _FORMAT_EXAMPLE_MARK in s), -1)
-    i_input = next((i for i, s in enumerate(lines) if i > i_example >= 0 and _FORMAT_INPUT_MARK in s), -1)
-    if min(i_intro, i_msgid, i_example, i_input) < 0:
-        missing = []
-        if i_intro < 0:
-            missing.append("结构说明")
-        if i_msgid < 0:
-            missing.append("message_id 说明")
-        if i_example < 0:
-            missing.append("发送示例")
-        if i_input < 0:
-            missing.append("输入消息解析")
-        return (), tuple(missing)
-    groups = {name: [] for name in FORMAT_PART_ORDER}
+    lines = body.splitlines()
+    marks = (_FORMAT_INTRO_MARK, _FORMAT_MSGID_MARK, _FORMAT_EXAMPLE_MARK, _FORMAT_INPUT_MARK)
+    if any(_FORMAT_EN_MARKS[0] in s for s in lines):
+        marks = _FORMAT_EN_MARKS
+    boundaries = [next((i for i, line in enumerate(lines) if mark in line), -1) for mark in marks]
+    if min(boundaries) < 0:
+        labels = ("结构说明", "message_id 说明", "发送示例", "输入消息解析")
+        return (), tuple(label for i, label in zip(boundaries, labels) if i < 0)
+    if not all(a < b for a, b in zip(boundaries, boundaries[1:])):
+        return (), ("模板分段顺序无法识别",)
+    i_intro, i_msgid, i_example, i_input = boundaries
+    groups = {name: [] for name in FORMAT_PART_LABELS}
     groups["struct"] = lines[:i_intro]
     groups["text"].append(lines[i_intro])
-    by_tag = {}
-    for name, tags in _FORMAT_TAG_GROUPS:
-        for tag in tags:
-            by_tag[tag] = name
     last = "text"
     for line in lines[i_intro + 1:i_msgid]:
         if not line.strip():
             groups[last].append(line)
             continue
-        tag = line[1:].split(">")[0].strip().split()[0] if line.startswith("<") else ""
-        name = by_tag.get(tag)
-        if not name:
-            # 认不出的行（字典 / 说明的续行，或以后新增的标签）归上一组，一行都不丢；
-            # 末尾还有整段逐行比对，真切错了会整段返回空元组。
-            groups[last].append(line)
-            continue
+        tag = _FORMAT_TAG_RE.match(line.lstrip())
+        name = _FORMAT_TAG_TO_PART.get(tag[1].lower()) if tag else None
+        # Verified plugin descriptions were already detached from the TagSet.
+        # A leftover same-name tag is not owned by the legacy Sticker Plus card.
+        if registered and name == "sticker_plus":
+            name = "text"
+        # Preserve the original grouping unless a known-disabled card would
+        # otherwise hide a separate, unrecognised adapter tag with it.
+        name = name or ("text" if tag and (last in detach_from or last == "sticker_plus") else last)
         groups[name].append(line)
         last = name
     groups["rules"] = lines[i_msgid:i_example]
@@ -463,19 +607,21 @@ def _format_split_parts(text, allow_missing=False):
     groups["input"] = lines[i_input:]
     parts = []
     missing = []
-    for name in FORMAT_PART_ORDER:
-        part = "\n".join(groups[name]).strip("\n")
+    for name, lines_in_part in groups.items():
+        part = "\n".join(lines_in_part).strip("\n")
         if not part.strip():
-            missing.append(FORMAT_PART_LABELS.get(name, name))
+            if name in FORMAT_PART_ORDER:
+                missing.append(FORMAT_PART_LABELS[name])
             continue
         parts.append((name, part))
     def _nonblank(value):
-        return [s for s in value.split("\n") if s.strip()]
-    if _nonblank("\n\n".join(part for _name, part in parts)) != _nonblank(body):
+        return Counter(s for s in value.split("\n") if s.strip())
+    if _nonblank("\n\n".join(part for _name, part in parts)) != _nonblank("\n".join(lines)):
         return (), ("切分结果与原文对不上",)
-    if missing and not allow_missing:
-        # 缺一块就整段不拆：只把有问题的块名报出去，调用方据此提示用户。
-        return (), tuple(missing)
+    # Only optional adapter tags may be absent; the structural blocks must be present.
+    required = {FORMAT_PART_LABELS[name] for name in ("struct", "text", "rules", "examples", "input")}
+    if missing and (not allow_missing or required.intersection(missing)):
+        return (), tuple(missing if not allow_missing else (m for m in missing if m in required))
     # 运行时（真实请求 / 预览）允许缺块：平台只支持部分标签时，缺的块本来就不该出现。
     return tuple(parts), ()
 
@@ -489,29 +635,31 @@ def format_split_report(text):
     return _format_split_parts(text)
 
 
-FORMAT_CHECK_VERSION = 2
+FORMAT_CHECK_VERSION = 5
 
 # 用户 m13081：新建 / 旧布局拆分时，语音、emoji、转发默认关闭；用户手动开过的不覆盖。
 FORMAT_PART_DEFAULT_OFF = frozenset(("voice", "emoji", "forward"))
 
 
-def format_check_report(text, fingerprint_text=None):
-    """用户 m08971：框架换了输出格式模板时跑一次自检，返回可落盘的结果。
-
-    指纹按原始模板算，跟模板里填了什么无关；切块用渲染后的正文，
-    原始模板里的 {{ message_types }} 展开后才能看到 12 块。
-    """
+def format_check_report(text, fingerprint_text=None, *, capabilities_known=True):
+    """Check template structure independently of optional adapter tags."""
     body = str(text or "")
     finger = str(fingerprint_text if fingerprint_text is not None else body)
-    parts, missing = format_split_report(body)
+    parts, missing = _format_split_parts(body, allow_missing=True)
+    total = len(FORMAT_PART_ORDER) + int("sticker_plus" in dict(parts))
+    status = ("invalid" if not parts or missing else "pending" if not capabilities_known
+              else "ready" if len(parts) == total else "partial")
     return {
         "version": FORMAT_CHECK_VERSION,
         "fingerprint": hashlib.sha1(finger.encode("utf-8")).hexdigest(),
+        "rendered_fingerprint": hashlib.sha1(body.encode("utf-8")).hexdigest(),
+        "capabilities_known": bool(capabilities_known),
         "checked_at": time.time(),
-        "ok": bool(parts) and not missing,
+        "status": status,
+        "ok": None if status == "pending" else status != "invalid",
         "missing": list(missing),
         "parts": len(parts),
-        "total": len(FORMAT_PART_ORDER),
+        "total": total,
         "chars": len(body),
     }
 
@@ -532,7 +680,7 @@ def type_label(typ, key=""):
             # 用户 m15486（G50）：输入说明不再挂「输出格式 · 」前缀，直接叫「输入消息解析」。
             if suffix == "input":
                 return FORMAT_PART_LABELS[suffix]
-            return "输出格式 · " + FORMAT_PART_LABELS[suffix]
+            return "输出格式 · " + FORMAT_PART_LABELS.get(suffix, "插件标签")
         if k.startswith(FORMAT_PART_PREFIX):
             return LABELS.get("format", "输出格式")
         return LABELS.get(k, k or "框架原段")
@@ -594,11 +742,13 @@ def normalize_layout(raw, kind):
     if not isinstance(text, str) or len(text) > 200000 or not isinstance(modules, list) or len(modules) > 80:
         raise ValueError("提示词最多 80 块，单段文本最多 20 万字符")
     clean, ids = [], set()
+    format_keys = set()
     for i, m in enumerate(modules):
         if not isinstance(m, dict) or m.get("type") not in TYPES:
             raise ValueError("模块类型不合法")
         typ = m["type"]
-        if (kind == "decision" and typ == "framework") or (kind == "reply" and typ in ("decision_prompt", "decision_format")):
+        if ((kind == "decision" and typ == "framework" and not _plugin_format_key(m.get("key")))
+                or (kind == "reply" and typ in ("decision_prompt", "decision_format"))):
             raise ValueError("模块不适用于这一类提示词")
         # 用户 m06706：JEV 页没有框架原段、不发原生工具、也不吐文本，这几类块一律不收。
         if kind == "jev" and typ in ("framework", "tools", "decision_prompt", "decision_format"):
@@ -636,14 +786,45 @@ def normalize_layout(raw, kind):
             continue
         # 只有自写文本存正文；引用型只记「引用到哪」，所以保存不可能覆盖默认模板（用户图2）。
         key = raw_key[:120] if typ in ("framework", "persona", "custom", "module", "plugin_seg") else ""
+        reference = _plugin_format_key(key) if typ == "framework" else ""
+        if reference:
+            if reference in format_keys:
+                continue
+            key = reference
+            format_keys.add(key)
         body = body if typ in BODY_TYPES else ""
+        if typ in ("module", "plugin_seg", "framework") and key in RETIRED_SYSTEM_MODULES:
+            continue
+        if kind == "decision" and typ == "text" and (mid == "decision-format" or m["type"] == "decision_format"):
+            # Upgrade only the exact stock output slot; preserve copied or edited custom text.
+            from .decision_phase import DEFAULT_DECISION_FORMAT, PREVIOUS_DECISION_FORMAT
+            if body == PREVIOUS_DECISION_FORMAT:
+                body = DEFAULT_DECISION_FORMAT
+        if kind == "decision" and typ == "text" and mid.startswith("decision-skel-"):
+            from .decision_phase import migrate_decision_rule_module
+            body = migrate_decision_rule_module(mid, body)
+        elif kind == "jev" and typ == "text" and mid.startswith("jev-skel-"):
+            from .jev_phase import migrate_jev_rule_module
+            body = migrate_jev_rule_module(mid, body)
+        if typ == "dynamic":
+            if kind == "decision":
+                from .decision_phase import (PRE_R106_FORMAT_HARD, LEGACY_DECISION_FORMAT_HARD,
+                                             PREVIOUS_DECISION_FORMAT_HARD,
+                                             PREVIOUS_DECISION_FORMAT_HARD_WITH_EXAMPLE)
+                if body in (LEGACY_DECISION_FORMAT_HARD, PREVIOUS_DECISION_FORMAT_HARD,
+                            PREVIOUS_DECISION_FORMAT_HARD_WITH_EXAMPLE):
+                    body = PRE_R106_FORMAT_HARD
+            # The settings editor can save this exact stock text without its final newline.
+            elif kind == "reply" and body in (LEGACY_REPLY_FORMAT_HARD,
+                                              LEGACY_REPLY_FORMAT_HARD.removesuffix("\n")):
+                body = DYNAMIC_TEMPLATE_DEFAULT
         if typ in READONLY_TYPES:
             key, body = "", ""
         # 名字跟着模板走（用户图1/图3）；只有自写文本的名字是玩家自己起的，保留下来
         # （用户 m02159 图2 拆出来的「什么时候接 / 什么时候别接 / 节奏与分寸」就靠这个）。
         raw_label = str(m.get("label") or "").strip()
         label = raw_label[:120] if (typ in ("text", "dynamic", "module") and raw_label) else type_label(typ, key)
-        enabled = m.get("enabled", True)
+        enabled = m.get("enabled", not (kind == "decision" and reference))
         # v4.84（用户 m09179 第 2 条）：以前决策 / JEV 页的人格段没选文件就强制停用，
         # 界面上表现成「一打勾就被取消」。现在允许单纯打勾——没选文件时这一段是空的，
         # 等于什么都没注入（v4.89 用户 m14715 第 1 条：旧 decision_persona 已删除）。
@@ -659,24 +840,66 @@ def normalize_layout(raw, kind):
             bcontent = raw_backup.get("content")
             if isinstance(bcontent, str) and 0 < len(bcontent) <= 200000:
                 backup = {"label": str(raw_backup.get("label") or "")[:120], "content": bcontent}
-        clean.append(module(mid, typ, label, key, body, enabled, loc, backup))
+        row = module(mid, typ, label, key, body, enabled, loc, backup)
+        if kind in ("reply", "decision") and typ == "module" and key == PRESET_LIST_MODULE:
+            excluded = excluded_preset_ids(m.get("excluded_presets"))
+            if excluded:
+                row["excluded_presets"] = excluded
+        clean.append(row)
     # 用户 m25796：保存 / 读取时不再按类型强制归位——记忆段、时间段、插件段的位置由提示词页
     # 自己决定，一保存就复原等于白挪。默认顺序仍由 default_layout 给。
     out = {"version": 1, "mode": raw.get("mode", "modules"), "text": text, "modules": clean}
+    managed_ids = _managed_additions({"modules": clean, "managed_additions": raw.get("managed_additions")}, kind)
+    if managed_ids:
+        out["managed_additions"] = sorted(managed_ids)
+    # An upgraded layout may intentionally omit the card after deletion or conversion.
+    if kind == "reply" and (raw.get("sticker_plus_managed") is True or any(
+            m["type"] == "framework" and format_part_suffix(m["key"]) == "sticker_plus" for m in clean)):
+        out["sticker_plus_managed"] = True
+    if kind in ("reply", "decision"):
+        managed = raw.get("plugin_formats_managed")
+        keys = {_plugin_format_key(k) for k in managed if isinstance(k, str)} if isinstance(managed, list) else set()
+        keys.update(_plugin_format_key(m["key"]) for m in clean if m["type"] == "framework")
+        keys.discard("")
+        if kind == "reply":
+            keys.discard("format:sticker_plus")  # Reply keeps its existing migration flag and backups.
+        if keys:
+            out["plugin_formats_managed"] = sorted(keys)
     if len(json.dumps(out, ensure_ascii=False)) > 500000:
         raise ValueError("提示词文档总长超过 50 万字符")
     return out
 
 
 class PromptLayouts:
-    def __init__(self, plugin, data_dir):
+    @classmethod
+    def install_generation(cls, data_dir):
+        """旧版即使没存布局也有会话登记。只给首次安装写一次标记，旧目录不回填。"""
+        folder = Path(data_dir)
+        path = folder / "prompt_origin.json"
+        try:
+            if path.exists():
+                value = cls._load(path, {}).get("generation")
+                if type(value) is int and value >= 0:
+                    return value
+                raise ValueError("安装代次无效")
+            if (folder / "sessions_seen.json").exists() or (folder / "prompt_layouts.json").exists():
+                return 0
+            if any(folder.glob("prompt_*.json")):
+                return 0
+            cls._write(path, {"generation": PROMPT_GENERATION})
+            return PROMPT_GENERATION
+        except (OSError, ValueError):
+            logger.warning("[multi-decision] 无法确认提示词首装状态，保留旧版默认行为：%s", path, exc_info=True)
+            return 0
+
+    def __init__(self, plugin, data_dir, *, generation=None):
+        self._generation = self.install_generation(data_dir) if generation is None else generation
         self.plugin = plugin
         self.path = Path(data_dir) / "prompt_layouts.json"
         self.source_path = Path(data_dir) / "prompt_sources.json"
         self._data = self._load(self.path, {"version": 1, "layouts": {}})
         self._sources = self._load(self.source_path, {})
         self._snapshot_checked = set()
-        self._native_pending = {}
         self._applied = {}
         # 用户 m09699：插件注入段的判据 / 发现 / 建卡 / 取正文 / 收集原始对象都搬进
         # state/plugin_seg_cards.py，这里只留一个引用；布局装配的分支仍在下面。
@@ -685,6 +908,10 @@ class PromptLayouts:
         self._applied_user = {}
         # 用户 m10789：装配用的原段一律「此刻现造」，这一格放本次现取的结果（按 sid）。
         self._live = {}
+        self._format_tags_by_sid = {}
+        self._format_observed = {}
+        self._visible_format_slots = {}
+        self._format_checks_by_sid = {}
         # 用户 m23323：人格正文在这一轮装配前 await 预取的那一份（同步装配时兜底用）。
         self._personas_pre = {}
         self._official = self._load(Path(__file__).with_name("kira_default_templates.json"), {})
@@ -699,6 +926,9 @@ class PromptLayouts:
         # 用户 m02159 图3：「工具说明」段里的勾选单独存一份，勾了才注入、才允许模型调用。
         self.tools_path = Path(data_dir) / "prompt_tools.json"
         self._tools = self._load(self.tools_path, {"version": 1, "names": []})
+        # 用户 m11792：子代理清单的勾选单独存一份（按预设 ID 记排除），不动用户的布局文件。
+        self.subagents_path = Path(data_dir) / "prompt_subagents.json"
+        self._subagents = self._load(self.subagents_path, {"version": 1, "excluded": []})
         # 用户 m2618 第 3 条：标签清单落一份盘——插件一重载 _TAG_FILL 就是空的，
         # 预览会退回那句「由框架自动填写」，看着像没做。
         self.tag_fill_path = Path(data_dir) / "prompt_tag_fill.json"
@@ -822,6 +1052,13 @@ class PromptLayouts:
             return None
         return [str(x) for x in got if str(x).strip()]
 
+    def reply_locked_tools(self):
+        """上次页面渲染时仍被子代理锁住的工具名；缺字段返回 None（老文件按未记录处理）。"""
+        got = (self._tools or {}).get("reply_locked")
+        if not isinstance(got, list):
+            return None
+        return [str(x) for x in got if str(x).strip()]
+
     @staticmethod
     def _clean_tool_names(names, cap):
         clean = []
@@ -831,9 +1068,23 @@ class PromptLayouts:
                 clean.append(name)
         return clean[:cap]
 
-    def _save_tools(self, names, reply_names, reply_known=None):
-        """v3 起一个文件装三份：names 管决策链，reply_names 管回复链，reply_known 记回复链见过的工具。"""
-        new = {"version": 3, "names": names}
+    def _write_selection(self, path, new, *, migrating=False):
+        """Do not migrate on reads. Keep the exact old bytes before the first split write."""
+        try:
+            if migrating and path.is_file():
+                backup = path.with_name(path.name + ".before-split-" + str(time.time_ns()) + ".bak")
+                with backup.open("xb") as out:
+                    out.write(path.read_bytes())
+            self._write(path, new)
+        except OSError:
+            logger.warning("[multi-decision] 勾选保存失败，保留原文件：%s", path, exc_info=True)
+            raise
+
+    def _save_tools(self, names, reply_names, reply_known=None, reply_locked=None,
+                    native_off=None, *, kind="decision"):
+        """Ordinary tools and explicit native switches belong to their own page."""
+        new = dict(self._tools or {}, names=names)
+        new["version"] = max(3, new.get("version", 1))
         if reply_names is not None:
             new["reply_names"] = reply_names
             known = reply_known
@@ -841,24 +1092,71 @@ class PromptLayouts:
                 known = self.reply_known_tools()
             if known is not None:
                 new["reply_known"] = known
-        self._write(self.tools_path, new)
+            locked = reply_locked
+            if locked is None:
+                locked = self.reply_locked_tools()
+            if locked is not None:
+                new["reply_locked"] = locked
+        split = native_off is not None and "reply_native_off" not in new
+        if native_off is not None:
+            # Old files stored both pages in decision_native_off. Snapshot it BEFORE changing either side.
+            if split:
+                new["reply_native_off"] = self.native_off("reply")
+            new[kind + "_native_off"] = self._clean_tool_names(
+                [n for n in native_off if n in NATIVE_TOOL_NAMES], 8)
+            new["version"] = 4
+        self._write_selection(self.tools_path, new, migrating=split)
         self._tools = new
 
-    def set_tools(self, names):
-        clean = self._clean_tool_names(names, 50)
-        self._save_tools(clean, self.reply_selected_tools())
+    def _save_reply_locked(self, locked):
+        """只更新锁定记录，保留名单和见过表（重新勾上子代理时用）。"""
+        doc = dict(self._tools or {})
+        doc.setdefault("version", 3)
+        doc.setdefault("names", [])
+        doc["reply_locked"] = sorted(set(locked))
+        self._write(self.tools_path, doc)
+        self._tools = doc
+
+    def subagent_excluded(self, kind):
+        """An explicit empty list is a choice, not a reason to fall back to the legacy list."""
+        if kind not in ("reply", "decision"):
+            raise ValueError("请选择决策或回复页")
+        raw = self._subagents.get(kind, self._subagents.get("excluded", []))
+        return list(dict.fromkeys(x for x in (raw or ()) if isinstance(x, str) and x))
+
+    def set_subagent_excluded(self, kind, ids):
+        if kind not in ("reply", "decision"):
+            raise ValueError("子代理清单已分开，请刷新页面后再保存")
+        if not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
+            raise ValueError("无效的子代理名单")
+        clean = list(dict.fromkeys(x for x in ids if x))
+        new = dict(self._subagents)
+        for side in ("decision", "reply"):
+            new[side] = self.subagent_excluded(side)
+        new.pop("excluded", None)
+        new.update(version=2)
+        new[kind] = clean
+        self._write_selection(self.subagents_path, new, migrating="excluded" in self._subagents)
+        self._subagents = new
         return clean
 
-    def set_reply_tools(self, names):
+    def set_tools(self, names, native_off=None):
+        clean = self._clean_tool_names(names, 50)
+        self._save_tools(clean, self.reply_selected_tools(), native_off=native_off)
+        return clean
+
+    def set_reply_tools(self, names, *, available=(), native_off=None):
         clean = self._clean_tool_names(names, 80)
         # known 要把「以前勾过的」也算进去：v2 老文件没有 known，用户取消一个工具时
         # 若只记当前勾着的，那个被取消的下一轮就会被当成新工具自动加回来。
         known = self._clean_tool_names(
-            list(self.reply_known_tools() or []) + list(self.reply_selected_tools() or []) + clean, 80)
-        self._save_tools(list(self.selected_tools() or []), clean, known)
+            list(self.reply_known_tools() or []) + list(self.reply_selected_tools() or []) + clean
+            + self._clean_tool_names(available, 80), 80)
+        self._save_tools(list(self.selected_tools() or []), clean, known,
+                         native_off=native_off, kind="reply")
         return clean
 
-    def reply_tools_for(self, available=None):
+    def reply_tools_for(self, available=None, *, remember=True):
         """回复链真正要挂的工具名；None＝还没初始化（保持框架全量，不过滤）。
 
         用户 m11533 定的口径：回复链新工具自动勾上，决策链要手动勾。
@@ -871,7 +1169,7 @@ class PromptLayouts:
         if got is None:
             if not avail:
                 return None
-            return self.set_reply_tools(avail)
+            return self.set_reply_tools(avail) if remember else avail
         if not avail:
             return got
         known = self.reply_known_tools()
@@ -884,9 +1182,57 @@ class PromptLayouts:
             return got
         merged = self._clean_tool_names(list(got) + fresh, 80)
         known = self._clean_tool_names(list(known) + fresh, 80)
+        if not remember:
+            return merged
         self._save_tools(list(self.selected_tools() or []), merged, known)
         logger.info("[multi-decision] 回复工具清单自动补上 %d 个新工具：%s",
                     len(fresh), ",".join(fresh))
+        return merged
+
+    def reply_tools_after_unlock(self, available=None, now_locked=(), host_locked=(), *,
+                                 remember=False, persist_new=False):
+        """回复链勾选，外加一次性的“解锁即自动勾上”。
+
+        名字上一次还被锁住、这一次不再锁，就补进勾选（用户之后手动取消不会被反复加回）；
+        重新勾上子代理时把锁定状态记下来，下一轮请求会把工具从主模型移除。
+        persist_new 只为真实请求路径打开：把自动补勾的新工具写回名单，页面预览保持只读。
+        """
+        avail = self._clean_tool_names(available, 80)
+        before_picked = self.reply_selected_tools()
+        before_known = self.reply_known_tools()
+        picked = self.reply_tools_for(avail, remember=False)
+        now = set(now_locked or ())
+        prev = self.reply_locked_tools()
+        if prev is None:
+            # 老文件没有这份记录：按宿主当前排除表还原上一次的锁定状态，
+            # 只在内存里用，首次打开页面不落盘（保持“没勾过就是空”的旧行为）。
+            prev = [n for n in avail if n in set(host_locked or ())]
+        prev_set = set(prev)
+        unlocked = [n for n in avail if n in prev_set and n not in now]
+        merged = picked
+        if unlocked and picked is not None:
+            merged = self._clean_tool_names(list(picked) + unlocked, 80)
+        if remember:
+            changed_selection = (persist_new and merged is not None
+                                 and before_picked is not None
+                                 and list(merged) != list(before_picked))
+            if changed_selection or prev_set != now:
+                if merged is not None:
+                    known = self._clean_tool_names(
+                        list(before_known or ()) + list(picked or ()) + avail + unlocked, 80)
+                    self._save_tools(list(self.selected_tools() or []), merged,
+                                     known, reply_locked=sorted(now))
+                    fresh = [n for n in avail
+                             if before_picked is not None
+                             and (before_known is None or n not in before_known)]
+                    if fresh:
+                        logger.info("[multi-decision] 回复工具清单自动补上 %d 个新工具：%s",
+                                    len(fresh), ",".join(fresh))
+                    if unlocked:
+                        logger.info("[multi-decision] 子代理解锁后回复工具自动补上：%s",
+                                    ",".join(unlocked))
+                else:
+                    self._save_reply_locked(now)
         return merged
 
     @staticmethod
@@ -1109,14 +1455,15 @@ class PromptLayouts:
         out["modules"] = kept
         return out
 
-    def _prepared(self, kind, doc):
+    def _prepared(self, kind, doc, sid="", *, sample=False, format_template=None):
         """读布局时统一兜底：缺人格补人格、缺格式强化补格式强化、缺角色设定补角色设定。"""
         return self._relabel(self._ensure_final_hint(kind, self._ensure_modules(kind, self._ensure_plugin_seg_cards(
             kind, self._ensure_memory_segment(
                 kind, self._ensure_plugin_segments(
                     kind, self._ensure_decision_role(
                         kind, self._ensure_decision_format(kind, self._ensure_persona(
-                            kind, self._ensure_format_parts(kind, self._drop_jev_dynamic(kind, doc)))))))))))
+                            kind, self._ensure_format_parts(kind, self._drop_jev_dynamic(kind, doc), sid,
+                                                            sample=sample, format_template=format_template))))))))))
 
     def _ensure_final_hint(self, kind, doc):
         """用户 m8xxx：老布局没有「最后一轮提醒」就自动补一块，位置在动态段后面、记忆段前面。"""
@@ -1222,10 +1569,18 @@ class PromptLayouts:
         if reg is None:
             return doc
         try:
-            wanted = [n for n in reg.blocks() if n]
+            wanted = [n for n in reg.blocks() if n and reg.supports(n, kind)]
+            # 用户 m24483：JEV 输出只允许一个 JSON，摘要任务不能进 JEV 布局。
+            wanted = [n for n in wanted if not (n == "summary_task" and kind not in ("decision", "reply"))]
+            systems = {n for n in reg.names() if reg.location(n) == "system"}
         except Exception:
             logger.exception("[multi-decision] 取提示词模块清单失败，布局按原样")
             return doc
+        if systems:
+            mods = self._prepare_system_modules(kind, mods, reg, wanted, systems)
+            if mods != doc["modules"]:
+                doc = dict(doc, modules=mods)
+        wanted = [n for n in wanted if n not in systems]
         if not wanted:
             return doc
         have = {str(m.get("key") or "") for m in mods
@@ -1246,10 +1601,60 @@ class PromptLayouts:
         rest = list(mods)
         at = len(rest)
         for i, m in enumerate(rest):
-            if str((m or {}).get("type") or "") in ("dynamic", "module"):
+            typ = (m or {}).get("type")
+            if typ == "dynamic" or (typ == "module" and (m or {}).get("location") != "system"):
                 at = i + 1
         out["modules"] = rest[:at] + added + rest[at:]
         return out
+
+    @staticmethod
+    def _prepare_system_modules(kind, modules, reg, wanted, systems):
+        """Expose registered system blocks in the editor, without saving a migrated layout."""
+        explicit = {m["key"] for m in modules if m.get("type") == "module" and m.get("key") in systems}
+        seen, clean, moved = set(), [], []
+        boundary = next((i for i, m in enumerate(modules) if m.get("type") == "realtime_marker"), len(modules))
+        used = {m["id"] for m in modules}
+        for i, m in enumerate(modules):
+            key, typ = m.get("key"), m.get("type")
+            if typ in ("module", "plugin_seg", "framework") and key in RETIRED_SYSTEM_MODULES:
+                continue
+            native_ref = typ == "framework" and key == PRESET_LIST_MODULE
+            if key not in systems or (typ not in ("module", "plugin_seg") and not native_ref):
+                clean.append(m)
+                continue
+            # 用户 m9770：决策页没有这份清单的内容，但这一块是用户布局里的条目，保留并在下面归位，不擅自删。
+            unsupported = (not reg.supports(key, kind)) and key != PRESET_LIST_MODULE
+            if ((typ != "module" and (key in explicit or m.get("location") == "user"))
+                    or key in seen or unsupported):
+                continue
+            seen.add(key)
+            block = module(m["id"], "module", reg.label(key), key,
+                           enabled=m["enabled"], location="system")
+            if key == PRESET_LIST_MODULE and m.get("excluded_presets"):
+                block["excluded_presets"] = m["excluded_presets"]
+            (clean if i < boundary else moved).append(block)
+        for key in wanted:
+            if key not in systems or key in seen:
+                continue
+            mid, n = "module-" + key, 2
+            while mid in used:
+                mid = "module-%s-%d" % (key, n)
+                n += 1
+            used.add(mid)
+            moved.append(module(mid, "module", reg.label(key), key, location="system"))
+        at = next((i for i, m in enumerate(clean) if m.get("type") == "realtime_marker"), len(clean))
+        if at == len(clean):
+            at = next((i for i, m in enumerate(clean) if m.get("type") in ("dynamic", "plugin_memory_ctx", "final_hint")
+                       or (m.get("type") == "module" and m.get("location") != "system")), at)
+        # 用户 m9770：子代理清单固定在工具清单下面——新补的和旧布局里已有的都归位。
+        new_catalog = next((m for m in moved if m["key"] == PRESET_LIST_MODULE), None)
+        if new_catalog is not None:
+            tools = next((i for i, m in enumerate(clean[:at]) if m["type"] == "tools"), None)
+            if tools is not None:
+                clean.insert(tools + 1, new_catalog)
+                moved.remove(new_catalog)
+                at += 1
+        return clean[:at] + moved + clean[at:]
 
     def _relabel(self, doc):
         """用户 m01209 图1：模块名一直跟着所选模板名走，不让名字和内容对不上。"""
@@ -1311,153 +1716,210 @@ class PromptLayouts:
                     kw.pop(k, None)
 
     @staticmethod
-    def _remember_tag_fill(request):
-        """记下真实请求里框架填给 format 段的标签清单，预览时直接用真的。"""
-        for p in getattr(request, "system_prompt", None) or []:
-            if str(getattr(p, "name", "") or "") != "format":
-                continue
-            kw = getattr(p, "kwargs", None)
-            if isinstance(kw, dict):
-                mt = kw.get("message_types")
-                if isinstance(mt, str) and mt.strip():
-                    _TAG_FILL["message_types"] = mt
-                rt = kw.get("root_tags")
-                if isinstance(rt, str):
-                    _TAG_FILL["root_tags"] = rt
-            return
-
-    def remember_tag_set(self, tag_set):
-        """用户 m00998 第 3 条：预览里要填出真标签清单。
-
-        框架在 assemble 阶段才把 message_types / root_tags 写进 format 段的 kwargs，
-        那时插件已经装配完，抄不到；这里趁 ON_LLM_REQUEST 钩子里 tag_set 已经含内置标签，
-        直接问它要一份，存给设置页预览用。
-        """
-        try:
-            mt = tag_set.to_prompt()
-        except Exception:
-            mt = ""
-        try:
-            rt = tag_set.to_root_prompt()
-        except Exception:
-            rt = ""
-        changed = False
-        sticker_list = _sticker_list_from_tag_set(tag_set)
-        if _TAG_FILL.get("sticker_list") != sticker_list:
-            _TAG_FILL["sticker_list"] = sticker_list
-            changed = True
-        if isinstance(mt, str) and mt.strip() and _TAG_FILL.get("message_types") != mt:
-            _TAG_FILL["message_types"] = mt
-            changed = True
-        if isinstance(rt, str):
-            value = (ROOT_TAG_HEAD + rt) if rt.strip() else ""
-            if _TAG_FILL.get("root_tags") != value:
-                _TAG_FILL["root_tags"] = value
-                changed = True
-        if changed:
-            try:
-                self._write(self.tag_fill_path, {"version": 1,
-                                                 "message_types": _TAG_FILL.get("message_types", ""),
-                                                 "root_tags": _TAG_FILL.get("root_tags", ""),
-                                                 "sticker_list": _TAG_FILL.get("sticker_list", "")})
-            except Exception:
-                logger.debug("[multi-decision] 标签清单落盘失败（已吞掉）", exc_info=True)
+    def _format_needs_tags(raw):
+        return bool(re.search(r"\{\{\s*(?:message_types|root_tags)\s*\}\}", str(raw or "")))
 
     @staticmethod
-    def _fill_tag_values(body, preview=True):
-        """把输出格式段里的两个标签占位符换成这一刻真会给的内容。
+    def _prompt_tag_values(prompt):
+        kwargs = getattr(prompt, "kwargs", None)
+        if not isinstance(kwargs, dict) or not isinstance(kwargs.get("message_types"), str):
+            return None
+        mt = kwargs["message_types"]
+        return {"message_types": mt, "root_tags": str(kwargs.get("root_tags") or ""),
+                "sticker_list": _sticker_list_from_prompt(mt)}
 
-        preview=True 是设置页预览：宿主没有 root 标签时保留占位符本体，红框不空白。
-        preview=False 是真实请求：空清单就是空串，绝不能把占位符发给模型。
-        """
+    def _remember_scoped_tags(self, sid, tags):
+        sid = str(sid or "").strip()
+        if not sid:
+            return
+        scoped = self._format_tags_by_sid
+        scoped.pop(sid, None)
+        scoped[sid] = getattr(tags, "native", tags)
+        if len(scoped) > 64:
+            scoped.pop(next(iter(scoped)))
+
+    def remember_tag_set(self, tag_set, sid=""):
+        """Remember only the actual tags reported by the request hook for this scope."""
+        registered = ()
+        # 宿主在所有请求钩子结束后合并注册表。用同类型的新集合预演，绝不改原件。
+        if hasattr(tag_set, "get_all") and hasattr(tag_set, "get_all_root"):
+            try:
+                from core.tag import tag_registry
+                merged = type(tag_set)()
+                merged.register(*tag_set.get_all(), *tag_set.get_all_root())
+                registered = (*tag_registry.get_all(), *tag_registry.get_all_root())
+                merged.register(*registered)
+                tag_set = merged
+            except (ImportError, AttributeError, TypeError):
+                logger.debug("[multi-decision] 无法预合并注册表，使用当轮标签", exc_info=True)
+        try:
+            tags = tag_values(getattr(self.plugin, "ctx", None), tag_set, registered)
+        except Exception:
+            logger.debug("Unable to read registered output tags", exc_info=True)
+            return None
+        if tags is None:
+            return None
+        tags["sticker_list"] = _sticker_list_from_tag_set(tag_set)
+        native = getattr(tags, "native", tags)
+        native["sticker_list"] = tags["sticker_list"]
+        self._remember_scoped_tags(sid, native)
+        # Never replay request-local plugin text across adapters, even for the same group.
+        from .request_tool_catalog import raw_scope
+        scope = raw_scope(sid)
+        if scope:
+            self._format_observed.pop(scope, None)
+            observed = tuple(f for f in getattr(tags, "formats", ()) if f.dynamic and f.instance_id
+                             and f.key != "format:sticker_plus")
+            if observed:
+                self._format_observed[scope] = observed
+                if len(self._format_observed) > 64:
+                    self._format_observed.pop(next(iter(self._format_observed)))
+        # Keep only native values in the legacy fallback cache.
+        if any(_TAG_FILL.get(k) != v for k, v in native.items()):
+            _TAG_FILL.update(native)
+            try:
+                self._write(self.tag_fill_path, {"version": 1, **native})
+            except Exception:
+                logger.debug("[multi-decision] 标签清单落盘失败（已吞掉）", exc_info=True)
+        return tags
+
+    @staticmethod
+    def _fill_tag_values(body, preview=True, *, tags=None):
+        """Fill only the supplied tags; unresolved instructions are display-only."""
         text = str(body or "")
-        if not text:
-            return text
-        mt = _TAG_FILL.get("message_types") or ""
-        rt = _TAG_FILL.get("root_tags") or ""
-        sl = _TAG_FILL.get("sticker_list") or ""
-        for name, value in (("message_types", mt), ("root_tags", rt), ("sticker_list", sl)):
-            if not value.strip():
-                if name == "sticker_list":
-                    # 没加表情时请求里直接删掉占位符，别把空清单或说明发给模型。
-                    value = ""
-                elif not preview:
-                    value = ""
-                else:
-                    # 用户 m19866：root_tags 当前宿主为空时，预览保留占位符本体，红框处不再空白。
-                    value = _TAG_FILL_NOTE if name == "message_types" else "{{root_tags}}"
+        values = _TAG_FILL if tags is None else tags
+        # 键在、值是空串，等于「还不知道」——照样显示那句说明，别把整段弄成空白。
+        known = tags is None or bool(str(values.get("message_types") or "").strip())
+        for name in ("message_types", "root_tags", "sticker_list"):
+            value = str(values.get(name) or "")
+            if not value.strip() and preview:
+                if name == "message_types" and not (known and tags is not None):
+                    value = _TAG_FILL_NOTE
+                elif name == "root_tags":
+                    value = _tag_token(name)
             text = re.sub(r"\{\{\s*" + name + r"\s*\}\}", lambda _m, v=value: v, text)
-        if mt.strip():
-            text = text.replace(_TAG_FILL_NOTE, mt)
-        return text
+        return text.replace(_TAG_FILL_NOTE, str(values["message_types"])) if values.get("message_types") else text
 
-    def _format_preview_text(self, sid, fallback):
-        """预览里的输出格式段：优先用框架原模板，再把两个标签换成真值。"""
-        tpl = ""
+    def _editor_format_row(self, sid):
+        return next((row for row in self._base_rows(sid, sample=True)
+                     if seg_key(row["name"]) == "format"), {})
+
+    def _editor_format_check(self, sid):
+        row = self._editor_format_row(sid)
+        if row.get("template") and not row.get("default_origin"):
+            return self._format_check_state(sid)
+        return {"status": "unavailable", "reference": row.get("default_origin", "")}
+
+    @staticmethod
+    def _native_templates(sid, source):
+        # Captures may contain a fully expanded emoji/sticker dictionary. The saved
+        # layout is per group, but an expanded format belongs to one adapter only.
+        group = normalize_sid(sid)
+        return [r for r in source.get("native", ()) if seg_key(r.get("name")) != "format"
+                or r.get("format_scope", group) == sid]
+
+    def _editor_template(self, sid, row):
+        """新取的模板优先于旧请求；仅无宿主来源时才使用同会话原模板作对照。"""
+        if row.get("template") and not row.get("default_origin"):
+            return row["template"]
+        native = self._native_templates(sid, self._sources.get(normalize_sid(sid), {}))
+        template = next((r.get("template") for r in native if r.get("name") == "format"), "")
+        return template or row.get("template") or row.get("text") or ""
+
+    def _cached_preview_tags(self, sid):
+        """Do not revive a removed plugin when a fresh adapter projection is unavailable."""
+        tags = getattr(self, "_format_tags_by_sid", {}).get(str(sid or "").strip())
+        if not tags or "<sticker_plus>" not in tags.get("message_types", ""):
+            return tags
+        from .request_tool_catalog import sticker_plus_plugin
         try:
-            for row in (self._ensure_source(sid) or {}).get("native") or []:
-                if str((row or {}).get("name") or "") == "format":
-                    tpl = str((row or {}).get("template") or "")
-                    break
+            if sticker_plus_plugin(getattr(self.plugin, "ctx", None)) is not None:
+                return tags
         except Exception:
-            tpl = ""
-        return self._fill_tag_values(tpl if tpl.strip() else fallback)
+            logger.debug("Unable to verify cached Sticker Plus availability", exc_info=True)
+        return dict(tags, message_types=_filter_format_rules(tags["message_types"], {"sticker_plus"}))
 
-    def _format_preview_part(self, sid, key, fallback):
-        """预览里的一段输出格式：先按框架模板填真值，再从同一份整段里切出这一段。"""
+    def _format_preview_text(self, sid, fallback, *, tag_values=None):
+        row = self._editor_format_row(sid)
+        if row.get("format_scope", sid) != sid:
+            # A synchronous preview may be looking at another adapter's last live row.
+            fallback, row = "", {}
+        if "format_known" in row:
+            return row.get("native_format", row["text"])
+        raw = self._editor_template(sid, row) or fallback
+        values = tag_values if tag_values is not None else self._cached_preview_tags(sid)
+        return self._fill_tag_values(raw, preview=values is None, tags=getattr(values, "native", values) or {})
+
+    def _format_preview_part(self, sid, key, fallback, *, disabled=None, live=False, tag_values=None):
+        """A valid partial template never borrows an unavailable tag from a fallback."""
         suffix = format_part_suffix(key)
         if not suffix:
             return fallback
-        try:
-            whole = self._format_preview_text(sid, self._defaults_text("format"))
-        except Exception:
-            logger.exception("[multi-decision] 预览输出格式失败，退回冻结副本")
-            return fallback
-        return format_part_text(whole, suffix, allow_missing=True) or fallback
+        whole = self._format_preview_text(sid, self._defaults_text("format"), tag_values=tag_values)
+        return (self._selected_format(whole, disabled, live=live) or {}).get(suffix, "")
 
-    def _format_request_part(self, original, key):
-        """真实请求里的一段输出格式：从本轮 format 原段切出来，再把两个占位符填成真值。
+    def _render_format_prompt(self, prompt, tags):
+        """在副本上按宿主语义渲染，不把补值写进原 Prompt 或别的请求。"""
+        raw = str(getattr(prompt, "content", "") or "")
+        if tags is None:
+            return self._fill_tag_values(raw, tags={})
+        if getattr(prompt, "render_template", False) and callable(getattr(prompt, "to_string", None)):
+            local = copy.copy(prompt)
+            local.kwargs = dict(getattr(prompt, "kwargs", {}) or {}, **tags)
+            local.end = ""
+            try:
+                return local.to_string()
+            except Exception:
+                # 额外未绑定变量不能让本轮清单退回引擎的静态示例。只处理宿主原模板，
+                # 不扫描注入后的字典、用户文本或其他插件段。
+                def bound(match):
+                    return str(local.kwargs.get(match[1], ""))
+                return re.sub(r"\{\{\s*(\w+)\s*\}\}", bound, raw)
+        return self._fill_tag_values(raw, preview=False, tags=tags)
 
-        用户 m19866：拆块以后 module.key 是 format:struct 这种，原始的整段 Prompt 只叫
-        format；按 key 找不到就被整段丢掉，模型收到的系统提示里没有格式说明。
-        """
-        suffix = format_part_suffix(key)
-        if not suffix:
-            return ""
-        whole = ""
-        for p in (original.get("format") or []):
-            text = str(getattr(p, "content", "") or "")
-            if text.strip():
-                whole = text
-                break
-        part = ""
-        if whole.strip():
-            # 用户 m15876：先填当前标签清单再切块。拆块后如果先切未填的模板，
-            # {{ message_types }} 还没展开，切不出标签行，只能退回静态默认段。
-            whole = self._fill_tag_values(whole, preview=False)
-            part = format_part_text(whole, suffix, allow_missing=True)
-        if not str(part or "").strip():
-            part = self._defaults_text(key)
-        if not str(part or "").strip():
-            return ""
-        return self._fill_tag_values(part, preview=False)
+    @staticmethod
+    def _selected_format(body, disabled, *, live, formats=None, layout=None):
+        detach = frozenset(_FORMAT_TAG_TO_PART[tag] for tag in (disabled or ()))
+        parts, _ = _format_split_parts(body, allow_missing=True, detach_from=detach, registered=formats is not None)
+        if not parts:
+            return None
+        selected = _select_format_parts(parts, disabled, live=live)
+        selected.update((format_part_suffix(f.key), f.body) for f in (formats or ()))
+        if formats and layout:
+            enabled = [format_part_suffix(m["key"]) for m in layout["modules"]
+                       if m["enabled"] and m["type"] == "framework"]
+            roots = {format_part_suffix(f.key) for f in formats if f.parent == "root"}
+            first = next((suffix for suffix in enabled if suffix in roots), None)
+            if first and ("rules" not in enabled or ROOT_TAG_HEAD not in selected.get("rules", "")):
+                selected[first] = ROOT_TAG_HEAD + selected[first]
+        return selected
 
-    def _ensure_format_parts(self, kind, doc):
-        """用户 m00954 / m01358：把整段输出格式按 12 块拆开，并把旧 8 块原位迁移。
+    def _format_request_parts(self, original, tags=None, *, disabled=None, layout=None):
+        """Return only current, recognisable native parts; never borrow whole format."""
+        for p in original.get("format", ()):
+            raw = str(getattr(p, "content", "") or "")
+            if not raw.strip():
+                continue
+            values = tags if tags is not None else self._prompt_tag_values(p)
+            if values is None and self._format_needs_tags(raw):
+                return None
+            native = getattr(values, "native", values)
+            return self._selected_format(self._render_format_prompt(p, native or {}), disabled, live=True,
+                                         formats=getattr(values, "formats", None), layout=layout)
+        return {}
 
-        已存布局也走这里（layout() 每条路都过 _prepared），所以不用迁移 JSON；
-        拆不出来就原样留着，不拿半截提示词去冒险。重复调用不重复拆：已含 12 个
-        规范后缀（哪怕被用户拖过顺序）就原样返回，用户删掉的块不补回。
-        """
+    def _format_request_part(self, original, key, tags=None):
+        return (self._format_request_parts(original, tags) or {}).get(format_part_suffix(key), "")
+
+    def _ensure_format_parts(self, kind, doc, sid="", *, sample=False, format_template=None):
+        """只迁移布局，不以某个适配器此刻是否有图、语音等决定用户有哪些开关。"""
         if not isinstance(doc, dict) or doc.get("mode") != "modules":
             return doc
         mods = doc.get("modules")
         if not isinstance(mods, list):
             return doc
-        parts = split_format_text(self._defaults_text("format"))
-        if not parts:
+        if kind != "reply":
             return doc
-
         used = {str(m.get("id") or "") for m in mods if isinstance(m, dict)}
 
         def _suffix(m):
@@ -1514,10 +1976,10 @@ class PromptLayouts:
             runs.append(run)
         expansions = {}
         for idxs in runs:
-            suffixes = [_suffix(mods[i]) for i in idxs]
-            if not any(suffix in _FORMAT_LEGACY_SPLIT for suffix in suffixes):
+            legacy = [_suffix(mods[i]) for i in idxs]
+            if not any(suffix in _FORMAT_LEGACY_SPLIT for suffix in legacy):
                 continue
-            for i, suffix in zip(idxs, suffixes):
+            for i, suffix in zip(idxs, legacy):
                 old = mods[i]
                 if suffix in _FORMAT_LEGACY_SPLIT:
                     blocks = []
@@ -1549,9 +2011,21 @@ class PromptLayouts:
                    and str(m.get("key") or "") == "format"), -1)
         if at < 0 or canonical:
             return doc
+        # 从本次请求传入的模板优先；独立读布局时才参考同会话和本地模板。
+        # 真正不含宿主结构的老整段仍保留，不把自写内容当作标签清单。
+        if format_template is None:
+            group = normalize_sid(sid)
+            row = self._editor_format_row(group) if sample else next((
+                r for r in self._live.get(group, {}).get("rows", ()) if seg_key(r["name"]) == "format"), {})
+            format_template = self._editor_template(sid, row) or self._defaults_text("format")
+        whole = str(format_template or "")
+        parts = split_format_text(whole, allow_missing=True)
+        if not parts and not any(mark in whole for mark in (_FORMAT_INTRO_MARK, _FORMAT_EN_MARKS[0],
+                                                             _FORMAT_EXAMPLE_MARK, _FORMAT_EN_MARKS[2])):
+            return doc
         base = mods[at]
         blocks = []
-        for suffix, _part in parts:
+        for suffix in FORMAT_PART_ORDER:
             item = _relabeled(base, suffix)
             item["content"] = ""
             item["id"] = _block_id(base.get("id"), "", suffix)
@@ -1568,67 +2042,159 @@ class PromptLayouts:
         out_doc["modules"] = out
         return out_doc
 
-    def _format_check_state(self):
-        """页面用：只报状态，不暴露内部指纹。"""
-        raw = self._format_check if isinstance(self._format_check, dict) else {}
-        checked = bool(str(raw.get("fingerprint") or ""))
-        missing = [str(x) for x in (raw.get("missing") or []) if str(x or "").strip()]
-        ok = raw.get("ok")
+    def _with_sticker_plus(self, doc):
+        """Upgrade only native split layouts, without restoring deleted or converted cards."""
+        if doc.get("mode") != "modules" or doc.get("sticker_plus_managed"):
+            return doc
+        mods = doc.get("modules", ())
+        slots = {format_part_suffix(m["key"]): i for i, m in enumerate(mods)
+                 if m["type"] == "framework" and format_part_suffix(m["key"])}
+        if "sticker_plus" in slots:
+            return dict(doc, sticker_plus_managed=True)
+        if not slots or len(mods) >= 80:
+            return doc
+        # An old custom template may already own the descriptor or the whole tag list.
+        for m in mods:
+            if m["type"] not in ("text", "custom"):
+                continue
+            body = self.template_text(m["key"]) if m["type"] == "custom" else m["content"]
+            if re.search(r"^[ \t]*<sticker_plus[\s>/]", body, re.I | re.M) or (
+                    m["type"] == "custom" and re.search(r"\{\{\s*message_types\s*\}\}", body)):
+                return doc
+        after = slots.get("sticker")
+        if after is None:
+            after = max((i for name, i in slots.items() if name in _FORMAT_TAG_TO_PART.values()), default=-1)
+        if after < 0:
+            return doc
+        key = "format:sticker_plus"
+        used = {m["id"] for m in mods}
+        mid = "reply-format-sticker_plus"
+        n = 2
+        while mid in used:
+            mid = "reply-format-sticker_plus-%d" % n
+            n += 1
+        card = module(mid, "framework", type_label("framework", key), key)
+        return dict(doc, modules=[*mods[:after + 1], card, *mods[after + 1:]], sticker_plus_managed=True)
+
+    def _with_plugin_formats(self, doc, formats, *, kind="reply"):
+        """Merge newly seen references without undoing order, deletion or custom edits."""
+        if doc.get("mode") != "modules" or not formats:
+            return doc
+        by_key = {f.key: f for f in formats if kind == "decision" or f.key != "format:sticker_plus"}
+        if not by_key:
+            return doc
+        mods = list(doc["modules"])
+        managed = set(doc.get("plugin_formats_managed", ()))
+        used = {m["id"] for m in mods}
+        written = []
+        for i, m in enumerate(mods):
+            if m["type"] == "framework":
+                key = _plugin_format_key(m["key"])
+                if key in by_key:
+                    managed.add(key)
+                    mods[i] = dict(m, label=by_key[key].card_label)
+            elif m["type"] in ("text", "custom"):
+                text = self.template_text(m["key"]) if m["type"] == "custom" else m["content"]
+                written.append((m["type"], text))
+        for key, item in by_key.items():
+            if key in managed or len(mods) >= 80:
+                continue
+            token = "message_types" if item.parent == "msg" else "root_tags"
+            if any(item.body in text or (typ == "custom" and re.search(r"\{\{\s*" + token + r"\s*\}\}", text))
+                   for typ, text in written):
+                continue
+            slots = [(i, format_part_suffix(m["key"])) for i, m in enumerate(mods)
+                     if m["type"] == "framework" and format_part_suffix(m["key"])]
+            if kind == "decision":
+                # Keep the decision JSON protocol intact, after the optional plugin descriptions.
+                at = next((i for i, m in enumerate(mods) if m["id"] == "decision-format"
+                           or m["type"] == "realtime_marker"), len(mods))
+            elif slots:
+                anchors = {"rules"} if item.parent == "root" else set(_FORMAT_TAG_TO_PART.values())
+                at = 1 + max((i for i, name in slots if name in anchors or name.startswith("plugin:" + item.parent + ":")),
+                             default=slots[-1][0])
+            else:
+                return doc
+            mid = base = kind + "-" + key.replace(":", "-")
+            n = 2
+            while mid in used:
+                mid = f"{base}-{n}"
+                n += 1
+            used.add(mid)
+            managed.add(key)
+            mods.insert(at, module(mid, "framework", item.card_label, key, enabled=kind == "reply"))
+        return dict(doc, modules=mods, plugin_formats_managed=sorted(managed))
+
+    def _format_check_state(self, sid=""):
+        """Expose a result for this preview scope, never a cached warning from another one."""
+        sid = normalize_sid(sid)
+        raw = getattr(self, "_format_checks_by_sid", {}).get(sid)
+        if raw is None:
+            last = self._format_check if isinstance(self._format_check, dict) else {}
+            raw = last if last.get("sid", "") == sid else {}
+        if raw.get("version") != FORMAT_CHECK_VERSION:
+            raw = {}
+        status = str(raw.get("status") or "")
         return {
-            "checked": checked,
-            "ok": (bool(ok) if checked else None),
-            "warn": bool(checked and ok is False),
-            "missing": missing,
+            "status": status,
+            "checked": status in ("ready", "partial", "invalid"),
+            "ok": raw.get("ok"),
+            "warn": status == "invalid",
+            "missing": list(raw.get("missing") or []),
             "parts": int(raw.get("parts") or 0),
-            "total": int(raw.get("total") or len(FORMAT_PART_ORDER)),
+            "total": raw.get("total", len(FORMAT_PART_ORDER)),
             "checked_at": float(raw.get("checked_at") or 0),
             "trigger": str(raw.get("trigger") or ""),
             "chars": int(raw.get("chars") or 0),
         }
 
-    def _check_format_template(self, text, trigger="request", fingerprint_text=None):
-        """用户 m08971：原始输出格式模板变了就自检一次，失败留警告给页面。
-
-        指纹按原始模板算；切块用渲染后的正文，因为 {{ message_types }} 展开后
-        才是完整的 12 块。自检本身绝不能影响装配或请求，出错只记日志。
-        """
+    def _check_format_template(self, text, trigger="request", fingerprint_text=None, *,
+                               sid="", capabilities_known=True):
+        """Recheck when either the template or the resolved adapter tag list changes."""
+        sid = normalize_sid(sid)
         body = str(text or "")
         finger = str(fingerprint_text if fingerprint_text is not None else body)
-        if not body.strip() or not finger.strip():
-            return self._format_check_state()
+        if not finger.strip():
+            return self._format_check_state(sid)
         try:
-            fp = hashlib.sha1(finger.encode("utf-8")).hexdigest()
-            old = self._format_check if isinstance(self._format_check, dict) else {}
-            try:
-                old_version = int(old.get("version") or 1)
-            except (TypeError, ValueError):
-                old_version = 1
-            # 规则升级后旧结果不算数，哪怕模板指纹没变也重跑一次（用户 m08971）。
-            if old_version == FORMAT_CHECK_VERSION and str(old.get("fingerprint") or "") == fp:
-                return self._format_check_state()
-            state = format_check_report(body, fingerprint_text=finger)
-            state["trigger"] = str(trigger or "")
+            scoped = getattr(self, "_format_checks_by_sid", None)
+            if scoped is None:
+                self._format_checks_by_sid = scoped = {}
+            old = scoped.get(sid) or self._format_check or {}
+            fingerprint = hashlib.sha1(finger.encode("utf-8")).hexdigest()
+            rendered = hashlib.sha1(body.encode("utf-8")).hexdigest()
+            if (old.get("sid", "") == sid and old.get("version") == FORMAT_CHECK_VERSION
+                    and old.get("fingerprint") == fingerprint and old.get("rendered_fingerprint") == rendered
+                    and old.get("capabilities_known") == capabilities_known):
+                return self._format_check_state(sid)
+            state = format_check_report(body, finger, capabilities_known=capabilities_known)
+            state.update(sid=sid, trigger=str(trigger or ""))
+            scoped.pop(sid, None)
+            scoped[sid] = state
+            if len(scoped) > 64:
+                scoped.pop(next(iter(scoped)))
             self._format_check = state
             try:
                 self._write(self.format_check_path, state)
             except Exception:
                 logger.exception("[multi-decision] 输出格式自检结果落盘失败，本进程先记着")
-            if state["ok"]:
-                logger.info("[multi-decision] 框架输出格式模板自检通过：%s 块（%s）", state["parts"], trigger)
-            else:
-                logger.warning("[multi-decision] 框架输出格式模板变过，自检没通过：%s",
+            changed = any(old.get(k) != state[k] for k in ("version", "fingerprint", "status", "missing"))
+            if changed and state["status"] == "invalid":
+                logger.warning("[multi-decision] 框架输出格式模板无法安全切分：%s",
                                "、".join(state["missing"]) or "未知原因")
+            elif changed and state["ok"] is True:
+                logger.info("[multi-decision] 框架输出格式模板自检通过：%s 块（%s）", state["parts"], trigger)
         except Exception:
             logger.exception("[multi-decision] 输出格式模板自检失败")
-        return self._format_check_state()
+        return self._format_check_state(sid)
 
-    def capture_native(self, request, sid):
-        """抄进入本插件前的模板，不写用户消息；只为自检渲染一次 format。"""
+    def capture_native(self, request, sid, tag_set=None):
+        """Keep the original template and bind the actual hook tags to this request."""
+        scope = getattr(request, "_mdp_format_scope", "") or sid
+        request._mdp_format_scope = scope
         sid = normalize_sid(sid)
-        if not sid:
-            return
         prompts = getattr(request, "system_prompt", None)
-        if not isinstance(prompts, (list, tuple)):
+        if not sid or not isinstance(prompts, (list, tuple)):
             return
         rows = []
         for p in prompts:
@@ -1637,20 +2203,26 @@ class PromptLayouts:
                 rows.append({"name": str(getattr(p, "name", "") or ""), "template": content,
                              "end": getattr(p, "end", ""),
                              "render_template": bool(getattr(p, "render_template", False))})
-        self._native_pending[sid] = rows
+                if seg_key(rows[-1]["name"]) == "format":
+                    rows[-1]["format_scope"] = scope
+        request._mdp_native_rows = rows
+        tags = self.remember_tag_set(tag_set, sid=scope) if tag_set is not None else None
         for p in prompts:
-            name = str(getattr(p, "name", "") or "")
-            if seg_key(name) != "format":
+            if seg_key(getattr(p, "name", "")) != "format":
                 continue
-            raw = getattr(p, "content", "")
-            if not isinstance(raw, str) or "{{" not in raw:
-                continue
-            try:
-                rendered = self._text(p)
-            except Exception:
-                rendered = ""
-            if rendered:
-                self._check_format_template(rendered, "真实请求", fingerprint_text=raw)
+            raw = str(getattr(p, "content", "") or "")
+            if tags is None:
+                tags = self._prompt_tag_values(p)
+            if tags is not None:
+                self._remember_scoped_tags(scope, tags)
+            # 引擎会把渲染失败的段改成静态备用说明，分块时仍要用降级前的原件。
+            if getattr(p, "render_template", False):
+                request._mdp_native_format = (p, copy.copy(p))
+            known = tags is not None or not self._format_needs_tags(raw)
+            body = self._render_format_prompt(p, (tags or {}) if known else None)
+            self._check_format_template(body, "真实请求", raw, sid=sid, capabilities_known=known)
+            break
+        request._mdp_format_tags = tags
 
     def _framed_dynamic(self, row, kind="reply"):
         """这一段是不是框架自己会搬进本轮消息末尾。
@@ -1700,7 +2272,11 @@ class PromptLayouts:
                 if attr == "user_prompt" and nm not in DYNAMIC and not PluginSegs.is_plugin_name(nm):
                     continue
                 try:
-                    text = self._text(p)
+                    if seg_key(nm) == "format":
+                        tags = self._prompt_tag_values(p) or getattr(request, "_mdp_format_tags", None)
+                        text = self._fill_tag_values(getattr(p, "content", ""), preview=False, tags=tags or {})
+                    else:
+                        text = self._text(p)
                 except Exception:
                     logger.warning("[multi-decision] 提示词段 %s 尚未可渲染", nm)
                     continue
@@ -1713,7 +2289,7 @@ class PromptLayouts:
         if not sid:
             return
         rows, old = self._rows(request), self._sources.get(sid, {})
-        src = {"rows": rows, "native": self._native_pending.pop(sid, old.get("native", [])),
+        src = {"rows": rows, "native": getattr(request, "_mdp_native_rows", old.get("native", [])),
                "source": "同会话框架请求（插件整理后、分段覆盖前）", "at": time.time()}
         self._sources[sid] = src
         if rows != old.get("rows") or src["native"] != old.get("native"):
@@ -1920,25 +2496,6 @@ class PromptLayouts:
         except Exception:
             return False
 
-    def plugin_segments(self, kind, sid=""):
-        """别的插件在请求时自己加进来的段（目前只有默认记忆），给提示词页显示用。
-
-        用户 m20823 第 5 条：开了默认记忆，提示词拼装页要能看见它加的那段，
-        不然页面上永远只有框架那几段，看不出实际发出去的 system 多了什么。
-        """
-        if kind != "reply" or not self._memory_plugin_on():
-            return []
-        static, dynamic = self._split_tools_extra(self._captured_tools_extra(sid))
-        out = []
-        if static:
-            out.append({"name": "plugin_memory", "label": "记忆插件注入", "tag": "默认段",
-                        "text": static, "chars": len(static), "dynamic": False,
-                        "source": "默认记忆插件开启时自动追加到「工具说明」段末尾（系统段）"})
-        if dynamic:
-            out.append({"name": "plugin_memory_ctx", "label": "记忆插件 · 本轮上下文", "tag": "动态段",
-                        "text": dynamic, "chars": len(dynamic), "dynamic": True,
-                        "source": "每轮都变，拼在本轮消息末尾，不进 system"})
-        return out
 
     @staticmethod
     def _with_plugin_parts(preview, segs):
@@ -2037,8 +2594,8 @@ class PromptLayouts:
         by = {}
         for row in rows or []:
             k = seg_key((row or {}).get("name"))
-            txt = str((row or {}).get("text") or "")
-            if k and txt.strip():
+            txt = str((row or {}).get("template") or (row or {}).get("text") or "")
+            if k and txt.strip() and (k != "format" or self._portable_format(txt)):
                 by[k] = txt
         return any(k in by and str(segs.get(k) or "") != by[k] for k in self.STATIC_SEGS)
 
@@ -2070,17 +2627,24 @@ class PromptLayouts:
             name = str((row or {}).get("name") or "")
             if not name or self._dynamic(name) or str((row or {}).get("location") or "") == "dynamic":
                 continue
-            txt = str((row or {}).get("text") or "")
+            k = seg_key(name)
+            txt = str((row or {}).get("template") or (row or {}).get("text") or "")
             if not txt.strip():
                 continue
-            k = seg_key(name)
             if k == "accounts":
                 continue  # 身份每群不一样，现拼，不存成默认
+            if k == "format" and not self._portable_format(txt):
+                continue  # Keep the last usable raw format; an expanded or broken one is not a reference.
             segments[k] = txt
             order.append(k)
         if not segments:
             return {"ok": False, "error": "框架这一次没给到可保存的段"}
-        return self.save_defaults(segments, order, source)
+        previous = self._defaults_segments()
+        if str(self._defaults.get("source") or "").startswith("插件自带"):
+            previous = {}
+        kept_order = [key for key in (self._defaults.get("order") or ()) if key in previous]
+        merged = dict(previous, **segments)
+        return self.save_defaults(merged, list(dict.fromkeys(order + kept_order + list(merged))), source)
 
     TOKEN_NAMES = ("persona", "identity", "tools", "realtime", "memory", "time",
                    "sessions", "chat_env", "accounts", "tools_note")
@@ -2109,6 +2673,8 @@ class PromptLayouts:
         if k in ("identity", "accounts"):
             return str(ctx.get("identity") or self.identity_text(sid))
         if k in ("tools", "tools_note"):
+            if kind == "reply" and ctx.get("reply_tool_policy") is not None:
+                return str(ctx.get("tools") or "")
             return str(ctx.get("tools") or next(
                 (r["text"] for r in by_name.values() if seg_key(r["name"]) == "tools"), ""))
         if k == "realtime":
@@ -2119,7 +2685,8 @@ class PromptLayouts:
             # 2026-11-08（J）：{{bot}} 换成这个会话里 bot 自己的昵称，没设就退全局名。
             return bot_name(self.plugin, sid)
         if k == "sticker_list":
-            return str(_TAG_FILL.get("sticker_list") or "")
+            tags = ctx.get("format_tags", self._format_tags_by_sid.get(normalize_sid(sid), {}))
+            return str(tags.get("sticker_list") or "")
         return ""
 
     def fill_tokens(self, text, kind, sid, context, by_name):
@@ -2165,11 +2732,9 @@ class PromptLayouts:
             pass
         return env
 
-    async def refresh_live(self, sid):
-        """用户 m10789：请求这一刻现取框架当前那 11 段；拿不到就现场造一份。"""
+    async def refresh_live(self, sid, *, sync=True, format_tags=None, format_scope=""):
+        """Read the installed host template, not a template frozen for another adapter."""
         sid = normalize_sid(sid)
-        if not sid:
-            return []
         ctx = getattr(self.plugin, "ctx", None)
         pm = getattr(ctx, "prompt_mgr", None) if ctx is not None else None
         rows, source = None, ""
@@ -2178,52 +2743,98 @@ class PromptLayouts:
                 env = await self._live_chat_env(sid)
                 prompts = await pm.get_agent_prompt(env)
                 got = []
-                raw_format = ""
-                rendered_format = ""
                 for p in prompts or []:
                     name = str(getattr(p, "name", "") or "")
                     if not name:
                         continue
+                    row = {"name": name, "location": "dynamic" if self._dynamic(name) else "system"}
                     if seg_key(name) == "format":
-                        _raw = getattr(p, "content", "")
-                        if isinstance(_raw, str) and "{{" in _raw:
-                            raw_format = _raw
-                    try:
-                        text = self._text(p)
-                    except Exception:
-                        continue
-                    if seg_key(name) == "format":
-                        rendered_format = text
-                    got.append({"name": name, "text": text,
-                                "location": "dynamic" if self._dynamic(name) else "system"})
-                if raw_format and rendered_format:
-                    self._check_format_template(rendered_format, "预览", fingerprint_text=raw_format)
+                        raw = str(getattr(p, "content", "") or "")
+                        if not raw.strip():
+                            continue
+                        tags = format_tags if format_tags is not None else self._prompt_tag_values(p)
+                        if tags is None:
+                            tags = self._cached_preview_tags(format_scope or sid)
+                        known = tags is not None or not self._format_needs_tags(raw)
+                        text = self._render_format_prompt(p, (tags or {}) if known else None)
+                        self._check_format_template(text, "预览", raw, sid=sid, capabilities_known=known)
+                        row.update(template=raw, format_known=known, format_tags=tags,
+                                   format_scope=format_scope or sid)
+                        if getattr(tags, "formats", ()):
+                            row["native_format"] = self._render_format_prompt(p, tags.native)
+                    else:
+                        try:
+                            text = self._text(p)
+                        except Exception:
+                            continue
+                    row["text"] = text
+                    got.append(row)
                 if got:
                     rows, source = got, "框架当前模板 · 请求时现取"
             except Exception:
                 logger.exception("[multi-decision] 现取框架提示词失败，改用插件自带的一份")
-                rows = None
-        if not rows:
+        live_source = bool(rows)
+        if not live_source:
             rows, source = self._live_rows_local(sid), "插件自带文案 + 实时变量"
         rows = self._fill_memory(rows, sid)
-        # 2026-11-08（J）：页面上不再留「同步框架默认」按钮，改成这里自动对齐——
-        # 框架换了默认词，第一次请求就顺手抄一份新的；取不到框架那份（走的自带文案）时不动本地副本。
-        live_source = source.startswith("框架当前模板")
-        if not self._defaults_segments() or (live_source and self._defaults_stale(rows)):
+        if sync and live_source and self._defaults_stale(rows):
             try:
-                info = self.capture_defaults(
-                    rows, source="框架当前模板 · 自动同步" if live_source else source)
+                info = self.capture_defaults(rows, source="框架当前模板 · 自动同步")
                 if info.get("ok"):
-                    logger.info("[multi-decision] 框架默认提示词已同步到本地：%d 段", info.get("count"))
+                    logger.info("[multi-decision] 默认提示词已同步到本地：%d 段（%s）", info.get("count"), source)
             except Exception:
                 logger.exception("[multi-decision] 抄本地默认提示词失败，继续用现取的那份")
-        self._live[sid] = {"rows": rows, "at": time.time(), "source": source}
+        self._live[sid] = {"rows": rows, "at": time.time(), "source": source, "host": live_source}
+        return rows
+
+    async def sync_defaults(self, sid):
+        rows = await self.refresh_live(sid, sync=False)
+        if not self._live[normalize_sid(sid)]["host"]:
+            return {"ok": False, "error": "宿主这次没给到可同步的默认模板"}
+        return self.capture_defaults(rows, source="框架当前模板 · 手动同步")
+
+    def _portable_format(self, raw):
+        if not all(re.search(r"\{\{\s*" + field + r"\s*\}\}", raw) for field in _TAG_TOKENS):
+            return False
+        body = self._fill_tag_values(raw, preview=False, tags={})
+        return bool(_format_split_parts(body, allow_missing=True)[0])
+
+    def _editor_rows(self, sid, live):
+        """Complete editor-only static rows, retaining the order of actual host rows."""
+        if live and live.get("host", True):
+            rows = [row for row in live["rows"] if seg_key(row["name"]) not in self.STATIC_SEGS
+                    or str(row.get("template") or row.get("text") or "").strip()]
+        else:
+            local = live["rows"] if live and live.get("rows") else self._live_rows_local(sid)
+            rows = [row for row in local if seg_key(row["name"]) not in self.STATIC_SEGS]
+        had = {seg_key(row["name"]) for row in rows}
+        shipped = {row["name"]: row.get("content") for row in self._official.get("templates", ())}
+        order = {key: i for i, key in enumerate(self._official.get("default_order", self.STATIC_SEGS))}
+        cache = self._defaults_segments()
+        if str(self._defaults.get("source") or "").startswith("插件自带"):
+            cache = {}
+        for key in self.STATIC_SEGS:
+            if key in had:
+                continue
+            cached = str(cache.get(key) or "")
+            if key == "format" and not self._portable_format(cached):
+                # A legacy expanded tag list is not a portable default format.
+                cached = ""
+            raw = cached if cached.strip() else str(shipped.get(key) or "")
+            if not raw.strip():
+                continue
+            pos = next((i for i, row in enumerate(rows)
+                        if order.get(seg_key(row["name"]), -1) > order.get(key, -1)), len(rows))
+            text = self._fill_tag_values(raw, tags={}) if key == "format" else raw
+            rows.insert(pos, {"name": key, "text": text, "template": raw, "location": "system",
+                              "default_origin": "synced" if cached.strip() else "bundled"})
         return rows
 
     def _base_rows(self, sid, sample=False):
-        # 用户 m10789：装配只认「此刻现造」这一份——这次的现取结果优先，没有就现场造；
-        # 绝不再拿上一轮请求的原文快照冒充当前（那份只留在记录页看历史）。
-        live = self._live.get(normalize_sid(sid))
+        sid = normalize_sid(sid)
+        live = self._live.get(sid)
+        if sample:
+            return self._keyed(self._editor_rows(sid, live))
         if live and live.get("rows"):
             return self._keyed(live["rows"])
         return self._keyed(self._live_rows_local(sid))
@@ -2241,7 +2852,14 @@ class PromptLayouts:
         from .reply_prompt import ReplyPrompt
         return ReplyPrompt._replacement_text(text, name)
 
-    def default_layout(self, kind, sid="", migrate=True):
+    def _default_generation(self, kind):
+        # 全局重置只升级当前页的默认布局，不把其他页的候选一同启用。
+        resets = self._data.get("default_generations")
+        value = resets.get(kind) if isinstance(resets, dict) else None
+        return value if type(value) is int and value >= 0 else self._generation
+
+    def default_layout(self, kind, sid="", migrate=True, *, sample=False):
+        generation = self._default_generation(kind) if migrate else PROMPT_GENERATION
         modules = []
         if kind == "decision":
             # 用户 m02159 图2：默认不再放「决策提示词」那一大块，而是把判断规则拆成三块
@@ -2255,6 +2873,9 @@ class PromptLayouts:
             modules.append(module("decision-role", "text", "角色设定", "", DECISION_ROLE))
             modules.append(module("decision-persona", "persona", TYPE_LABELS["persona"], "", "", False))
             for skey, sname, stext in DECISION_SKELETONS:
+                if generation < 1 and skey == "when-no":
+                    from .decision_phase import PRE_R115_WHEN_NO
+                    stext = PRE_R115_WHEN_NO
                 modules.append(module("decision-skel-" + skey, "text", sname, "", stext))
             # 用户 m04343 第 4 条：输出规则不是框架原段、也不是只读引用——它是决策插件自己写的
             # 一份默认模板正文，跟上面三块小模块一个待遇：直接改，改完就算自定义。
@@ -2282,11 +2903,13 @@ class PromptLayouts:
             modules.append(module("jev-identity", "identity", TYPE_LABELS["identity"], "", "", False))
         else:
             ov = self._reply_overrides() if migrate else {}
-            rows = self._base_rows(sid)
+            rows = self._base_rows(sid, sample=sample)
             for i, row in enumerate(rows):
                 if row.get("location") != "system":
                     continue
                 name, key = row["name"], row["key"]
+                if self.plugin_seg_cards.owns_system(name):
+                    continue
                 # 用户 m02159 图1/图3：记忆 / 时间这类动态段不单独成块；身份、人格、工具
                 # 各自并进规定的几块里（你的身份 / 角色扮演 / 工具说明）。
                 if seg_key(name) in DYNAMIC:
@@ -2343,19 +2966,27 @@ class PromptLayouts:
                               kind not in ("decision", "jev")))
         # 用户 m25796：默认稿仍按「系统段 → 实时窗 → 动态段 → 记忆段 → 时间段」给，
         # 但只在新建默认稿时归位；用户存过的顺序原样保留。
-        return self._relabel({"version": 1, "mode": "modules", "text": "", "modules": tail_order(modules)})
+        modules = tail_order(modules)
+        _insert_additions(modules, kind, generation)
+        doc = {"version": 1, "mode": "modules", "text": "", "modules": modules}
+        managed = _managed_additions(doc, kind)
+        if migrate:
+            managed.update(self._ignored_defaults(kind))
+        if managed:
+            doc["managed_additions"] = sorted(managed)
+        return self._relabel(doc)
 
-    def layout(self, kind, sid=""):
+    def layout(self, kind, sid="", *, sample=False, format_template=None):
         if kind not in KINDS:
             raise ValueError("kind 必须是 decision、reply 或 jev")
         all_scopes, scope = self._data.get("layouts", {}), self._scope(sid)
-        own = all_scopes.get(scope, {}).get(kind)
-        if own is not None:
-            return self._prepared(kind, normalize_layout(own, kind)), False
-        inherited = all_scopes.get("*", {}).get(kind) if scope != "*" else None
-        if inherited is not None:
-            return self._prepared(kind, normalize_layout(inherited, kind)), True
-        return self._prepared(kind, self.default_layout(kind, sid)), bool(sid)
+        stored = all_scopes.get(scope, {}).get(kind)
+        inherited = stored is None and scope != "*"
+        if inherited:
+            stored = all_scopes.get("*", {}).get(kind)
+        doc = (normalize_layout(stored, kind) if stored is not None else
+               self.default_layout(kind, sid, sample=sample))
+        return self._prepared(kind, doc, sid, sample=sample, format_template=format_template), inherited
 
     def _saved(self, kind, sid=""):
         """这一作用域到底有没有存过布局——自己的，或从全局继承下来的。
@@ -2368,12 +2999,105 @@ class PromptLayouts:
             return True
         return scope != "*" and all_scopes.get("*", {}).get(kind) is not None
 
+    def _validate_format_changes(self, kind, sid, doc):
+        """Protect references at the editor boundary; never reinterpret legacy custom text on load."""
+        if kind not in ("decision", "reply") or doc["mode"] != "modules":
+            return
+        scopes = self._data.get("layouts", {})
+        saved = scopes.get(self._scope(sid), {}).get(kind)
+        if saved is None:
+            saved = scopes.get("*", {}).get(kind) or {}
+        visible = self._visible_format_slots.get((kind, sid), {})
+        locked = {mid: key for mid, (key, _) in visible.items()}
+        for m in saved.get("modules", ()):
+            if m.get("type") == "framework" and (key := _plugin_format_key(m.get("key"))):
+                locked[m["id"]] = key
+        for m in doc["modules"]:
+            expected = locked.get(m["id"])
+            if expected and (m["type"] != "framework" or m["key"] != expected):
+                raise ValueError("插件格式卡不允许更换来源或转为自写")
+        # Only protect a deletion in an editor-managed document. An old client, a
+        # default reset or a removed provider must not prevent saving unrelated settings.
+        managed = set(doc.get("plugin_formats_managed", ()))
+        if doc.get("sticker_plus_managed"):
+            managed.add("format:sticker_plus")
+        managed.difference_update(m["key"] for m in doc["modules"] if m["type"] == "framework")
+        if managed:
+            from .format_plugins import _active
+            ctx = getattr(self.plugin, "ctx", None)
+            if any(key in managed and (not pid or _active(ctx, pid)) for key, pid in visible.values()):
+                raise ValueError("插件格式卡不能删除，可以取消勾选")
+
+    def _remember_format_slots(self, kind, sid, doc, formats):
+        # Store just the visible bindings for first-save validation, never the tag body or handler.
+        by_key = {f.key: f.plugin_id for f in formats}
+        slots = {m["id"]: (m["key"], by_key[m["key"]]) for m in doc["modules"]
+                 if m["type"] == "framework" and m["key"] in by_key}
+        cache = self._visible_format_slots
+        cache.pop((kind, sid), None)
+        if slots:
+            cache[kind, sid] = slots
+            if len(cache) > 64:
+                cache.pop(next(iter(cache)))
+
+    async def _format_projection(self, ctx, raw):
+        from .request_tool_catalog import builtin_preview
+        observed = self._format_observed.get(raw)
+        return await builtin_preview(ctx, raw, **({"observed": observed} if observed else {}))
+
+    def _ignored_defaults(self, kind):
+        page = self._data.get("ignored_defaults", {}).get(kind, [])
+        return {mid for mid in page if isinstance(mid, str)} if isinstance(page, list) else set()
+
+    def save_addition(self, kind, sid, layout, expected_revision, action):
+        """单项按钮不保存整份预览：旧稿可能包含尚未写回的兼容转换。"""
+        if expected_revision != self.revision():
+            return {"ok": False, "code": "REVISION_CONFLICT", "error": "布局已变更，请重新读取"}
+        if kind not in KINDS or not isinstance(action, dict) or type(action.get("ignore")) is not bool:
+            raise ValueError("新增模块操作不合法")
+        mid = action.get("id")
+        item = next((r for r in PROMPT_ADDITIONS.get(kind, ()) if r["module"]["id"] == mid), None)
+        scope = self._scope(sid)
+        if not item or self._notice_owner(kind, scope) != scope:
+            raise ValueError("当前布局没有这项推荐")
+        new = copy.deepcopy(self._data)
+        original = new.get("layouts", {}).get(scope, {}).get(kind)
+        doc = original if original is not None else self.default_layout(kind, sid or self.plugin._decision_pick_sid(), sample=True)
+        if doc.get("mode", "modules") != "modules" or mid in _managed_additions(doc, kind):
+            raise ValueError("当前布局已处理这项推荐")
+        if original is None and action["ignore"]:
+            new.setdefault("ignored_defaults", {})[kind] = sorted(self._ignored_defaults(kind) | {mid})
+        else:
+            if not action["ignore"]:
+                # 编辑器可在锚点间展示只读兼容块。按最近的后继定位，不落盘其它预览内容。
+                order = [m["id"] for m in normalize_layout(layout, kind)["modules"]]
+                if mid not in order:
+                    raise ValueError("缺少新增模块的位置")
+                following = set(order[order.index(mid) + 1:])
+                modules = doc["modules"]
+                at = next((i for i, m in enumerate(modules) if m["id"] in following), len(modules))
+                modules.insert(at, dict(item["module"], enabled=True))
+            doc["managed_additions"] = sorted(_managed_additions(doc, kind) | {mid})
+            normalize_layout(doc, kind)  # 校验容量，保留原稿，不写回归一化后的无关段落。
+            new.setdefault("layouts", {}).setdefault(scope, {})[kind] = doc
+        return self._commit_layouts(new, self._addition_migration())
+
+    def _addition_migration(self):
+        if "default_generations" in self._data or "ignored_defaults" in self._data:
+            return ""
+        if any(isinstance(doc, dict) and "managed_additions" in doc
+               for group in self._data.get("layouts", {}).values() for doc in group.values()):
+            return ""
+        return "prompt-additions"
+
     def save(self, kind, sid, layout, expected_revision):
         if not isinstance(expected_revision, str) or expected_revision != self.revision():
             return {"ok": False, "code": "REVISION_CONFLICT", "error": "提示词已变更，请重新读取后再保存；当前草稿未覆盖"}
         if kind not in KINDS:
             raise ValueError("kind 必须是 decision、reply 或 jev")
         clean = self._relabel(normalize_layout(layout, kind)) if layout is not None else None
+        if clean is not None:
+            self._validate_format_changes(kind, sid, clean)
         new = copy.deepcopy(self._data)
         scope = self._scope(sid)
         values = new.setdefault("layouts", {}).setdefault(scope, {})
@@ -2389,17 +3113,35 @@ class PromptLayouts:
         # 2026-11-18（J，用户 m11554）：提示改成按模块记——mods 是存盘那一刻每块默认稿的
         # 指纹，以后哪一块的默认稿改了，就只提那一块：还在用旧版默认的挂在模块旁边，
         # 自己改过正文的挂到顶上。seen_mods 记「这一版已经点掉 ✕」的模块。
-        owner = scope
-        if scope != "*" and new.get("layouts", {}).get(scope, {}).get(kind) is None:
-            owner = "*"
-        stamps = new.setdefault("notices", {}).setdefault(owner, {})
-        old = stamps.get(kind) if isinstance(stamps.get(kind), dict) else {}
+        # 单会话首次保存沿用它看到的全局基线；恢复继承也不能改全局的提示。
+        owner = self._notice_owner(kind, scope)
+        # 保存前也读原布局：旧客户端没带新字段，或用户刚删掉最后一张卡时，
+        # 不能把「已经选过」又当成「从未见过」。独立会话首次保存继承全局选择。
+        previous = self._data.get("layouts", {}).get(owner, {}).get(kind)
+        if clean is not None:
+            managed = _managed_additions(clean, kind)
+            if isinstance(previous, dict):
+                managed.update(_managed_additions(previous, kind))
+            else:
+                managed.update(self._ignored_defaults(kind))
+                managed.update(item["module"]["id"] for item in PROMPT_ADDITIONS.get(kind, ())
+                               if item["generation"] <= self._default_generation(kind))
+            if managed:
+                clean["managed_additions"] = sorted(managed)
+        elif scope == "*":
+            new.setdefault("default_generations", {})[kind] = PROMPT_GENERATION
+            new.get("ignored_defaults", {}).pop(kind, None)
+        stamps = new.setdefault("notices", {}).setdefault(scope, {})
+        old = self._data.get("notices", {}).get(owner, {}).get(kind)
+        old = old if isinstance(old, dict) else {}
         # 2026-11-18（J）：基线只跟着「正文已经和当前默认稿一致」的模块走。用户自己改过正文的
         # 模块保留旧基线，这样默认稿以后再改它还能再提一次；否则点一次「换成新版」保存之后，
         # 其它还没处理的模块提示会跟着一起消失。
         cur_mods = self._mod_fps(kind)
-        prev_mods = old.get("mods") if isinstance(old.get("mods"), dict) else {}
-        mods = dict(prev_mods) if prev_mods else dict(cur_mods)
+        cur = self.default_fp(kind)
+        prev_mods = (self._notice_baseline(kind, old, cur) if self._saved(kind, sid)
+                     else self._unsaved_baseline(kind))
+        mods = {**cur_mods, **prev_mods}
         for m in ((clean or {}).get("modules") or []):
             mid = str(m.get("id") or "")
             if mid and mid in cur_mods and self._mod_fp(m) == cur_mods[mid]:
@@ -2407,11 +3149,39 @@ class PromptLayouts:
         if clean is None:
             mods = dict(cur_mods)
         prev_seen = old.get("seen_mods") if isinstance(old.get("seen_mods"), dict) else {}
-        stamps[kind] = {"built_for": self.default_fp(kind),
+        stamps[kind] = {"built_for": cur,
                         "seen": str((old or {}).get("seen") or ""),
                         "mods": mods,
                         "seen_mods": dict(prev_seen)}
-        self._write(self.path, new)
+        # A previous Sticker Plus migration does not cover the new generic layout metadata.
+        migration = ""
+        if kind in ("reply", "decision") and clean:
+            for flag, tag in (("plugin_formats_managed", "plugin-formats"),
+                              ("sticker_plus_managed", "sticker-plus")):
+                if clean.get(flag) and not any(
+                        isinstance(v, dict) and isinstance(v.get(kind), dict) and v[kind].get(flag)
+                        for v in self._data.get("layouts", {}).values()):
+                    migration = tag
+                    break
+        if not migration and ((clean is None and scope == "*") or (clean or {}).get("managed_additions")):
+            migration = self._addition_migration()
+        return self._commit_layouts(new, migration)
+
+    def _commit_layouts(self, new, migration):
+        try:
+            if migration and self.path.is_file():
+                original = self.path.read_bytes()
+                if json.loads(original) != self._data:
+                    raise OSError("提示词原件已更改，请重新载入后再保存")
+                backup = self.path.with_name(f"{self.path.name}.before-{migration}-{time.time_ns()}.bak")
+                with backup.open("xb") as fp:
+                    fp.write(original)
+                if backup.read_bytes() != original or self.path.read_bytes() != original:
+                    raise OSError("提示词备份校验失败")
+            self._write(self.path, new)
+        except (OSError, ValueError):
+            logger.warning("[multi-decision] 提示词保存失败，保留原文件：%s", self.path, exc_info=True)
+            raise
         self._data = new  # 失败不修改内存，也不报告假成功。
         return {"ok": True, "revision": self.revision()}
 
@@ -2455,6 +3225,33 @@ class PromptLayouts:
             return "*"
         return scope
 
+    @staticmethod
+    def _previous_defaults(kind):
+        """上版有效的默认正文。更早留存的指纹未必反映读取时已做的兼容迁移。"""
+        if kind == "decision":
+            from .decision_phase import PRE_R106_DECISION_RULES, PRE_R106_FORMAT_HARD, PRE_R115_WHEN_NO
+            return {**PRE_R106_DECISION_RULES, "decision-format-hard": PRE_R106_FORMAT_HARD,
+                    "decision-skel-when-no": PRE_R115_WHEN_NO}
+        if kind == "jev":
+            from .jev_phase import PRE_R106_JEV_RULES
+            return PRE_R106_JEV_RULES
+        return {}
+
+    def _unsaved_baseline(self, kind):
+        if kind == "decision" and self._default_generation(kind) < 1:
+            from .decision_phase import PRE_R115_WHEN_NO
+            return {"decision-skel-when-no": self._mod_fp({"content": PRE_R115_WHEN_NO})}
+        return {}
+
+    def _notice_baseline(self, kind, stamp, cur):
+        saved = stamp.get("mods") if isinstance(stamp.get("mods"), dict) else {}
+        if stamp.get("seen") == cur or stamp.get("built_for") == cur:
+            return saved
+        # 早期存档可能只有整页指纹；仅补本次确实更新的块，不把其它自定义块算进去。
+        prior = {mid: self._mod_fp({"content": text}) for mid, text in self._previous_defaults(kind).items()}
+        return {**prior, **saved}
+
+
     def _notice(self, kind, sid, stored, doc=None):
         """默认稿改过时给提示：还在用旧版默认的那块挂在模块旁边，自己改过的挂到顶上。
 
@@ -2467,12 +3264,13 @@ class PromptLayouts:
             return {"show": False, "fp": "", "modules": []}
         cur = self.default_fp(kind)
         cur_mods = self._mod_fps(kind)
-        if not stored or not cur:
+        fallback = self._unsaved_baseline(kind) if not stored else {}
+        if (not stored and not fallback) or not cur:
             return {"show": False, "fp": cur, "modules": []}
         scope = self._scope(sid)
         stamp = self._data.get("notices", {}).get(self._notice_owner(kind, scope), {}).get(kind)
         stamp = stamp if isinstance(stamp, dict) else {}
-        saved = stamp.get("mods") if isinstance(stamp.get("mods"), dict) else None
+        saved = fallback or self._notice_baseline(kind, stamp, cur)
         if not saved:
             # 老记录只有整份指纹：按老规则给顶部提示，没有模块级提示。
             if str(stamp.get("seen") or "") == cur:
@@ -2486,10 +3284,11 @@ class PromptLayouts:
             mid = str(m.get("id") or "")
             if mid:
                 mine[mid] = m
-        labels = {}
+        previous = self._previous_defaults(kind)
+        defaults = {}
         try:
             for m in (self.default_layout(kind, "", migrate=False).get("modules") or []):
-                labels[str(m.get("id") or "")] = str(m.get("label") or "")
+                defaults[str(m.get("id") or "")] = m
         except Exception:
             logger.debug("[multi-decision] 取默认稿模块名失败", exc_info=True)
         items = []
@@ -2505,9 +3304,12 @@ class PromptLayouts:
             ufp = self._mod_fp(m)
             if ufp == cfp:
                 continue
+            default = defaults.get(mid, {})
+            stock = ufp == old or (mid in previous and m.get("content") == previous[mid])
+            inline = stock and m.get("type") == default.get("type")
             items.append({"id": mid,
-                          "label": labels.get(mid) or str(m.get("label") or ""),
-                          "mode": ("inline" if ufp == old else "top")})
+                          "label": str(default.get("label") or m.get("label") or ""),
+                          "mode": "inline" if inline else "top"})
         return {"show": any(it["mode"] == "top" for it in items), "fp": cur, "modules": items}
 
     def dismiss_notice(self, kind, sid="", module_id=""):
@@ -2587,7 +3389,7 @@ class PromptLayouts:
         tools = self._tools_text(opt) if hasattr(opt, "tools") else ""
         return {"persona": persona, "personas": personas, "tools": tools, "opt": opt}
 
-    def _tools_text(self, opt=None, sid="", names=None, head=None, rounds=None, calls=None):
+    def _tools_text(self, opt=None, sid="", names=None, head=None, rounds=None, calls=None, native=(), actual=None):
         """用户 m02159 图3：勾了哪个工具就写哪个。
 
         用户 m11103：决策链与回复链各有一份名单——names 给了就按它写（回复链走这条），
@@ -2599,7 +3401,8 @@ class PromptLayouts:
             if names is None:
                 opt = opt or self.plugin.decision_options(sid)
                 names = getattr(opt, "tools", None)
-            picked = dp.pick_tools(names)
+            ordinary = dp.pick_tools(names) if actual is None else [actual[n] for n in names if n in actual]
+            picked = list(ordinary) + list(native)
         except Exception:
             logger.exception("[multi-decision] 取工具清单失败，这一段留空")
             return ""
@@ -2640,13 +3443,31 @@ class PromptLayouts:
             logger.exception("[multi-decision] 拼工具说明失败")
             return ""
 
-    def _reply_tools_text(self, sid=""):
+    def _reply_tools_text(self, sid="", *, policy=None, withheld=None):
         """回复链只写它真正挂的那几个工具；还没勾过（None）就空着，跟以前一样。
 
-        用户 m13442 第 3 条：轮数取「回复侧最大循环轮数 − 1」——最后那一轮要留给
-        「看完工具结果再写回复」，不能把轮数全给工具。
+        工具轮数直接取设置值。最后读结果、写回复的一步由执行器另留。
         """
         names = self.reply_selected_tools()
+        native = ()
+        if policy is None and names:
+            try:
+                # 旧回复预览 / 回复测试没有最终工具表：按当前真的能取到的工具收名单，
+                # 免得已经禁用或卸载的工具还留着那段工具说明。
+                picked = {str(getattr(t, "name", "") or "")
+                          for t in self.plugin.decision_phase.pick_tools(names)}
+                names = [n for n in names if n in picked]
+            except Exception:
+                logger.debug("[multi-decision] 过滤未启用工具说明失败，按勾选名单继续", exc_info=True)
+        if policy is not None:
+            names = policy.get("selected", names)
+            native = policy["native"]
+            # 用户 m17221：原生工具的说明也只写勾上的那几个，取消的原生工具不能留在提示词里。
+            # selected 和 names 存的是工具名字符串，只有 native 存的是工具对象。
+            chosen = set(policy["names"] if names is None else names)
+            native = [t for t in native if str(getattr(t, "name", "")) in chosen]
+            available = set(policy["names"]) - policy["excluded"] - {t.name for t in native}
+            names = [n for n in (policy["names"] if names is None else names) if n in available]
         if names is None:
             return ""
         from .decision_phase import REPLY_TOOL_HEAD
@@ -2658,8 +3479,25 @@ class PromptLayouts:
             calls = int(limits.get("calls_per_turn") or 5)
         except Exception:
             logger.exception("[multi-decision] 读回复工具参数失败，工具说明按框架默认 5 轮写")
-        return self._tools_text(sid=sid, names=names, head=REPLY_TOOL_HEAD,
-                                rounds=max(1, rounds - 1), calls=max(1, calls))
+        text = self._tools_text(sid=sid, names=names, head=REPLY_TOOL_HEAD,
+                                rounds=max(1, rounds), calls=max(1, calls), native=native,
+                                actual=policy.get("actual") if policy is not None else None)
+        if withheld:
+            from .request_tool_catalog import without_tool_references
+            text = without_tool_references(text, withheld)
+        # 用户 m48037：追加说明按工具名跟本轮清单绑定——工具没启用就不写它的说明；
+        # 清单里有、原段却没带说明的，再用宿主原版常量补齐。
+        advice_names = list(dict.fromkeys(
+            list(names) + [str(getattr(t, "name", "") or "") for t in native]))
+        captured = self._tools_appends(sid)
+        fallback = ""
+        try:
+            from .request_tool_catalog import session_tool_advice
+            fallback = session_tool_advice(getattr(self.plugin, "ctx", None), advice_names)
+        except Exception:
+            logger.debug("[multi-decision] 拼会话工具说明失败，这一段按没有说明处理", exc_info=True)
+        advice = PromptLayouts._merge_tool_appends(captured or "", fallback, advice_names)
+        return "\n\n".join(p for p in (text, advice) if p)
 
     def _sysseg_part(self, kind, m, source_rows, seg_name, typ):
         """系统段里按记忆 / 时间分开的一格；正文、注入、framed 的算法与旧合并段一致。"""
@@ -2716,42 +3554,65 @@ class PromptLayouts:
                 "framed": [r["name"] for r in framed_rows],
                 "sources": [r["name"] for r in dyn_rows]}
 
-    def _dynamic_part(self, m):
+    def _dynamic_part(self, m, kind, sid, sample):
         """用户 m02993：动态段是能改的模板，正文拼在本轮 user 消息的最后，不进 system。"""
-        # 用户 m36396：决策那一块正文空着时不能回落到回复版的 <msg> 那段——按模块 id 认人。
-        from .decision_phase import DECISION_FORMAT_HARD
-        _mid = str(m.get("id") or "")
-        # 用户 m06706：JEV 只吐一个选择、不吐文本，格式强化那段对它没意义，正文空就真的空着。
-        _fallback = (DECISION_FORMAT_HARD if _mid.startswith("decision-")
-                     else ("" if _mid.startswith("jev-") else DYNAMIC_TEMPLATE_DEFAULT))
-        text = m["content"] or _fallback
+        template = text = m["content"]
+        example = ""
+        if kind == "decision":
+            from .decision_phase import DECISION_FORMAT_HARD, render_decision_format
+            template = text or DECISION_FORMAT_HARD
+            text, example = render_decision_format(template, bot_name(self.plugin, sid))
+        elif kind == "reply" and not text and not any(
+                item["module"]["id"] == m["id"] for item in PROMPT_ADDITIONS.get(kind, ())):
+            text = DYNAMIC_TEMPLATE_DEFAULT
         # 用户 m10297 图1：关掉启用时 inject 也要跟着假，否则关掉的模板照样拼进 user 末尾。
-        return {"id": m["id"], "label": m["label"], "name": "dynamic", "type": "dynamic",
-                "text": text, "chars": len(text), "dynamic": True,
-                "inject": bool(m["enabled"])}
+        part = {"id": m["id"], "label": m["label"], "name": "dynamic", "type": "dynamic",
+                "text": text, "chars": len(text), "dynamic": True, "inject": bool(m["enabled"])}
+        if sample and example:
+            # 编辑区始终拿模板（包括空正文回退），只读示例与实际请求共用同一份 JSON。
+            part["display_text"] = template
+            if part["inject"]:
+                part["decision_example"] = example
+        return part
 
     def _module_part(self, m, sid, context, kind, sample):
-        """用户 m02800：模块段——正文由注册表里的模块现给，拼在本轮消息末尾。
-
-        模块没注册、渲染抛错、返回空串都只让这一段变空，不影响别的段。
-        """
+        """Render the registered body in its declared request layer."""
         key = str(m.get("key") or "")
+        if key == "summary_task":
+            sid = (context or {}).get("summary_task_sid", sid)
         reg = getattr(self.plugin, "prompt_modules", None)
+        system = False
         text = ""
         if reg is not None and key:
             try:
-                text = reg.render(key, {"sid": sid, "kind": kind,
-                                        "sample": bool(sample),
-                                        "request": (context or {}).get("request")})
+                system = reg.location(key) == "system"
+                if reg.supports(key, kind):
+                    ctx = {"sid": sid, "kind": kind, "sample": bool(sample),
+                           "enabled": bool(m.get("enabled", True)), "request": (context or {}).get("request")}
+                    if key == PRESET_LIST_MODULE:
+                        policy = ((context or {}).get("subagent_policy")
+                                  or (context or {}).get("reply_tool_policy") or {})
+                        # 用户 m11792：页面勾选存在 prompt_subagents.json，跟布局里的排除项合并。
+                        merged = list(dict.fromkeys(
+                            list(excluded_preset_ids(m.get("excluded_presets")))
+                            + self.subagent_excluded(kind)))
+                        ctx.update(subagent_choices=policy.get("presets", ()),
+                                   excluded_presets=merged)
+                    text = reg.render(key, ctx)
             except Exception:
                 logger.exception("[multi-decision] 提示词模块 %s 渲染失败，这一段跳过", key)
                 text = ""
         text = str(text or "")
-        return {"id": m["id"], "label": m["label"], "name": key or "module",
+        part = {"id": m["id"], "label": m["label"], "name": key or "module",
                 "type": "module", "text": text, "chars": len(text),
-                "dynamic": True,
-                "inject": bool(m.get("enabled", True)) and bool(text),
-                "inject_text": text}
+                "dynamic": not system,
+                "inject": not system and bool(m.get("enabled", True)) and bool(text),
+                "inject_text": "" if system else text,
+                # 用户 m26574：预览时补出来给页面看的正文，真发请求不注入这一段。
+                "sample_only": bool(sample) and bool(text)}
+        if system:
+            part["location"] = "system"
+        return part
 
     def _plugin_texts(self, sid, context=None):
         """用户 m21698：记忆插件追加的两段正文——固定说明 + 每轮都变的上下文。
@@ -2782,9 +3643,6 @@ class PromptLayouts:
             part["inject"] = bool(m.get("enabled", True)) and bool(live)
             part["inject_text"] = str(live or "")
         return part
-    def _plugin_seg_sample(self, sid, key):
-        """预览用：这一轮没抓到真实正文时，拿上一次抓到的正文顶位（实现在 state/plugin_seg_cards.py）。"""
-        return self.plugin_seg_cards.sample(sid, key)
 
     def _plugin_seg_part(self, m, sid, context=None, kind=""):
         """用户 m20722：别的插件注入的段——正文原样放回，这里只决定它放在哪（实现在 state/plugin_seg_cards.py）。"""
@@ -2800,7 +3658,8 @@ class PromptLayouts:
         """
         ctx = dict(context or {})
         try:
-            ctx["tools"] = self._reply_tools_text(sid)
+            if not ctx.get("reply_tool_policy"):
+                ctx["tools"] = self._reply_tools_text(sid)
         except Exception:
             logger.debug("[multi-decision] 取回复链工具说明失败，占位符按原上下文", exc_info=True)
         out = []
@@ -2816,12 +3675,25 @@ class PromptLayouts:
         return out
 
     def _render(self, kind, sid, layout, context, rows=None, sample=False,
-                with_placeholders=False):
+                with_placeholders=False, with_inactive=False):
         layout = normalize_layout(layout, kind)
+        # 自检告警只影响无法识别的原生格式，不改用户布局，也不恢复整段。
+        task_sid = (context or {}).get("summary_task_sid", sid)
+        hidden = self.hidden_modules(kind, task_sid)
+        timing_module = (kind in ("reply", "decision") and kind == summary_task_kind(self.plugin, task_sid)
+                         and "summary_task" not in hidden)
         if layout["mode"] == "text":
             txt = layout["text"]
             parts = [{"id": "full-text", "label": "单段文本", "type": "text", "name": "custom_system", "text": txt, "chars": len(txt)}] if txt else []
+            if timing_module:
+                task = module("module-summary_task", "module", "智能裁切任务", "summary_task")
+                part = self._module_part(task, sid, context, kind, sample)
+                if part["text"]:
+                    parts.append(part)
             return {"ok": True, "system": txt, "parts": parts, "chars": len(txt), "warnings": [],
+                    "inactive": [],
+                    "disabled_parts": [],
+                    "all_parts": (list(parts) if with_inactive else []),
                     "placeholders": (self._placeholder_rows(sid, context, {})
                                      if with_placeholders else []),
                     "source": "同源单段装配"}
@@ -2834,34 +3706,104 @@ class PromptLayouts:
         # 2026-11-21（J）：只有设置页要这份清单，真实请求不算——省掉每轮一次回复链工具说明。
         placeholders = self._placeholder_rows(sid, context, by_name) if with_placeholders else []
         parts, warnings, inactive = [], [], []
-        for m in layout["modules"]:
+        disabled_parts, display_parts = [], []
+        providers = context.get("disabled_providers", {})
+        format_disabled = _disabled_format_tags(layout, providers) if kind == "reply" else None
+        references = None
+        elements = context.get("preview_supported_elements") if sample and kind == "reply" else None
+        unsupported = {part for part, tags in _FORMAT_TAG_GROUPS if elements is not None
+                       and part != "text" and set(tags).isdisjoint(elements)
+                       and not (part == "sticker_plus" and "sticker" in elements)}
+        if format_disabled is not None and unsupported:
+            format_disabled |= frozenset(tag for tag, part in _FORMAT_TAG_TO_PART.items() if part in unsupported)
+        format_values = context.get("format_tags")
+        if format_values is None:
+            format_values = self._cached_preview_tags(context.get("format_scope") or sid) or {}
+        if kind == "reply" and sample:
+            row = by_name.get("format", {})
+            preview_whole = context.get("preview_format")
+            if preview_whole is None:
+                preview_whole = self._format_preview_text(context.get("format_scope") or sid,
+                                                          row.get("text", ""), tag_values=format_values or None)
+            known = row.get("format_known", bool(format_values) or elements is not None)
+            formats = context.get("plugin_formats") or getattr(format_values, "formats", None)
+            preview_parts = self._selected_format(preview_whole, format_disabled, live=known,
+                                                  formats=formats, layout=layout) or {}
+
+        def emit(part):
+            # 用户 m25676：预览可以额外带上未启用的块；真实请求仍只走 parts。
+            if target is disabled_parts:
+                part = dict(part, inactive=True)
+            if with_inactive:
+                target.append(dict(part, _mi=mi))
+            else:
+                target.append(part)
+
+        plugin_formats = {f.key: f for f in context.get("plugin_formats", ())}
+        emitted_formats = set()
+        for mi, m in enumerate(layout["modules"]):
+            # Hide before inactive previews are built; keep the saved module and its text intact.
+            if kind == "decision" and m["type"] == "final_hint" and not context.get("decision_hint_available"):
+                continue
+            if m["type"] == "module":
+                if m["key"] in hidden:
+                    continue
+                if timing_module and m["key"] == "summary_task":
+                    if any(p.get("name") == "summary_task" for p in parts):
+                        continue
+                    m = dict(m, enabled=True)
+            target = parts
             # 用户 m06721 图1：关掉「启用」的段一律不进预览，系统动态段也不例外——
             # 以前为了让卡片能看见内容，这一格关着也照常渲染，结果开关关了右边还留着整段字。
             # 用户 m10297 图1：可关掉之后左边卡片又变成「0 字 / 空白」——这两格（系统动态段 /
             # 动态段）本来就是「给你看这一轮会收到什么」的展示位，所以另记一份 inactive：
             # 不注入、不进右侧预览拼接，但卡片照实显示它的字数与正文。
+            provider_off = m["type"] == "framework" and m["key"].split("#")[0] in providers
+            if provider_off:
+                m = dict(m, enabled=False)  # Effective state only; the user's checkbox survives reload.
             if not m["enabled"]:
+                part = None
                 if m["type"] == "system_memory":
-                    inactive.append(self._sysmem_part(kind, m, source_rows))
+                    part = self._sysmem_part(kind, m, source_rows)
                 elif m["type"] == "system_time":
-                    inactive.append(self._systime_part(kind, m, source_rows))
+                    part = self._systime_part(kind, m, source_rows)
                 elif m["type"] == "system_dynamic":
-                    inactive.append(self._sysdyn_part(kind, m, source_rows))
+                    part = self._sysdyn_part(kind, m, source_rows)
                 elif m["type"] == "dynamic":
-                    inactive.append(self._dynamic_part(m))
+                    part = self._dynamic_part(m, kind, sid, sample)
                 elif m["type"] in ("plugin_memory", "plugin_memory_ctx"):
-                    inactive.append(self._plugin_part(m, sid, context))
+                    part = self._plugin_part(m, sid, context)
                 elif m["type"] == "module":
-                    inactive.append(self._module_part(m, sid, context, kind, sample))
+                    part = self._module_part(m, sid, context, kind, sample)
                 elif m["type"] == "plugin_seg":
-                    inactive.append(self._plugin_seg_part(m, sid, context, kind))
-                continue
+                    if kind == "jev":
+                        continue
+                    part = self._plugin_seg_part(m, sid, context, kind)
+                if part is not None:
+                    inactive.append(part)
+                    if with_inactive:
+                        target = disabled_parts
+                        emit(dict(part, inactive=True))
+                    continue
+                # 用户 m25676：文本/自定义/框架等块关掉后以前不生成预览，
+                # 现在开启「预览未启用」时也按原位置生成，正文只进 disabled_parts。
+                if not with_inactive:
+                    continue
+                target = disabled_parts
             typ, key, text = m["type"], m["key"], ""
+            sticker_provider_id = 0
             pre_text = ""
             if typ == "text":
                 text = m["content"]
             elif typ == "custom":
                 text = self.template_text(key)
+                pre_text = text  # 占位符原文：下面编辑框要按它换回 {{sticker_list}}
+                if re.search(r"\{\{\s*(?:message_types|root_tags|sticker_list)\s*\}\}", text or ""):
+                    # 用户 m16663：自定义模板里的占位符请求时现填，预览也按这一刻的清单填；
+                    # 左边卡片正文由下面的 _sticker_display_text 换回占位符。
+                    text = self._fill_tag_values(
+                        text, preview=sample,
+                        tags=format_values)
                 if not text:
                     warnings.append(m["label"] + "指向的自定义模板已被删除，这一段不注入")
                     continue
@@ -2896,22 +3838,74 @@ class PromptLayouts:
                     text = next((r["text"] for _k, r in by_name.items() if seg_key(r["name"]) == "persona"), "")
             elif typ == "tools":
                 # 用户 m02159 图3：工具名单不单独成项，统一注进「工具说明」这一段下面；
-                # 勾过就按勾的写，没勾过才沿用框架原段（回复轮框架自己会给一段）。
-                text = context.get("tools") or next((r["text"] for _k, r in by_name.items() if seg_key(r["name"]) == "tools"), "")
-            elif typ == "framework":
-                # 用户 m23323：本地默认副本里有就用它，装配不再被「这一刻框架给没给」牵着走。
-                text = self._defaults_text(key)
+                # 勾过就按勾的写；没勾过时预览/决策沿用框架原段的抬头（后面没有正文），
+                # 真实回复请求则留一个空位给宿主工具表——别把框架的抬头抄进去跟宿主重复。
+                text = context.get("tools") or ""
+                if not text and kind == "reply" and not sample and (context or {}).get("request") is not None:
+                    text = "\n"  # Leave the enabled slot for the final host ToolSet.
                 if not text:
-                    suffix = format_part_suffix(key)
-                    text = (format_part_text(by_name.get("format", {}).get("text", ""), suffix)
-                            if suffix else by_name.get(key, {}).get("text", ""))
-                if key == "format" and sample:
-                    # 用户 m00998 第 3 条：预览里把两个标签占位符换成框架这一刻真会给的内容，
-                    # 别再显示那句「由框架自动填写」的说明。真实请求不走这里。
-                    text = self._format_preview_text(sid, text)
-                elif format_part_suffix(key) and sample:
-                    # 用户 m00954：拆开的每一段按同一份实时标签切，预览口径跟整段时一致。
-                    text = self._format_preview_part(sid, key, text)
+                    text = next((r["text"] for _k, r in by_name.items() if seg_key(r["name"]) == "tools"), "")
+            elif typ == "framework" and kind == "decision":
+                item = plugin_formats.get(key)
+                if item is None:
+                    continue
+                m = dict(m, label=item.card_label)
+                text = item.body
+                # A pasted tag, a legacy name match or a different provider is descriptive only.
+                if (m["enabled"] and key == "format:sticker_plus" and item.projected_plus
+                        and decision_sticker_ready(getattr(self.plugin, "ctx", None), item.instance_id)):
+                    from .decision_phase import DECISION_STICKER_RULE
+                    text += "\n\n" + DECISION_STICKER_RULE
+                    sticker_provider_id = item.instance_id
+            elif typ == "framework":
+                suffix = format_part_suffix(key)
+                if suffix == "sticker_plus" or PLUGIN_SUFFIX.fullmatch(suffix):
+                    if sample and (suffix in unsupported or not preview_parts.get(suffix)):
+                        continue
+                    if m["enabled"]:
+                        if suffix in emitted_formats:
+                            continue
+                        emitted_formats.add(suffix)
+                if format_disabled is not None and seg_key(key.split("#")[0]) == "format":
+                    continue  # A leftover whole card cannot bypass a split layout.
+                if kind == "reply" and (suffix or key == "format") and "format_parts" in context:
+                    text = ((context["format_parts"] or {}).get(suffix, "") if suffix
+                            else context["format_whole"])
+                    if suffix and not text.strip():
+                        # 其它钩子还可能新增标签。只为已开启的块留空位，末钩子会移除空位。
+                        if context.get("late_format"):
+                            emit({"id": m["id"], "name": key, "text": "", "chars": 0, "type": typ,
+                                  "label": m["label"]})
+                        continue
+                elif sample and kind == "reply":
+                    text = by_name.get(key, {}).get("text", "")
+                    if key == "format":
+                        text = preview_whole
+                    elif suffix:
+                        text = preview_parts.get(suffix, "")
+                else:
+                    text = self._defaults_text(key)
+                    if not text:
+                        text = (format_part_text(by_name.get("format", {}).get("text", ""), suffix,
+                                                 allow_missing=True)
+                                if suffix else by_name.get(key, {}).get("text", ""))
+                if kind == "reply" and sample and suffix and (provider_off or suffix in unsupported or not text.strip()):
+                    if with_inactive:
+                        # Never feed reference descriptions back into active parts or the tag cache.
+                        if references is None:
+                            from .request_tool_catalog import native_format_references
+                            references = native_format_references(getattr(self.plugin, "ctx", None),
+                                                                  context.get("format_scope", ""))
+                        status = "provider_disabled" if provider_off else (
+                            "unsupported" if suffix in unsupported else "unavailable")
+                        description = "\n".join(text for name, text in references.items()
+                                                if _FORMAT_TAG_TO_PART.get(name) == suffix)
+                        shown = description or text
+                        inactive_target = disabled_parts if target is disabled_parts else display_parts
+                        inactive_target.append({"id": m["id"], "label": m["label"], "name": key,
+                                              "type": typ, "text": shown, "chars": len(shown),
+                                              "display_only": status, "inactive": True, "_mi": mi})
+                    continue
                 if kind == "reply" and key == "output":
                     # 用户 m13442 第 4 条：预览里也显示插件接管后的轮数 / 单轮工具数。
                     text = self._rewrite_agent_limits(text, sid)
@@ -2920,34 +3914,37 @@ class PromptLayouts:
                     continue
             elif typ == "realtime_marker":
                 # 用户 m02159 图1：实时窗口只是位置说明 + 一段假聊天记录，不进 system。
-                parts.append({"id": m["id"], "label": m["label"], "name": "realtime", "type": typ,
-                              "text": m["content"] or REALTIME_NOTE, "chars": 0, "dynamic": True})
+                emit({"id": m["id"], "label": m["label"], "name": "realtime", "type": typ,
+                      "text": m["content"] or REALTIME_NOTE, "chars": 0, "dynamic": True})
                 continue
             elif typ == "system_memory":
-                parts.append(self._sysmem_part(kind, m, source_rows))
+                emit(self._sysmem_part(kind, m, source_rows))
                 continue
             elif typ == "system_time":
-                parts.append(self._systime_part(kind, m, source_rows))
+                emit(self._systime_part(kind, m, source_rows))
                 continue
             elif typ == "system_dynamic":
                 # 用户 m10297 图1：算法搬进 _sysdyn_part，跟「关掉启用」时给卡片看的那份共用。
-                parts.append(self._sysdyn_part(kind, m, source_rows))
+                emit(self._sysdyn_part(kind, m, source_rows))
                 continue
 
             elif typ == "final_hint":
                 # 用户 m8xxx：只给预览看的一块——正文由客户端包装在最后一步替换进 messages。
                 text = str(m["content"] or FINAL_HINT_DEFAULT)
-                parts.append({"id": m["id"], "label": m["label"], "name": "final_hint",
-                              "type": "final_hint", "text": text, "chars": len(text),
-                              "dynamic": True, "inject": False})
+                if kind == "decision" and not text.strip():
+                    text = FINAL_HINT_DEFAULT
+                emit({"id": m["id"], "label": m["label"], "name": "final_hint",
+                      "type": "final_hint", "text": text, "chars": len(text),
+                      "dynamic": True, "inject": False})
                 continue
             elif typ == "module":
-                # 用户 m02800：模块段跟动态段一样拼在本轮消息末尾，不进 system。
-                parts.append(self._module_part(m, sid, context, kind, sample))
+                part = self._module_part(m, sid, context, kind, sample)
+                if part.get("dynamic") or part["text"]:
+                    emit(part)
                 continue
             elif typ == "dynamic":
                 # 用户 m02993：动态段是能改的模板，正文拼在本轮 user 消息的最后，不进 system。
-                parts.append(self._dynamic_part(m))
+                emit(self._dynamic_part(m, kind, sid, sample))
                 continue
             elif typ in ("plugin_memory", "plugin_memory_ctx"):
                 # 用户 m21698：记忆插件追加的两段——固定说明进 system（跟在工具说明后面），
@@ -2955,27 +3952,33 @@ class PromptLayouts:
                 part = self._plugin_part(m, sid, context)
                 if not part["text"]:
                     continue
-                parts.append(part)
+                emit(part)
                 continue
             elif typ == "plugin_seg":
                 # 用户 m20722：别的插件注入的段——原样放回，不重造 Prompt。
+                # 用户本轮图4：JEV 提示词不注入插件（旧布局有卡也不渲染）。
+                if kind == "jev":
+                    continue
                 part = self._plugin_seg_part(m, sid, context, kind)
                 if not part["text"]:
                     continue
-                parts.append(part)
+                emit(part)
                 continue
             if typ in ("text", "custom", "decision_prompt", "decision_format") and text:
                 # 用户 m23323：自写文本里可以写 {{persona}} / {{identity}} / {{tools}} /
                 # {{memory}} / {{time}} 这类框，请求时按这一轮的真实内容替换。
-                pre_text = text
+                pre_text = pre_text or text
                 text = self.fill_tokens(text, kind, sid, context, by_name)
             if text == "":
                 # 用户 m02159：人格留空、工具没勾都是正常状态（模块上就写着会跳过），不该刷警告。
-                if typ not in BODY_TYPES and typ not in ("persona", "tools"):
+                if (typ not in BODY_TYPES and typ not in ("persona", "tools")
+                        and not (typ == "framework" and format_part_suffix(key))):
                     warnings.append(m["label"] + "暂缺同会话来源，未借用其它会话或生成替身")
                 continue
             name = by_name.get(key, {}).get("name", key) or ({"identity": "accounts", "persona": "persona", "tools": "tools"}.get(typ)) or m["id"]
             part = {"id": m["id"], "label": m["label"], "name": name, "type": typ, "text": text, "chars": len(text)}
+            if sticker_provider_id and not sample:
+                part["_sticker_provider_id"] = sticker_provider_id
             if kind == "reply" and key == "output" and typ == "framework":
                 # 用户 m11934：块里显示占位符，预览和真实请求仍是插件当前数字。
                 part["display_text"] = _agent_limit_display(text)
@@ -2989,11 +3992,37 @@ class PromptLayouts:
                     and re.search(r"\{\{\s*sticker_list\s*\}\}", pre_text)):
                 # 用户 m16663：自定义模板里存的仍是 {{sticker_list}}；填入当前清单后编辑框要换回
                 # 占位符，否则再保存一次就把这一刻的清单烤进模板，以后加表情也不更新了。
-                part["display_text"] = _sticker_display_text(text)
+                part["display_text"] = _sticker_display_text(
+                    text, format_values)
             if typ == "framework" and sample and format_part_suffix(key) == "sticker":
                 # 用户 m16663：编辑框显示专用占位符；预览正文仍是这一刻填好的表情清单。
-                part["display_text"] = _sticker_display_text(text)
-            parts.append(part)
+                part["display_text"] = _sticker_display_text(
+                    text, format_values)
+            if (sample and kind == "reply" and typ == "framework" and format_part_suffix(key) == "rules"
+                    and not (format_values.get("root_tags") or "").strip()):
+                # 仅在宿主确实留了根标签槽的位置显示占位符。不能猜空行，也不能把
+                # 模板中的其它变量、过滤掉的规则或用户修改过的内容带回正文。
+                raw = by_name.get("format", {}).get("template", "")
+                if re.search(r"\{\{\s*root_tags\s*\}\}", raw):
+                    token = _tag_token("root_tags")
+                    shown = self._fill_tag_values(raw, preview=False, tags=dict(format_values, root_tags=token))
+                    rules = (self._selected_format(shown, format_disabled, live=known) or {}).get("rules", "")
+                    if token in rules and rules.replace(token, "").strip("\n") == text:
+                        part["display_text"] = rules
+            emit(part)
+        if timing_module and not any(p.get("name") == "summary_task" for p in parts):
+            task = module("module-summary_task", "module", "智能裁切任务", "summary_task")
+            part = self._module_part(task, sid, context, kind, sample)
+            if part["text"]:
+                parts.append(part)
+        all_parts = []
+        if with_inactive:
+            # 用户 m25676：按 layout 原顺序合并启用与未启用块，供右栏「预览未启用」插入原位。
+            ordered = sorted(parts + disabled_parts + display_parts, key=lambda p: p.get("_mi", 10 ** 9))
+            clean = lambda p: {k: v for k, v in p.items() if k != "_mi"}
+            all_parts = [clean(p) for p in ordered]
+            parts = [clean(p) for p in parts]
+            disabled_parts = [clean(p) for p in disabled_parts]
         # 回复引用已含 Prompt.end；用户自写文本也是精确字串，不在第二处另造分隔符。
         # dynamic_marker 只是位置提示，不参与 system 拼接。
         # 用户 m23323 图3：段与段之间统一留一个空行——以前回复侧是直接首尾相接，
@@ -3006,6 +4035,8 @@ class PromptLayouts:
                 # 用户 m10297 图1：被「启用」关掉的展示段（系统动态段 / 动态段）放在这里，
                 # 只给左边卡片显示字数与正文，不参与 system 拼接、也不进右侧预览。
                 "inactive": inactive,
+                "disabled_parts": disabled_parts,
+                "all_parts": all_parts,
                 "placeholders": placeholders,
                 "source": self._source_label(sid, sample)}
 
@@ -3105,7 +4136,8 @@ class PromptLayouts:
         if state.get("key") != key:
             state["key"] = key
             state["step"] = int(state.get("step") or 0) + 1
-        step = int(state.get("step") or 0)
+        budget = getattr(request, "_mdp_reply_budget", None)
+        step = budget["done"] + 1 if budget else int(state.get("step") or 0)
         if step < rounds:
             return None
         body = text.strip()
@@ -3206,15 +4238,58 @@ class PromptLayouts:
         return self._render("jev", sid, doc,
                             await self._context(sid, opt, doc, persona=(persona or None)))
 
-    async def assemble_decision(self, sid, opt=None, layout=None):
+    def _decision_tool_context(self, context, sid, doc, picked_tools):
+        # Tool descriptions (including preview-only native controls) are not executable.
+        actual = {t.name: t for t in picked_tools}
+        opt = context["opt"]
+        context["tools"] = self._tools_text(opt, sid=sid, names=list(actual), actual=actual)
+        switches = [m.get("enabled", True) for m in doc.get("modules", ()) if m.get("type") == "tools"]
+        context["decision_hint_available"] = (
+            getattr(opt, "tool_rounds", 0) > 0 and (not switches or any(switches))
+            and any(callable(getattr(t, "execute", None)) for t in actual.values()))
+
+    async def assemble_decision(self, sid, opt=None, layout=None, *, picked_tools=None, raw_sid=""):
         doc = self.layout("decision", sid)[0] if layout is None else layout
         # 用户 m10789：决策请求没有框架现成的 system 可用，也在这一刻现造，不读上一轮快照。
         await self.refresh_live(sid)
-        return self._render("decision", sid, doc, await self._context(sid, opt, doc))
+        context = await self._context(sid, opt, doc)
+        raw = raw_sid or ""
+        if not raw:
+            try:
+                from .request_tool_catalog import resolve_scope
+                raw = await resolve_scope(getattr(self.plugin, "ctx", None), sid)
+            except Exception:
+                raw = ""
+        context["subagent_policy"] = await self.subagent_policy_for(raw)
+        if picked_tools is None:
+            from .request_tool_catalog import decision_tools
+            picked_tools = await decision_tools(self.plugin.decision_phase, getattr(context["opt"], "tools", ()), sid, raw)
+        self._decision_tool_context(context, sid, doc, picked_tools)
+        if doc.get("mode") == "modules" and any(
+                m.get("type") == "framework" and m.get("enabled") and _plugin_format_key(m.get("key"))
+                for m in doc.get("modules", ())):
+            _, tags, _ = await self._format_projection(getattr(self.plugin, "ctx", None), raw)
+            context["plugin_formats"] = getattr(tags, "formats", ())
+        return self._render("decision", sid, doc, context)
 
     def preview_reply(self, sid="", layout=None):
         doc = self.layout("reply", sid)[0] if layout is None else layout
-        return dict(self._render("reply", sid, doc, {"tools": self._reply_tools_text(sid)}, sample=True), sid=sid)
+        doc = self._with_sticker_plus(normalize_layout(doc, "reply"))
+        context = {"tools": self._reply_tools_text(sid), "format_scope": sid,
+                   "disabled_providers": disabled_format_providers(getattr(self.plugin, "ctx", None))}
+        try:
+            from core.tag import tag_registry
+            from .request_tool_catalog import supported_elements
+            ctx = getattr(self.plugin, "ctx", None)
+            observed = self._format_observed.get(sid, ()) if supported_elements(ctx, sid) is not None else ()
+            registered = (*tag_registry.get_all(), *tag_registry.get_all_root())
+            values = tag_values(ctx, tag_registry, registered, observed)
+            formats = getattr(values, "formats", ())
+            context["plugin_formats"] = formats
+            doc = self._with_plugin_formats(doc, formats)
+        except (ImportError, AttributeError, TypeError):
+            logger.debug("No synchronous plugin format projection available", exc_info=True)
+        return dict(self._render("reply", sid, doc, context, sample=True), sid=sid)
 
     async def prefetch_personas(self, sid="", layout=None):
         """用户 m23323 图2：真实回复这一路是同步装配，人格正文没预热就整段丢弃。
@@ -3242,6 +4317,74 @@ class PromptLayouts:
         if len(self._personas_pre) > 64:
             self._personas_pre.pop(next(iter(self._personas_pre)))
         return got
+    def _tools_appends(self, sid):
+        """取本轮重建前宿主 tools 段里追加的整段原文。
+
+        用户 m46881：不按工具名做白名单，也不改写内容；只摘掉标题和记忆插件
+        的 memory_add 段（后者由 plugin_memory 模块单独接回）。没有重建前
+        原段时返回 None，由调用方退回已知会话工具说明。
+        """
+        src = self._sources.get(normalize_sid(sid)) or {}
+        if "框架请求" not in str(src.get("source") or ""):
+            return None
+        rows = [r for r in (src.get("rows") or []) if str(r.get("name") or "") == "tools"]
+        if not rows:
+            return None
+        body = "\n".join(str(r.get("text") or "") for r in rows)
+        return self._tools_appends_text(body)
+
+    @staticmethod
+    def _tools_appends_text(text):
+        """去掉 tools 标题与 memory_add 段，保留其余原样追加。"""
+        body = str(text or "")
+        lines = body.splitlines()
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        if lines and lines[0].lstrip().startswith("## Tools 说明"):
+            lines.pop(0)
+        body = "\n".join(lines).strip()
+        if not body:
+            return ""
+        starts = [i for m in ("使用 memory_add", "Use memory_add") if (i := body.find(m)) >= 0]
+        if starts:
+            start = min(starts)
+            rest = body[start:]
+            nxt = re.search(r"\n(?=###\s+\S+\s+工具说明)", rest)
+            body = (body[:start] + (rest[nxt.start():] if nxt else "")).strip()
+        return body
+
+    _TOOL_APPEND_HEAD = re.compile(r"(?m)^###\s+(\S+)\s+工具说明\s*$")
+
+    @classmethod
+    def _split_tool_appends(cls, text):
+        """把追加段拆成「无归属的前言」和逐个「工具名 → 整块」的说明。"""
+        body = str(text or "").strip()
+        if not body:
+            return "", []
+        heads = list(cls._TOOL_APPEND_HEAD.finditer(body))
+        if not heads:
+            return body, []
+        prefix = body[:heads[0].start()].strip()
+        blocks = []
+        for index, head in enumerate(heads):
+            end = heads[index + 1].start() if index + 1 < len(heads) else len(body)
+            blocks.append((head.group(1), body[head.start():end].strip()))
+        return prefix, blocks
+
+    @classmethod
+    def _merge_tool_appends(cls, captured, fallback, active_names):
+        """只留启用工具的追加说明；原段没有的，用宿主原版补齐。"""
+        active = {str(name).strip() for name in (active_names or ()) if str(name).strip()}
+        prefix_c, blocks_c = cls._split_tool_appends(captured)
+        prefix_f, blocks_f = cls._split_tool_appends(fallback)
+        merged, seen = [], set()
+        for name, block in blocks_c + blocks_f:
+            if name in active and name not in seen and block:
+                merged.append(block)
+                seen.add(name)
+        parts = [part for part in [prefix_c or prefix_f] + merged if part]
+        return "\n\n".join(parts).strip()
+
     @staticmethod
     def _tools_extra_text(text):
         """从一段 tools 正文里摘出记忆插件追加的部分（「使用 memory_add …」之后）。"""
@@ -3300,14 +4443,92 @@ class PromptLayouts:
                 continue
         return prompts
 
+    def finalize_reply_tool_text(self, request, sid, final, withheld):
+        """Update only managed tool text; preserve user-authored modules and position."""
+        from .request_tool_catalog import without_tool_references
+
+        prompts = getattr(request, "system_prompt", None)
+        if not isinstance(prompts, list):
+            return
+        policy = {"names": tuple(final), "selected": tuple(final), "excluded": frozenset(),
+                  "native": (), "actual": final}
+        text = self._reply_tools_text(sid, policy=policy, withheld=withheld)
+        old = str(getattr(request, "_mdp_generated_tool_text", "") or "").strip()
+        out = []
+        for prompt in prompts:
+            name = str(getattr(prompt, "name", "") or "")
+            body = str(getattr(prompt, "content", "") or "")
+            if seg_key(name) == "tools":
+                extra = self._split_tools_extra(self._tools_extra_text(body))[0]
+                new = "\n\n".join(p for p in (text, without_tool_references(extra, withheld)) if p)
+                if not new:
+                    continue
+                prompt.content, prompt.end = _pad_seg(new), ""
+            elif old and old in body:
+                prompt.content = body.replace(old, text)
+            out.append(prompt)
+        request.system_prompt = out
+
+    def finalize_reply_format(self, request, sid, tag_set):
+        """末钩子：只替换自己建的原生卡片，保留其它插件追加的对象和用户顺序。"""
+        plan = getattr(request, "_mdp_format_plan", None)
+        if not plan:
+            return
+        source, disabled, slots, doc = plan
+        tags = self.remember_tag_set(tag_set, sid=getattr(request, "_mdp_format_scope", "") or sid)
+        initial = request._mdp_format_tags
+        providers = disabled_format_providers(getattr(self.plugin, "ctx", None))
+        # A provider can stop between the initial and final hooks, even if TagSet is unchanged.
+        vetoed = {format_part_suffix(key) for key in providers}
+        stopped = vetoed.difference(disabled)
+        if stopped:
+            disabled = disabled | stopped
+            if tags is None:
+                tags = initial
+        formats = getattr(tags, "formats", ())
+        if stopped or (tags is not None and (tags != initial or formats != getattr(initial, "formats", ()))):
+            body = self._render_format_prompt(source, tags)
+            self._check_format_template(body, "发送前复核", source.content, sid=sid)
+            updated = self._with_plugin_formats(doc, formats)
+            parts = self._format_request_parts({"format": [source]}, tags, disabled=disabled, layout=updated) or {}
+            for prompt, suffix in slots:
+                text = "" if FORMAT_PART_PREFIX + suffix in providers else parts.get(suffix, "")
+                prompt.content = _pad_seg(text) if text else ""
+            # First sighting in a later hook: insert only new cards. Reassembling
+            # the entire request would discard other hooks' edits and additions.
+            if len(updated["modules"]) > len(doc["modules"]):
+                from .reply_prompt import Prompt
+                output = request.system_prompt
+                positions = {id(p): i for i, p in enumerate(output)}
+                placed = {suffix: positions[id(p)] for p, suffix in slots if id(p) in positions}
+                at = min(placed.values(), default=len(output))
+                added = 0
+                previous = {m["id"] for m in doc["modules"]}
+                for m in updated["modules"]:
+                    if not m["enabled"] or m["type"] != "framework":
+                        continue
+                    suffix = format_part_suffix(m["key"])
+                    if suffix in placed:
+                        at = placed[suffix] + 1 + added
+                    elif m["id"] not in previous and parts.get(suffix):
+                        output.insert(at, Prompt(_pad_seg(parts[suffix]), name=m["key"], source="system",
+                                                 persist=False, render_template=False, end=""))
+                        at += 1
+                        added += 1
+            request._mdp_format_tags = tags
+        empty = {id(p) for p, _ in slots if not p.content}
+        if empty:
+            request.system_prompt[:] = [p for p in request.system_prompt if id(p) not in empty]
+        request._mdp_format_plan = None
+
     def apply_reply(self, request, sid=""):
+        request._mdp_reply_trim_injected = False
         if not isinstance(getattr(request, "system_prompt", None), list):
             return False
         sid = normalize_sid(sid)
         previous = self._applied.get(sid)
         if previous and previous[0] is request and request.system_prompt is previous[2]:
             request.system_prompt = previous[1]
-        self._remember_tag_fill(request)
         # 用户 m12096 图1：空记忆段先摘掉再抓素材，提示词素材视图里也不该留这一行。
         try:
             self._drop_empty_memory_user(request, self._memory_plugin_on())
@@ -3315,19 +4536,46 @@ class PromptLayouts:
             logger.exception("[multi-decision] 摘空记忆段失败（本轮按原样继续）")
         self.capture_reply(request, sid)
         self._note_plugin_segs(request)
-        doc, _ = self.layout("reply", sid)
         from .reply_prompt import Prompt
         if Prompt is None:
             raise RuntimeError("框架没有 Prompt，不能安全应用模块")
-        base, original = list(request.system_prompt), {}
+        base = [p for p in request.system_prompt
+                if not self.plugin_seg_cards.owns_system(getattr(p, "name", ""))]
+        original = {}
         refs = self._keyed([{"name": str(getattr(p, "name", "") or "")} for p in base])
         for p, ref in zip(base, refs):
             original.setdefault(ref["name"], []).append(p)
             if ref["key"] != ref["name"]:
                 original[ref["key"]] = [p]
+        # Only the current request may supply output tags; never reuse a preview or saved list.
+        format_prompts = original.get("format") or []
+        native = getattr(request, "_mdp_native_format", None)
+        if (native and format_prompts and format_prompts[0] is native[0]
+                and not getattr(native[0], "render_template", False)):
+            format_prompts = [native[1]]
+        format_whole = str(getattr(format_prompts[0], "content", "") or "") if format_prompts else ""
+        format_tags = getattr(request, "_mdp_format_tags", None)
+        if format_tags is None and format_prompts:
+            format_tags = self._prompt_tag_values(format_prompts[0])
+        if format_prompts:
+            doc, _ = self.layout("reply", sid, format_template=format_whole)
+            # A late registration needs a slot too. Empty slots never reach the final request.
+            doc = self._with_plugin_formats(self._with_sticker_plus(doc), getattr(format_tags, "formats", ()))
+        else:
+            doc, _ = self.layout("reply", sid)
+        providers = disabled_format_providers(getattr(self.plugin, "ctx", None))
+        format_disabled = _disabled_format_tags(doc, providers)
+        format_parts = (self._format_request_parts({"format": format_prompts}, format_tags, disabled=format_disabled, layout=doc)
+                        if format_disabled is not None else {})
+        if format_parts is None:
+            logger.warning("[multi-decision] 本轮原生输出格式无法分块；为遵守分块开关，未回退整段")
+        slots = []
+        late_format = bool(format_prompts and format_disabled is not None and
+                           getattr(request, "_mdp_check_late_format", False))
+        if late_format:
+            request._mdp_format_plan = (format_prompts[0], format_disabled, slots, doc)
         # 真实请求只从本轮对象取原段；绝不用持久化历史素材填补缺失原段。
-        # 用户 m20722 / m23037：别的插件注入的段——system 与 user 两侧各收一份原始对象。
-        # system 侧装配时原样放回；user 侧本来就不重拼，收着只为卡片能显示正文、关掉时能摘掉。
+        # Resolve both sides against live objects before applying layout slots.
         plugin_segs, plugin_segs_user = self.plugin_seg_cards.collect(request)
         personas = {}
         for m in doc["modules"]:
@@ -3338,7 +4586,9 @@ class PromptLayouts:
                 if not personas[pname]:
                     # 用户 m23323 图2：真实请求里人设整段丢了，得能在日志里一眼看见是哪一段。
                     logger.warning("[multi-decision] 回复提示词：人格「%s」正文读不到，这一段没有注入", pname)
-        tools_text = self._reply_tools_text(sid)
+        policy = getattr(request, "_mdp_native_tool_policy", None)
+        tools_text = self._reply_tools_text(sid, policy=policy)
+        request._mdp_generated_tool_text = tools_text
         # 用户 m20823 第 6 条：记忆插件追加的那段拆两半——固定说明留在 system 吃缓存，
         # 末尾那串每轮都变的 {"persona_id"…} 跟动态段一起拼到本轮消息末尾。
         extra_static, extra_dyn = self._split_tools_extra(self._tools_extra(original.get("tools", [])))
@@ -3349,11 +4599,14 @@ class PromptLayouts:
         owns_dyn = "plugin_memory_ctx" in mod_types
         rendered, output = self._render("reply", sid, doc,
                                         {"personas": personas, "tools": tools_text,
-                                         "plugin_memory": extra_static,
+                                         "reply_tool_policy": policy, "plugin_memory": extra_static,
                                          "plugin_memory_ctx": extra_dyn,
                                          "plugin_segs": plugin_segs,
                                          "plugin_segs_user": plugin_segs_user,
-                                         "request": request},
+                                         "disabled_providers": providers,
+                                         "late_format": late_format, "format_parts": format_parts,
+                                         "format_whole": format_whole,
+                                         "format_tags": format_tags or {}, "request": request},
                                         rows=self._rows(request)), []
         for _w in rendered.get("warnings") or []:
             logger.warning("[multi-decision] 回复提示词：%s", _w)
@@ -3367,13 +4620,16 @@ class PromptLayouts:
                 continue
             m = mods.get(p["id"], {})
             key = m.get("key", "") or {"persona": "persona", "tools": "tools", "identity": "accounts"}.get(m.get("type"), "")
-            if m.get("type") == "tools" and tools_text:
+            if m.get("type") == "tools":
                 # 用户 m02159 图3：勾过工具就按勾的那份重写「工具说明」这一段。
                 # 用户 m20353：框架原段里可能被记忆插件追加了使用说明和 sources 上下文，
                 # 整段替换会把它们丢掉——把追加部分接在插件清单后面。
                 text = str(p["text"] or "")
                 if extra_static and not owns_static:
                     text = (text + "\n\n" + extra_static).strip()
+                if not text.strip():
+                    # 没勾工具（或只留了空位）：这一段不写空 Prompt，宿主自己的工具表补进来。
+                    continue
                 output.append(Prompt(_pad_seg(text), name="tools", source="system", persist=False,
                                      render_template=False, end=""))
             elif m.get("type") == "persona" and m.get("key"):
@@ -3387,18 +4643,21 @@ class PromptLayouts:
                                      render_template=False, end=""))
             elif m.get("type") in ("framework", "persona", "tools"):
                 if m.get("type") == "framework" and str(key).startswith(FORMAT_PART_PREFIX):
-                    part = self._format_request_part(original, key)
-                    if part:
-                        output.append(Prompt(_pad_seg(part), name=key, source="system",
-                                             persist=False, render_template=False, end=""))
-                    else:
-                        logger.warning("[multi-decision] 回复提示词：输出格式「%s」切不出正文，这一段没有注入", key)
+                    # _render used only same-round parts; absent adapter tags are not an error.
+                    part = Prompt(_pad_seg(p["text"]) if p["text"] else "", name=key, source="system",
+                                  persist=False, render_template=False, end="")
+                    output.append(part)
+                    if late_format:
+                        slots.append((part, format_part_suffix(key)))
                     continue
                 kept = original.get(key, [])
                 if m.get("type") == "framework" and key == "output":
                     # 用户 m13442 第 4 条：轮数 / 单轮工具数改由插件接管。
                     self._patch_agent_limits(kept, sid)
                 output.extend(self._tight_prompts(kept))  # 用户 m26166：模块之间只留一个空行。
+            elif m.get("type") == "module" and p.get("location") == "system":
+                output.append(Prompt(_pad_seg(p["text"]), name=p["name"], source="plugin",
+                                     persist=False, render_template=False, end=""))
             elif m.get("type") == "plugin_seg":
                 # 用户 m20722：别的插件注入的段原样放回——不重造 Prompt，
                 # 保留它自己的 render_template / persist / end。
@@ -3422,6 +4681,9 @@ class PromptLayouts:
         overrides = self._reply_overrides()
         # 用户 m09215：默认记忆插件关着的时候，框架那个「## 核心记忆」空标题别每轮都发出去。
         memory_on = self._memory_plugin_on()
+        # 插件这一轮到底写没写工具清单：没写就把框架原来的工具说明留下，别整段丢掉。
+        tools_generated = any(str(p.get("name") or "") == "tools" and str(p.get("text") or "").strip()
+                              for p in rendered["parts"])
         for p in base:
             name = str(getattr(p, "name", "") or "")
             if name == "memory" and not memory_on and self._memory_seg_empty(p):
@@ -3431,6 +4693,10 @@ class PromptLayouts:
                 if isinstance(overrides.get(name), str):
                     p = Prompt(overrides[name], name=name, source="system", persist=False)
                 output.append(p)
+                continue
+            if name == "tools" and not tools_generated:
+                # 没勾工具、插件也没写清单：框架原来的工具说明原样保留（重复的也各留一次）。
+                output.extend(self._tight_prompts([p]))
                 continue
             if name in selected:
                 continue
@@ -3444,31 +4710,16 @@ class PromptLayouts:
             output.append(p)
         request.system_prompt = output
         self._applied[sid] = (request, base, output)
-        # 用户 m23037：user_prompt 里的插件注入段——卡片关掉就从这一轮消息里摘掉。
-        # 幂等：摘过一次以后这里就找不到同名段了，重试链路不会越摘越少。
-        off_user = self.plugin_seg_cards.off_user_keys(doc)
-        if off_user:
-            ups = list(getattr(request, "user_prompt", []) or [])
-            kept = [p for p in ups if str(getattr(p, "name", "") or "") not in off_user]
-            if len(kept) != len(ups):
-                request.user_prompt = kept
-        # 用户 m09986 第 2 条：注入在本轮消息里的那批，也在正文前面补一行「## 段名」。
+        # Walk the rendered layout once. User plug-ins carry live Prompt objects,
+        # not the saved text samples used by the preview.
         try:
-            self._add_user_seg_headings(request, rendered)
+            injected = self._inject_user_dynamic(
+                request, extra_dyn if not owns_dyn else "", parts=rendered["parts"],
+                off_user=self.plugin_seg_cards.off_user_keys(doc))
+            request._mdp_reply_trim_injected = injected and any(
+                p.get("inject") and p["name"] == "summary_task" for p in rendered["parts"])
         except Exception:
-            logger.exception("[multi-decision] 插件注入段小标题没加上（本轮按原样继续）")
-        # 用户 m06428 图2：系统动态段展示要写全（含框架自己搬的那几段），但真拼进 user 的
-        # 只能是插件该拼的那部分，所以这里读 inject_text，没有才退回 text。
-        dyn_text = "\n\n".join(p.get("inject_text", p["text"]) for p in rendered["parts"]
-                                if p.get("inject") and (p.get("inject_text") or p.get("text")))
-        if extra_dyn and not owns_dyn:
-            # 用户 m20823 第 6 条：记忆插件那串每轮都变的上下文别留在 system 里，
-            # 跟动态段一起拼到本轮消息末尾，system 才能整段吃缓存。
-            dyn_text = (dyn_text + "\n\n" + extra_dyn).strip()
-        try:
-            self._inject_user_dynamic(request, dyn_text)
-        except Exception:
-            logger.exception("[multi-decision] 动态段注入失败（本轮按没有动态段继续）")
+            logger.exception("[multi-decision] 本轮插件段和动态段装配失败（保留原请求）")
         if len(self._applied) > 64:
             self._applied.pop(next(iter(self._applied)))
         note = getattr(getattr(self.plugin, "reply_prompt", None), "note", None)
@@ -3476,95 +4727,110 @@ class PromptLayouts:
             note(output, sid)
         return True
 
-    def _add_user_seg_headings(self, request, rendered):
-        """给注入在 user_prompt 里的插件段补一行「## 段名」小标题。
-
-        用户 m09986 第 2 条：这些段原来光秃秃接在本轮消息前面，模型分不清哪段是谁给的。
-        幂等：同一个 request 反复套（重试链路）时，紧挨着的那行标题已经在了就不再插。
-        """
-        ups = getattr(request, "user_prompt", None)
-        if not (isinstance(ups, list) and ups):
+    def _inject_user_dynamic(self, request, text, *, parts=(), off_user=()):
+        """Place enabled user-side slots after the entire live batch, in layout order."""
+        from .reply_prompt import Prompt
+        prompts = getattr(request, "user_prompt", None)
+        if not isinstance(prompts, list) or not prompts or Prompt is None:
             return False
-        heads = {}
-        for p in rendered.get("parts") or []:
-            if p.get("type") != "plugin_seg" or p.get("sample_only"):
+
+        # Re-running the layout must not resurrect an earlier copy of a user message
+        # or a plug-in value that was replaced in the meantime.
+        previous = self._applied_user.get(id(request))
+        generated = {id(p) for p in previous[1]} if previous and previous[0] is request else set()
+        slots = {p["name"]: [] for p in parts if p.get("type") == "plugin_seg"
+                 and p.get("location") == "user" and not p.get("sample_only")}
+        base = []
+        for prompt in prompts:
+            if id(prompt) in generated:
                 continue
-            if str(p.get("location") or "") != "user":
+            name = getattr(prompt, "name", "")
+            if name in off_user:
                 continue
-            head = str(p.get("heading") or "")
-            if head:
-                heads[str(p.get("name") or "")] = head
-        if not heads:
-            return False
-        from .reply_prompt import Prompt as _Prompt
-        if _Prompt is None:
-            return False
-        out, added = [], 0
-        for p in ups:
-            head = heads.get(str(getattr(p, "name", "") or ""))
-            if head:
-                prev = out[-1] if out else None
-                same = (prev is not None
-                        and str(getattr(prev, "name", "") or "") == "pm-seg-head"
-                        and str(getattr(prev, "content", "") or "") == head)
-                if not same:
-                    out.append(_Prompt(head, name="pm-seg-head", source="system",
-                                       persist=False, render_template=False))
-                    added += 1
-            out.append(p)
-        if added:
-            request.user_prompt = out
-        return bool(added)
+            if name in slots:
+                slots[name].append(prompt)
+            else:
+                base.append(prompt)
 
-    def _inject_user_dynamic(self, request, text):
-        """把动态段模板拼进本轮 user 消息的最末尾（就在动态段里，紧贴模型开口的位置）。
+        # Keep adjacent dynamic modules in a single Prompt, but do not flatten
+        # two dynamic runs across an intervening plug-in slot.
+        tail, created, pending = [], [], []
+        def emit(value, name, end):
+            piece = Prompt(value, name=name, source="system", persist=False,
+                           render_template=False, end=end)
+            created.append(piece)
+            tail.append(piece)
 
-        幂等：同一个 request 反复套（重试链路）时先还原上一次，不会叠成两遍。
-        """
-        body = (text or "").strip()
-        if not body:
-            return False
-        # 用户 m23323 图3：动态段紧贴在本轮消息最后一行后面会黏成一行，前后各留一个空行。
-        body = "\n" + body + "\n\n"
-        from .reply_prompt import Prompt as _Prompt
-        if _Prompt is None:
-            return False
-        ups = getattr(request, "user_prompt", None)
-        if not (isinstance(ups, list) and ups):
-            return False
-        prev = self._applied_user.get(id(request))
-        if prev and prev[0] is request:
-            try:
-                request.user_prompt = list(prev[1])
-                ups = request.user_prompt
-            except Exception:
-                logger.debug("[multi-decision] 还原上一轮动态段失败，按新的一份注入", exc_info=True)
-        before = list(ups)
-        try:
-            piece = _Prompt(body, name="dynamic_tail", source="system", persist=False, render_template=False, end="")
-            out, placed = [], False
-            # 用户 m06428 图1：动态段模板要落在 <system_reminder> 块里、开始标记之前。
-            for p in ups:
-                if not placed and (getattr(p, "name", "") or "") == "dynamic_context_start":
-                    out.append(piece)
-                    placed = True
-                out.append(p)
-            if not placed:
-                out.append(piece)
-            request.user_prompt = out
-            self._applied_user[id(request)] = (request, before)
+        def flush():
+            body = "\n\n".join(pending).strip()
+            pending.clear()
+            if body:
+                emit("\n" + body + "\n\n", "dynamic_tail", "")
+
+        for part in parts:
+            if part.get("type") == "plugin_seg" and part.get("location") == "user":
+                for original in slots.pop(part["name"], ()):
+                    flush()
+                    if part.get("heading"):
+                        emit(part["heading"], "pm-seg-head", "\n")
+                    tail.append(original)
+            elif part.get("inject"):
+                value = part.get("inject_text", part.get("text"))
+                if value:
+                    pending.append(value)
+        if text:
+            pending.append(text)
+        flush()
+
+        # The host reminder envelope is already assembled. Never split it or
+        # move a staged message (including the handoff) across another message.
+        at = next((i for i, p in enumerate(base) if getattr(p, "name", "") == "dynamic_context_start"), len(base))
+        if tail or len(base) != len(prompts):
+            request.user_prompt = base[:at] + tail + base[at:]
+        if created:
+            self._applied_user[id(request)] = (request, created)
             if len(self._applied_user) > 64:
                 self._applied_user.pop(next(iter(self._applied_user)))
-            return True
-        except Exception:
-            logger.exception("[multi-decision] 造动态段 Prompt 失败")
-            return False
+        else:
+            self._applied_user.pop(id(request), None)
+        return any(p.name == "dynamic_tail" for p in created)
+
+    def hidden_modules(self, kind, sid):
+        """Hide the reply task without changing saved module positions or flags."""
+        if kind == "reply":
+            win = getattr(self.plugin, "window", None)
+            if summary_task_kind(self.plugin, sid) != "reply" or win is None or not win.smart_trim_enabled(sid):
+                return ["summary_task"]
+        return []
+
+    @staticmethod
+    def _recommendations(kind, doc):
+        """候选只给编辑器；已处理的仍可在「新增段」选回，绝不参与预览或请求。"""
+        managed = _managed_additions(doc, kind)
+        return [dict(copy.deepcopy(item), ignored=item["module"]["id"] in managed)
+                for item in PROMPT_ADDITIONS.get(kind, ())]
 
     async def payload(self, kind, sid="", draft=None):
         if kind not in KINDS:
             raise ValueError("kind 必须是 decision、reply 或 jev")
         context_sid = normalize_sid(sid) if sid else self.plugin._decision_pick_sid()
-        doc, inherited = self.layout(kind, sid or context_sid)
+        from .request_tool_catalog import (decision_tools,
+                                           preview_controls, reply_choices as read_reply_choices,
+                                           resolve_scope)
+        ctx = getattr(self.plugin, "ctx", None)
+        scope = sid or context_sid
+        raw_scope = await resolve_scope(ctx, scope)
+        if kind == "reply":
+            elements, tags, builtins = await self._format_projection(ctx, raw_scope)
+            # Capture this projection before awaiting other services. Shared native rows
+            # are keyed by normalized group ID, not by the adapter-specific scope.
+            reply_live = await self.refresh_live(context_sid, format_tags=tags, format_scope=raw_scope)
+            format_row = next((r for r in reply_live or () if seg_key(r["name"]) == "format"), {})
+            if "format_known" in format_row:
+                tags = format_row.get("format_tags")
+        else:
+            await self.refresh_live(context_sid)
+        doc, inherited = self.layout(kind, sid or context_sid, sample=True)
         # 2026-11-08（J）：这一页显示的到底是不是存过的旧稿——「默认稿更新」提示只认旧稿。
         # 回落全局默认（自己没存过）不算旧稿，否则没存过布局的会话也会被提示。
         stored = self._saved(kind, sid or context_sid)
@@ -3575,13 +4841,14 @@ class PromptLayouts:
             # 否则页面上「角色扮演」只在指定会话时才出现，保存时又被悄悄写回去。
             # 用户 m36396：决策页「强化格式遵守」是新加的一块，全局作用域也该有——
             # 这两处以前只补人格段，老布局在「看全局」时就会少一块，设置页上根本看不到它。
-            doc = (self._prepared(kind, normalize_layout(own, kind)) if own is not None
-                   else self._prepared(kind, self.default_layout(kind, context_sid)))
+            global_doc = (normalize_layout(own, kind) if own is not None
+                          else self.default_layout(kind, context_sid, sample=True))
+            doc = self._prepared(kind, global_doc, context_sid, sample=True)
             inherited = False
         if draft is not None:
-            doc = self._prepared(kind, normalize_layout(draft, kind))
+            doc = self._prepared(kind, normalize_layout(draft, kind), context_sid, sample=True)
+            self._validate_format_changes(kind, sid, doc)
             stored = False
-        await self.refresh_live(context_sid)
         # 用户 m06706：JEV 页的左侧预览要用它自己的人设（留空才跟决策），
         # 顺手把 JevOptions 传下去——里面没有 tools，_context 已经按缺字段处理。
         jev_opt, jev_persona = None, ""
@@ -3596,21 +4863,116 @@ class PromptLayouts:
                     jev_persona = await self.plugin.decision_phase.persona_text(jev_opt.persona) or ""
                 except Exception:
                     logger.exception("[multi-decision] 取 JEV 人设失败，预览不加人设")
-        # 用户 m11103：回复链第一次打开这一页就把框架现有的工具全勾上（默认全选）。
-        # 用户 m11533：之后新装的插件带的工具也自动勾上，所以每次打开都补一遍（决策链不补）。
-        # 必须赶在 _context 拼工具说明之前——否则第一次打开看到的是空清单，勾选框却全勾着。
+        reply_choices, reply_selected, reply_policy = [], None, None
+        decision_choices = []
+        dp = self.plugin.decision_phase
         if kind == "reply":
-            try:
-                self.reply_tools_for([c.get("name") for c in self.plugin.decision_phase.tool_catalog(refresh=True)])
-            except Exception:
-                logger.exception("[multi-decision] 初始化回复工具清单失败（保持框架全量）")
+            reply_choices, actual, raw_scope, blocked, host_blocked = await read_reply_choices(
+                self, raw_scope, dp.tool_catalog(refresh=True), builtins, kind="reply")
+            names = [r["name"] for r in reply_choices]
+            from .subagent_tools import preview_native_tools
+            native_policy = await preview_native_tools(ctx, raw_scope, names, normalize_sid)
+            # 用户 m17221：子代理全不勾时原生工具收起；勾上后才出现并默认勾上。
+            native_docs = ()
+            if self.subagent_checked("reply", context_sid):
+                control_tools = await preview_controls(ctx, raw_scope)
+                docs = {str(getattr(t, "name", "")): t
+                        for t in ((native_policy or {}).get("native") or ())}
+                for t in control_tools:
+                    docs.setdefault(str(getattr(t, "name", "")), t)
+                native_docs = tuple(docs[n] for n in NATIVE_TOOL_NAMES if n in docs)
+            native_names = [str(t.name) for t in native_docs]
+            reply_selected = self.reply_tools_after_unlock(
+                names + native_names, blocked, host_blocked, remember=True)
+            if native_docs:
+                # 用户 m17221：勾上子代理后 5 个原生工具默认勾上；只有显式关掉的才不挂。
+                # 旧版本把 spawn_agent/list_agents 误记进 reply_known，不能靠“新工具”判断。
+                off = set(self.native_off("reply"))
+                selected = [n for n in (reply_selected or ()) if n not in off]
+                for n in native_names:
+                    if n not in off and n not in selected:
+                        selected.append(n)
+                reply_selected = self._clean_tool_names(selected, 80)
+            else:
+                reply_selected = [n for n in (reply_selected or ())
+                                  if n not in NATIVE_TOOL_NAMES]
+            reply_policy = dict(native_policy or {"native": native_docs},
+                                native=native_docs, names=names, excluded=blocked,
+                                selected=reply_selected, actual=actual)
         context = await self._context(context_sid, jev_opt, doc, persona=(jev_persona or None))
         if kind == "reply":
-            # 用户 m11103：回复页「工具说明」这一段显示的必须是回复链真正要挂的那几个工具，
-            # 以前这里拿到的是决策链那份（默认空），页面上就只剩框架那行标题。
-            context["tools"] = self._reply_tools_text(context_sid)
+            context["tools"] = self._reply_tools_text(context_sid, policy=reply_policy)
+            context["reply_tool_policy"] = reply_policy
+            context["preview_supported_elements"] = elements
+            context["format_scope"] = raw_scope or context_sid
+            context["disabled_providers"] = disabled_format_providers(ctx)
+            if "format_known" in format_row:
+                context["preview_format"] = format_row.get("native_format", format_row["text"])
+            context["plugin_formats"] = getattr(tags, "formats", ())
+            if tags is not None:
+                values = copy.copy(tags)
+                values["sticker_list"] = tags.get("sticker_list") or _sticker_list_from_prompt(
+                    getattr(tags, "native", tags).get("message_types", ""))
+                context["format_tags"] = values
+        elif kind == "decision":
+            # 用户 m7962：决策页和回复页用同一套按会话发现的工具，只是默认不勾选。
+            _, tags, builtins = await self._format_projection(ctx, raw_scope)
+            context["plugin_formats"] = getattr(tags, "formats", ())
+            decision_choices, _seen, raw_scope, blocked, _host_blocked = await read_reply_choices(
+                self, raw_scope, dp.tool_catalog(refresh=True), builtins, kind="decision")
+            names = [r["name"] for r in decision_choices]
+            control_tools = await preview_controls(ctx, raw_scope)
+            self._decision_controls = control_tools
+            checked = bool(self.subagent_checked("decision", context_sid))
+            native_off = set(self.native_off("decision"))
+            picked_tools = await decision_tools(dp, getattr(context["opt"], "tools", ()), scope, raw_scope)
+            context["subagent_policy"] = await self.subagent_policy_for(raw_scope)
+            if checked:
+                native_docs = tuple(control_tools)
+                decision_choices = list(decision_choices) + [
+                    {"name": str(t.name), "description": str(t.description),
+                     "subagent_native": True}
+                    for t in native_docs]
+                from .request_tool_catalog import decision_native_tools
+                preview_event = None
+                try:
+                    engine = getattr(self.plugin, "engine", None)
+                    if engine is not None:
+                        preview_event = engine._trigger_event(context_sid)
+                except Exception:
+                    preview_event = None
+                seen = {t.name for t in picked_tools}
+                picked_tools = list(picked_tools) + [
+                    t for t in await decision_native_tools(
+                        dp, picked_tools, sid=scope, raw_sid=raw_scope,
+                        event=preview_event, allow_docs=True)
+                    if t.name not in seen and t.name not in native_off]
+            self._decision_tool_context(context, context_sid, doc, picked_tools)
+        default_layout = self._ensure_format_parts(
+            kind, self.default_layout(kind, context_sid, migrate=False, sample=True), context_sid, sample=True)
+        if kind == "reply":
+            whole = context.get("preview_format")
+            if whole is None:
+                whole = self._format_preview_text(context["format_scope"], "", tag_values=context.get("format_tags"))
+                context["preview_format"] = whole
+            formats = context["plugin_formats"]
+            has_plus = (elements is None or not {"sticker", "sticker_plus"}.isdisjoint(elements)) and (
+                any(f.key == "format:sticker_plus" for f in formats) or
+                (not hasattr(tags, "formats") and "sticker_plus" in dict(split_format_text(whole, allow_missing=True))))
+            if has_plus:
+                doc = self._with_sticker_plus(doc)
+                default_layout = self._with_sticker_plus(default_layout)
+        if kind in ("reply", "decision"):
+            formats = context["plugin_formats"]
+            doc = self._with_plugin_formats(doc, formats, kind=kind)
+            default_layout = self._with_plugin_formats(default_layout, formats, kind=kind)
+            if draft is None:
+                self._remember_format_slots(kind, sid, doc, formats)
+        context["summary_task_sid"] = str(sid or "")
         preview = self._render(kind, context_sid, doc, context, sample=True,
-                               with_placeholders=True)
+                               with_placeholders=True, with_inactive=True)
+        if kind == "decision":
+            preview["decision_hint_available"] = context["decision_hint_available"]
         reply_rows = {}
         for row in self._base_rows(context_sid, sample=True):
             reply_rows[row["name"]] = reply_rows.get(row["name"], "") + row["text"]
@@ -3618,8 +4980,10 @@ class PromptLayouts:
         identity = self.identity_text(context_sid, sample=True)
         persona_text = (context["persona"] if kind in ("decision", "jev")
                        else reply_rows.get("persona", ""))
-        tools_text = (context["tools"] if kind in ("decision", "jev")
-                      else reply_rows.get("tools", ""))
+        # 回复侧目录要跟预览一样带框架抬头：没勾工具时 context["tools"] 是空的，
+        # 但这一段在真实请求里仍然存在，只是正文由宿主工具表补。
+        tools_text = (context.get("tools", "") if kind in ("decision", "jev")
+                      else (context.get("tools") or reply_rows.get("tools", "")))
         # 用户 m02159 图3：自己的模板在前、默认模板在中、框架原段一律排在最后。
         catalog = [{"type": "text", "key": "", "label": TYPE_LABELS["text"], "text": "",
                     "source": "自己写", "available": True, "group": "custom", "suffix": "自定义"}]
@@ -3664,15 +5028,20 @@ class PromptLayouts:
             native = {x["name"]: x for x in src.get("native", [])}
             for row in self._base_rows(context_sid, sample=True):
                 name, key = row["name"], row["key"]
+                if self.plugin_seg_cards.owns_system(name):
+                    continue
                 # 用户 m02159 图1：记忆 / 时间这类动态段不进下拉；身份 / 人格 / 工具已各有专块。
                 if seg_key(name) in DYNAMIC or seg_key(name) in ("accounts", "persona", "tools"):
                     continue
-                tpl = native.get(key, {}).get("template", "")
+                # 框架这一刻给的原模板优先，其次才是本机副本——真实请求用的是框架那份。
+                tpl = (self._editor_template(context["format_scope"], row) if key == "format" else
+                       native.get(key, {}).get("template", "") or row.get("template") or "")
+                origin = {"synced": "本机同步副本", "bundled": "插件内置对照"}.get(row.get("default_origin"), "")
                 tail.append({"type": "framework", "key": key, "label": type_label("framework", key),
                              "text": (_format_body(row["text"], tpl) if key == "format" else row["text"]),
                              "template": tpl,
-                             "source": src.get("source", ""), "available": True, "group": "default",
-                             "tag": "框架原段", "suffix": "原段"})
+                             "source": origin or src.get("source", ""), "available": True, "group": "default",
+                             "tag": origin or "框架原段", "suffix": "对照" if origin else "原段"})
         # 用户 m02159 图3：人格段的下拉不是「选模板」而是「选人格」——两边都只列人格文件。
         try:
             for item in await dp.persona_options():
@@ -3717,22 +5086,172 @@ class PromptLayouts:
         try:
             # 用户 m11103：决策链与回复链各勾各的（prompt_tools.json 的 names / reply_names）。
             # 回复链第一次打开这一页时，把框架现有的工具全勾上——默认全选，升级后行为不变。
-            choices = dp.tool_catalog(refresh=True)
             if kind == "reply":
-                picked = self.reply_tools_for([c.get("name") for c in choices]) or []
+                from .subagent_tools import tool_choice_rows
+                choices = tool_choice_rows(reply_choices, reply_policy)
+                picked = reply_selected or []
             else:
+                choices = decision_choices if kind == "decision" else dp.tool_catalog(refresh=True)
                 picked = list(getattr(context["opt"], "tools", None) or [])
+                if kind == "decision":
+                    off = set(self.native_off("decision"))
+                    # The saved ordinary list may still contain stale control names.
+                    picked = [n for n in picked if n not in NATIVE_TOOL_NAMES]
+                    for row in choices:
+                        n = str(row.get("name") or "")
+                        if (row.get("subagent_native") and n and n not in off
+                                and n not in picked):
+                            picked.append(n)
         except Exception:
             logger.exception("[multi-decision] 列工具失败")
+        hidden_modules = self.hidden_modules(kind, str(sid or ""))
+        active = {f.key for f in context.get("plugin_formats", ())}
+        if kind == "reply" and has_plus:
+            active.add("format:sticker_plus")
+        hidden_modules.extend(m["key"] for m in doc["modules"] if m["type"] == "framework"
+                              and _plugin_format_key(m["key"]) and _plugin_format_key(m["key"]) not in active)
         # 用户 m21698：记忆插件那两段现在是布局里的真模块（plugin_memory / plugin_memory_ctx），
         # 由 _ensure_plugin_segments 补进 doc、由 _render 直接出 part，不再单独回一份 plugin_segments。
         # （旧的两张静态卡 ppPluginSegHtml 已删，避免同一段在页面上出现两次。）
+        # 用户 m27871：摘要功能没开时，摘要任务行要显示成未启用（它这时不会注入正文）。
+        # 开关按页面选中的作用域原样查：webchat:dm:admin 与 dm:admin 是两份覆盖，不能用归一化 id 代替。
+        try:
+            summary_on = bool(self.plugin.window.smart_trim_enabled(str(sid or "")))
+        except Exception:
+            summary_on = True
         return {"ok": True, "kind": kind, "sid": sid, "context_sid": context_sid, "layout": doc,
-                "default_layout": self.default_layout(kind, context_sid, migrate=False), "catalog": catalog,
+                "hidden_modules": hidden_modules,
+                "disabled_providers": context.get("disabled_providers", {}),
+                "plugin_formats": [f.public() for f in context.get("plugin_formats", ())],
+                "summary_on": summary_on,
+                "default_layout": default_layout,
+                "recommendations": self._recommendations(kind, doc),
+                "catalog": catalog,
                 "revision": self.revision(), "inherited": inherited, "preview": preview,
-                "native_templates": self._ensure_source(context_sid).get("native", []),
+                "native_templates": self._native_templates(raw_scope or context_sid, self._ensure_source(context_sid)),
                 "official_reference": copy.deepcopy(self._official),
                 "tool_choices": choices, "tools_selected": picked,
+                "subagent_choices": self._subagent_rows(kind, context_sid),
+                "subagent_excluded": self._subagent_excluded_now(kind, doc),
+                "subagent_page_excluded": self.subagent_excluded(kind) if kind in ("decision", "reply") else [],
                 "templates": self.templates(),
-                "format_check": self._format_check_state(),
-                "default_notice": self._notice(kind, sid, stored, doc)}
+                "format_check": self._editor_format_check(context_sid),
+                "default_notice": (self._notice(kind, sid, stored, doc) if draft is None else
+                                   {"show": False, "fp": self.default_fp(kind), "modules": []})}
+
+    async def subagent_policy_for(self, raw_scope):
+        """决策页/决策请求与回复链共用同一份会话级子代理策略。"""
+        from .subagent_tools import preview_native_tools
+        try:
+            return await preview_native_tools(getattr(self.plugin, "ctx", None),
+                                              str(raw_scope or ""), (), normalize_sid)
+        except Exception:
+            logger.debug("[multi-decision] 读取子代理策略失败", exc_info=True)
+            return None
+
+    def subagent_excluded_ids(self, kind, sid=""):
+        """勾选状态：全局排除加这份布局里的排除项，跟页面和请求用同一口径。"""
+        try:
+            doc = self.layout(kind, sid)[0] if kind in ("reply", "decision") else {}
+        except Exception:
+            doc = {}
+        return self._subagent_excluded_now(kind, doc)
+
+    def subagent_spawn_allow(self, kind, doc, policy):
+        """Use the same page and layout exclusions as the injected preset list."""
+        rows = tuple((policy or {}).get("presets") or ())
+        excluded = set(self._subagent_excluded_now(kind, doc))
+        return {str(r.get("name") or "") for r in rows
+                if isinstance(r, dict) and str(r.get("id") or "") not in excluded
+                and str(r.get("name") or "").strip()}
+
+    def subagent_checked(self, kind, sid=""):
+        """当前真正勾着的子代理预设；全不勾时原生工具不出现在清单里。"""
+        rows = self._subagent_rows(kind, sid)
+        excluded = set(self.subagent_excluded_ids(kind, sid))
+        return [r for r in rows
+                if isinstance(r, dict) and r.get("available") is not False
+                and str(r.get("id") or "") not in excluded]
+
+    def native_off(self, kind):
+        if kind not in ("decision", "reply"):
+            raise ValueError("请选择决策或回复页")
+        tools = self._tools or {}
+        raw = tools.get(kind + "_native_off", tools.get("decision_native_off"))
+        if not isinstance(raw, list):
+            return []
+        return [str(x) for x in raw if isinstance(x, str) and x in NATIVE_TOOL_NAMES]
+
+    def _subagent_rows(self, kind, sid=""):
+        """用户 m11792：设置页的子代理勾选清单——按当前作用域列启用的预设。"""
+        if kind not in ("reply", "decision"):
+            return []
+        try:
+            from .subagent_tools import preset_display_rows
+            return list(preset_display_rows(getattr(self.plugin, "ctx", None), str(sid or "")))
+        except Exception:
+            logger.debug("[multi-decision] 列子代理预设失败", exc_info=True)
+            return []
+
+    def _subagent_excluded_now(self, kind, doc):
+        """页面展示用：全局存储加这份布局里的排除项，跟渲染时同一口径。"""
+        if kind not in ("reply", "decision"):
+            return []
+        found = []
+        for m in (doc or {}).get("modules") or ():
+            if str(m.get("key") or "") == PRESET_LIST_MODULE:
+                found = excluded_preset_ids(m.get("excluded_presets"))
+                break
+        return list(dict.fromkeys(self.subagent_excluded(kind) + list(found)))
+
+
+    def _plugin_seg_sample(self, sid, key):
+        """预览用：这一轮没抓到真实正文时，拿上一次抓到的正文顶位（实现在 state/plugin_seg_cards.py）。"""
+        return self.plugin_seg_cards.sample(sid, key)
+
+    def stats(self):
+        """缓存记录页用：提示词来源快照的会话数与文件占用（用户 m17864）。"""
+        try:
+            count = len(self._sources or {})
+        except Exception:
+            count = 0
+        try:
+            size = int(self.source_path.stat().st_size)
+        except OSError:
+            size = 0
+        return {"count": count, "bytes": size}
+
+    def clear(self, cutoff=None):
+        """缓存记录页用：删掉截止时间前的提示词来源快照；cutoff 为空表示全清。返回删掉的会话数。"""
+        sources = self._sources
+        if not isinstance(sources, dict) or not sources:
+            return 0
+        if cutoff is None:
+            removed = len(sources)
+            sources.clear()
+        else:
+            try:
+                cutoff = float(cutoff)
+            except (TypeError, ValueError):
+                return 0
+            stale = []
+            for sid, item in sources.items():
+                try:
+                    at = float((item or {}).get("at") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    at = 0.0
+                if at < cutoff:
+                    stale.append(sid)
+            for sid in stale:
+                sources.pop(sid, None)
+            removed = len(stale)
+        if not removed:
+            return 0
+        if sources:
+            self._write(self.source_path, sources)
+        else:
+            try:
+                self.source_path.unlink()
+            except OSError:
+                pass
+        return removed
