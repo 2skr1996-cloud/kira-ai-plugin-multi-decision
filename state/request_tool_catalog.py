@@ -15,6 +15,7 @@ from .sids import normalize_sid
 logger = get_logger("multi_decision", "orange")
 
 _SESSION_TYPES = ("SessionViewTool", "SearchMessagesTool", "ReadMessagesTool")
+_SESSION_TOOL_NAMES = frozenset(("session_list", "session_send", "session_view", "search_messages", "read_messages"))
 _CONTROL_TYPES = ("SpawnAgentTool", "ListAgentsTool", "SendMessageTool", "FollowupTaskTool", "InterruptAgentTool")
 _MANAGED_REPLY_NAMES = frozenset(("generate_image", "generate_selfie", "session_view", "search_messages", "read_messages"))
 
@@ -116,6 +117,25 @@ async def resolve_scope(ctx, sid):
 def _instance(ctx, plugin_id):
     get = getattr(ctx, "get_plugin_inst", None)
     return get(plugin_id) if callable(get) else None
+
+
+def session_plugin_disabled(ctx):
+    """Only an explicit enabled=False disables the plugin; unknown state is not a veto."""
+    mgr = getattr(ctx, "plugin_mgr", None)
+    enabled = getattr(mgr, "is_plugin_enabled", None)
+    if not callable(enabled):
+        return False
+    try:
+        return enabled("kira_session_plugin") is False
+    except Exception:
+        return False
+
+
+def session_plugin(ctx):
+    """Resolve the session-tools plugin only while it is not explicitly disabled."""
+    if session_plugin_disabled(ctx):
+        return None
+    return _instance(ctx, "kira_session_plugin")
 
 
 def _classes(plugin, names):
@@ -313,49 +333,43 @@ async def builtin_preview(ctx, raw, *, observed=()):
         from .format_plugins import tag_values
         values = tag_values(ctx, tags, registered, observed, plus=plus)
         available = elements | {t.name for t in tags.get_all() + tags.get_all_root()}
-        return frozenset(available), values, {n: _doc(t) for n, t in tool_map(request.tool_set).items()}
+        docs = {}
+        for n, t in tool_map(request.tool_set).items():
+            pid, pname = _owner_meta(t, ctx, name=n)
+            # R54（G6）：内置生成工具来自 kira-ai 插件；解析不到真实对象时按已知来源兜底。
+            if not pid and n in ("generate_image", "generate_selfie"):
+                pid, pname = "kira-ai", "Kira 内置"
+            if pid == "kira-ai":
+                pname = "Kira 内置"
+            docs[n] = _doc(t, pid, pname)
+        return frozenset(available), values, docs
     except Exception:
         logger.debug("Unable to project the selected adapter's native format", exc_info=True)
         return elements, None, {}
 
 
-def _doc(t):
+def _owner_meta(item, ctx=None, *, name="", plugin=None):
+    """Shared authoritative ownership resolver (lives in decision_phase, no new module)."""
+    try:
+        from .decision_phase import resolve_tool_plugin_meta
+        return resolve_tool_plugin_meta(item, ctx, plugin=plugin, name=name)
+    except Exception:
+        logger.debug("[multi-decision] 解析工具归属失败", exc_info=True)
+        if isinstance(item, dict):
+            return (str(item.get("plugin_id") or "").strip(),
+                    str(item.get("plugin_name") or "").strip())
+        return (str(getattr(item, "plugin_id", "") or "").strip(),
+                str(getattr(item, "plugin_name", "") or "").strip())
+
+
+def _doc(t, plugin_id="", plugin_name=""):
+    pid = str(plugin_id or getattr(t, "plugin_id", "") or "").strip()
+    pname = str(plugin_name or getattr(t, "plugin_name", "") or "").strip()
     return SimpleNamespace(name=t.name, description=str(getattr(t, "description", "") or ""),
-                           parameters=deepcopy(getattr(t, "parameters", {}) or {}))
+                           parameters=deepcopy(getattr(t, "parameters", {}) or {}),
+                           plugin_id=pid, plugin_name=pname)
 
 
-class ReplyToolInventory:
-    """Recent unregistered definitions, scoped by full session ID and not executable."""
-
-    def __init__(self):
-        self._seen = OrderedDict()
-
-    def note(self, raw_sid, actual):
-        if not raw_scope(raw_sid):
-            return
-        self._seen[raw_sid] = (time.monotonic(), {n: _doc(t) for n, t in actual.items()})
-        self._seen.move_to_end(raw_sid)
-        while len(self._seen) > 64:
-            self._seen.popitem(last=False)
-
-    async def definitions(self, ctx, raw_sid):
-        ts, observed = self._seen.get(raw_sid, (0, {}))
-        native = control_names(ctx)
-        out = {n: t for n, t in observed.items() if n not in native and n not in _MANAGED_REPLY_NAMES
-               and time.monotonic() - ts <= 600}
-        session = _instance(ctx, "kira_session_plugin")
-        enabled = getattr(session, "_tool_enabled", None)
-        for t in _classes(session, _SESSION_TYPES):
-            if callable(enabled) and enabled(t.name):
-                out[t.name] = _doc(t)
-        return out
-
-
-def layout_inventory(layouts):
-    found = getattr(layouts, "_reply_tool_inventory", None)
-    if found is None:
-        found = layouts._reply_tool_inventory = ReplyToolInventory()
-    return found
 
 
 async def reply_choices(layouts, sid, choices, builtin_tools=None, kind="reply"):
@@ -369,7 +383,24 @@ async def reply_choices(layouts, sid, choices, builtin_tools=None, kind="reply")
     actual.update(seen)
     rows = {r["name"]: dict(r) for r in choices}
     for name, t in seen.items():
-        rows[name] = {"name": name, "description": t.description[:200]}
+        # R54（G7）：合并而不是整行覆盖——保留原行的 plugin_id / plugin_name 与其它标记。
+        row = dict(rows.get(name) or {})
+        row["name"] = name
+        desc = getattr(t, "description", row.get("description", ""))
+        row["description"] = str(desc or "")[:200]
+        pid = str(getattr(t, "plugin_id", "") or row.get("plugin_id", "") or "").strip()
+        pname = str(getattr(t, "plugin_name", "") or row.get("plugin_name", "") or "").strip()
+        if not pid or not pname:
+            rpid, rpname = _owner_meta(t, ctx, name=name, plugin=plugin)
+            pid = pid or rpid
+            pname = pname or rpname
+        if pid == "kira-ai":
+            pname = pname or "Kira 内置"
+        if pid:
+            row["plugin_id"] = pid
+        if pname:
+            row["plugin_name"] = pname
+        rows[name] = row
     host_blocked = excludes(ctx, raw, rows)
     try:
         excluded_ids = layouts.subagent_excluded_ids(kind, sid)
@@ -480,12 +511,13 @@ def managed_control(ctx, tool):
     return any(isinstance(tool, cls) for cls in _classes(_instance(ctx, "subagents"), _CONTROL_TYPES))
 
 def session_tool_advice(ctx, final):
-    """兜底：没有重建前原段时，按宿主原版接回四段会话工具说明。"""
-    plugin = _instance(ctx, "kira_session_plugin")
+    """兜底：没有重建前原段时，按宿主原版接回五段会话工具说明。"""
+    plugin = session_plugin(ctx)
     mod = sys.modules.get(type(plugin).__module__) if plugin is not None else None
     # 用户 m46881：按宿主原版保留追加，search/read 不再去重删掉。
     final = final or ()
-    entries = (("session_send", "SESSION_SEND_PROMPT"),
+    entries = (("session_list", "SESSION_LIST_PROMPT"),
+               ("session_send", "SESSION_SEND_PROMPT"),
                ("session_view", "SESSION_VIEW_PROMPT"),
                ("search_messages", "MESSAGE_SEARCH_PROMPT"),
                ("read_messages", "MESSAGE_READ_PROMPT"))
@@ -510,3 +542,72 @@ def without_tool_references(text, names):
             kept = " ".join(c for c in clauses if c and not pattern.search(c))
             out.append(prefix + (sep + kept if kept else ""))
     return "\n".join(out).strip()
+
+class ReplyToolInventory:
+    """Recent unregistered definitions, scoped by full session ID and not executable."""
+
+    def __init__(self, layouts=None):
+        self._layouts = layouts
+        self._seen = OrderedDict()
+
+    def _context(self):
+        plugin = getattr(getattr(self, "_layouts", None), "plugin", None)
+        return getattr(plugin, "ctx", None), plugin
+
+    def note(self, raw_sid, actual, ctx=None):
+        if not raw_scope(raw_sid):
+            return
+        ctx_owned, plugin = self._context()
+        ctx = ctx if ctx is not None else ctx_owned
+        docs = {}
+        for n, t in actual.items():
+            # R54（G6）：降级成 _doc 之前先固化权威归属，后面合并目录时不再丢来源。
+            pid, pname = _owner_meta(t, ctx, name=n, plugin=plugin)
+            if not pid and n in ("generate_image", "generate_selfie"):
+                pid, pname = "kira-ai", "Kira 内置"
+            docs[n] = _doc(t, pid, pname)
+        self._seen[raw_sid] = (time.monotonic(), docs)
+        self._seen.move_to_end(raw_sid)
+        while len(self._seen) > 64:
+            self._seen.popitem(last=False)
+
+    async def definitions(self, ctx, raw_sid):
+        ts, observed = self._seen.get(raw_sid, (0, {}))
+        native = control_names(ctx)
+        session_disabled = session_plugin_disabled(ctx)
+        session = None if session_disabled else _instance(ctx, "kira_session_plugin")
+        recent = time.monotonic() - ts <= 600
+        out = {n: t for n, t in observed.items() if n not in native and n not in _MANAGED_REPLY_NAMES
+               and recent
+               and (not session_disabled or n not in _SESSION_TOOL_NAMES)}
+        plugin = getattr(getattr(self, "_layouts", None), "plugin", None)
+        for name, t in list(out.items()):
+            if (not str(getattr(t, "plugin_id", "") or "").strip()
+                    or not str(getattr(t, "plugin_name", "") or "").strip()):
+                pid, pname = _owner_meta(t, ctx, name=name, plugin=plugin)
+                if pid:
+                    out[name] = _doc(t, pid, pname)
+        session_name = ""
+        if session is not None:
+            try:
+                from .decision_phase import plugin_display_name
+                session_name = plugin_display_name("kira_session_plugin", ctx, plugin=plugin)
+            except Exception:
+                session_name = ""
+            if not session_name or session_name == "kira_session_plugin":
+                session_name = "会话工具"
+        enabled = getattr(session, "_tool_enabled", None)
+        for t in _classes(session, _SESSION_TYPES):
+            if callable(enabled) and enabled(t.name):
+                # R54（G6）：这三个托管会话工具也要带真实来源，不能退化回未归属。
+                out[t.name] = _doc(t, "kira_session_plugin", session_name or "会话工具")
+        return out
+
+
+def layout_inventory(layouts):
+    found = getattr(layouts, "_reply_tool_inventory", None)
+    if found is None:
+        found = layouts._reply_tool_inventory = ReplyToolInventory(layouts)
+    else:
+        found._layouts = layouts
+    return found

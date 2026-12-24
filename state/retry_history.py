@@ -156,6 +156,35 @@ class RetryHistory:
         except Exception:
             logger.exception("[multi-decision] 清理重试历史失败")
 
+    def clear_session(self, sid: str, cutoff=None) -> int:
+        """只清某个会话的重试链；cutoff 给了就只删早于它的，正在跑的链保住。"""
+        target = normalize_sid(str(sid or "").strip())
+        if not target:
+            return 0
+        roots = self.chains.get(target)
+        if not isinstance(roots, dict):
+            return 0
+        removed = 0
+        for root in list(roots.keys()):
+            rec = roots.get(root)
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("status") in ("scheduled", "running"):
+                continue
+            if cutoff is not None:
+                ts = rec.get("created_at")
+                if not isinstance(ts, (int, float)):
+                    continue
+                if float(ts) >= float(cutoff):
+                    continue
+            roots.pop(root, None)
+            removed += 1
+        if not roots:
+            self.chains.pop(target, None)
+        if removed:
+            self._save()
+        return removed
+
     def stats(self, sid: str = ""):
         """重试链条数 / 事件数 / 占用；sid 非空时只算这个会话（用户 m22090）。"""
         self.prune()

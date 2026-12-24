@@ -47,6 +47,7 @@ from .followup_rules import (FOLLOWUP_LIMITS, FOLLOWUP_MENTION, FOLLOWUP_PACE, F
                              upgrade_stock, when_yes)
 from .model_pool import client_identity, plan_for, pool_for
 from .sids import bot_name
+from .tool_call_log import note_decision_tools
 
 try:  # 离线测试里 core 不一定在
     from core.logging_manager import get_logger as _plugin_logger  # type: ignore
@@ -1125,6 +1126,7 @@ class JevPhase:
         model_ref = ("%s:%s" % (identity["provider_id"], identity["model_id"])
                      if identity.get("provider_id") and identity.get("model_id") else key)
         try:
+            note_decision_tools(None)
             pending = client.choice(state_text, instructions or None, criteria=dict(CRITERIA))
             if asyncio.iscoroutine(pending):
                 resp = await asyncio.wait_for(pending, timeout=timeout)
@@ -1235,6 +1237,7 @@ class JevPhase:
         except Exception:
             provider_timeout = float(opt.timeout)
         try:
+            note_decision_tools(None)
             status, raw = await asyncio.wait_for(
                 asyncio.to_thread(_http_post_json, url, payload, api_key, provider_timeout),
                 timeout=float(opt.timeout) + 5.0,

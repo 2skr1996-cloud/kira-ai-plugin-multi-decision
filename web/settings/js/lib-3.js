@@ -148,15 +148,29 @@
     });
     return overviewInFlight;
   }
+  function scopeMergeKey(sid){
+    var parts = String(sid || "").split(":");
+    if(parts.length >= 3 && (parts[parts.length - 2] === "gm" || parts[parts.length - 2] === "dm")){
+      return parts[parts.length - 2] + ":" + parts[parts.length - 1];
+    }
+    return String(sid || "");
+  }
   function loadScopes(){
     var p1 = get(API + "/context-sessions").catch(function(){ return {}; });
     var p2 = getOverview(true);
     Promise.all([p1, p2]).then(function(res){
       var d = res[0] || {}, ov = res[1] || {};
       aliasCache = d.aliases || {};
-      var list = [];
-      (d.items || []).forEach(function(x){ if(x && x.sid) list.push(x.sid); });
-      (ov.sessions || []).forEach(function(s){ if(s && s.sid && list.indexOf(s.sid) < 0) list.push(s.sid); });
+      var list = [], seenKeys = Object.create(null);
+      function pushSid(sid){
+        if(!sid) return;
+        var k = scopeMergeKey(sid);
+        if(seenKeys[k]) return;
+        seenKeys[k] = true;
+        list.push(sid);
+      }
+      (d.items || []).forEach(function(x){ if(x && x.sid) pushSid(x.sid); });
+      (ov.sessions || []).forEach(function(s){ if(s && s.sid) pushSid(s.sid); });
       sessCache = list;
       cachePut("scopes", {list: list, aliases: aliasCache});
       renderScopeOptions(list);
@@ -233,11 +247,19 @@
     var box = document.getElementById("set-cards");
     if(Array.isArray(list)) sessCache = list.slice();
     var all = Array.isArray(sessCache) ? sessCache.slice() : [];
+    // 提示词两页按页过滤会话卡：群聊提示词只留群聊会话（gm:），私聊提示词只留私聊会话（dm: / pm:）；
+    // 两张「全局」卡共用，含义由当前页决定（群聊全局 "" / 私聊全局 "pm:*"）。其它页照旧全部显示。
+    var scopeActive = String(scopeSid || "");
+    if(!ppScopeAllowedOnPage(scopeActive, curPage)) scopeActive = "";
+    if(curPage === "prompt") all = all.filter(function(sid){ return ppIsGroupSid(sid); });
+    else if(curPage === "prompt_dm") all = all.filter(function(sid){ return ppIsPrivateSid(sid); });
     // 当前正在改的会话即使不在列表里（刚建、或者列表还没拉回来），也得有一张卡，不然高亮会跳回全局
-    if(scopeSid && all.indexOf(scopeSid) < 0) all.push(scopeSid);
+    if(scopeActive && all.indexOf(scopeActive) < 0) all.push(scopeActive);
     if(!box) return;
-    var html = "<button type='button' class='scard all" + (scopeSid ? "" : " on") +
-      "' data-sid='' title='" + esc("全局设置：所有会话的默认值") + "'>" +
+    var scTitle = curPage === "prompt" ? "群聊全局提示词：所有群聊默认" :
+                  (curPage === "prompt_dm" ? "私聊全局提示词：所有私聊默认" : "全局设置：所有会话的默认值");
+    var html = "<button type='button' class='scard all" + (scopeActive ? "" : " on") +
+      "' data-sid='' title='" + esc(scTitle) + "'>" +
       "<span class='sc-globe' aria-hidden='true'>◎</span><span class='sc-nm'>全局</span></button>";
     // 折叠按钮紧跟在「全局」后面：它只改卡片条自己的显示，不换作用范围，所以不挂 .scard。
     html += "<button type='button' class='sc-fold" + (scopeFolded ? " on" : "") + "' data-fold='1'" +
@@ -245,7 +267,7 @@
       " title='" + esc(scopeFolded ? "展开群组：显示群名" : "折叠群组：只留头像") + "'>" +
       scopeFoldIcon() + "</button>";
     html += all.map(function(sid){
-      return "<button type='button' class='scard" + (sid === scopeSid ? " on" : "") +
+      return "<button type='button' class='scard" + (sid === scopeActive ? " on" : "") +
         "' data-sid='" + esc(sid) + "' title='" + esc(scopeCardName(sid) + "（" + sid + "）") + "'>" +
         scopeAvatarHtml(sid) + "<span class='sc-nm'>" + esc(scopeCardName(sid)) + "</span></button>";
     }).join("");
@@ -342,14 +364,17 @@
   // 两边并集才不会漏掉 custom 块里的（曲线 time_bands、配额、提示词页那一堆）。
   function pageKeyList(){
     var keys = {}, pageId = curPage;
+    // 提示词两页共用同一块 data-page="prompt" 的 DOM：私聊提示词页取键也认这一块。
+    var domPage = ppIsPromptPage(pageId) ? "prompt" : pageId;
     Array.prototype.forEach.call(
-      document.querySelectorAll("#settings [data-page='" + pageId + "'] [data-k]"),
+      document.querySelectorAll("#settings [data-page='" + domPage + "'] [data-k]"),
       function(el){
         var k = el.getAttribute("data-k");
         if(k) keys[k] = 1;
       });
     SET_GROUPS.forEach(function(g){
-      if((g.p || "basic") !== pageId) return;
+      var gp = g.p || "basic";
+      if(gp !== pageId && !(ppIsPromptPage(pageId) && gp === "prompt")) return;
       (g.keys || []).forEach(function(k){ keys[k] = 1; });
     });
     return Object.keys(keys);
@@ -397,7 +422,7 @@
     // merge=1 保留 session_enabled 等表单外覆盖；null 仍表示恢复跟随全局。
     var url = API + "/overrides?sid=" + encodeURIComponent(sid) + "&merge=1" +
               "&values=" + encodeURIComponent(JSON.stringify(vals));
-    return fetch(url, {method: "POST", credentials: "same-origin"}).then(function(r){
+    return mdFetch(url, {method: "POST", credentials: "same-origin"}).then(function(r){
       if(!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function(d){
@@ -792,12 +817,9 @@
   // 选中某个会话时，这个框改的是那个会话的覆盖，不是全局默认值。
   // v3.68（用户 m20632 第 4 条）：单位不再挂在框外面，塞进框里（右对齐那一列才不会越排越宽）
   function cacheNumInput(cls, k, v, unit){
-    // 会话模式下这个键没被单独设过、全局又暂时没有值（后端还没加这个键）——留个灰字提示，
-    // 别让人对着一个空框猜「是不是坏了」。
-    var ph = (cacheScopeLive() && !cacheHas(cacheScopeOv.override, k) && (v === "" || v == null))
-      ? " placeholder='跟随全局'" : "";
+    // 用户 m22098：不再写「跟随全局」占位；能取到实际值就直接显示，取不到就留空。
     var inp = "<input type='number' class='" + cls + "' data-k='" + esc(k) + "' data-ck='1'" +
-              cacheNumAttrs(k) + " value='" + esc(v) + "'" + ph + "'>";
+              cacheNumAttrs(k) + " value='" + esc(v) + "'>";
     if(!unit) return inp;
     return "<span class='iuw'>" + inp + "<i class='iu'>" + esc(unit) + "</i></span>";
   }
@@ -876,7 +898,8 @@
     return cacheNumInput("ipt cdays", k, v, "天") + cacheOwnPill(k);
   }
   // 用户 m21482：每类缓存最右边的清理按钮——只清 N 天前 / 清全部。
-  // 用户 m14386：N 由后端每行给，当前统一是 30 天，不再写死 7。
+  // 用户 m14386：N 由后端每行给，不再写死。
+  // 用户本轮：手动清理统一是清 7 天前（自动保留天数 *_keep_days 仍是 30 天，不受影响）。
   // 兜底：clear_days<=0 时只画「清理全部」，不画按期按钮。
   // 按钮固定绑定渲染时的作用域，切换会话后旧按钮不能继续确认。
   function cacheClearCell(it){
@@ -884,8 +907,8 @@
       return "<span class='cdim'>—</span>";
     }
     var key = esc(it.key || "");
-    var cd = (it && it.clear_days != null) ? Number(it.clear_days) : 30;
-    if(!isFinite(cd) || cd < 0) cd = 30;
+    var cd = (it && it.clear_days != null) ? Number(it.clear_days) : 7;
+    if(!isFinite(cd) || cd < 0) cd = 7;
     var disabled = cacheScopeSid && !it.session_clearable;
     var attrs = " data-cksid='" + esc(cacheScopeSid || "") + "'" + (disabled ? " disabled" : "");
     var all = "<button class='cclr' type='button'" + attrs + " data-ckclear='" + key +
@@ -894,12 +917,6 @@
     return "<button class='cclr' type='button'" + attrs + " data-ckclear='" + key +
       "' data-ckdays='" + cd + "' data-label='清理 " + cd + " 天前'>清理 " + cd + " 天前</button>" + all;
   }
-  // 用户 m20145 第 3/4 条：只按全局值算的行（如派生缓存），单会话视图里在名字后
-  // 标一个「全局」，免得看到灰格子 / 只读值不知道原因。
-  function cacheGlobalPill(it){
-    if(!cacheScopeSid || !it || !it.global_only) return "";
-    return "<span class='cg' title='这项按全局值计算，单会话里不能改'>全局</span>";
-  }
   function cacheRowHtml(it){
     var key = (it && it.key) || "";
     var unit = (it && it.unit) || CACHE_UNIT[key] || "项";
@@ -907,7 +924,7 @@
     var mb = (it && it.mb != null) ? it.mb : (Number((it && it.bytes) || 0) / 1048576);
     var note = (it && it.note) || "";
     return "<tr data-ckind='" + esc(key) + "'>" +
-      "<td class='cname'><b>" + esc((it && it.label) || key) + "</b>" + cacheGlobalPill(it) +
+      "<td class='cname'><b>" + esc((it && it.label) || key) + "</b>" +
         (note ? "<div class='cnote'>" + esc(note) + "</div>" : "") + "</td>" +
       // 用户 m14353：数量那一格可以带一小段说明（转发图片用它报「N 张图」）。
       // 用户 m14620：说明跟数量锁在同一行，别换行。
@@ -994,6 +1011,7 @@
   // 用户 m15110：这四项也要标默认值。默认值取框架自己的常量
   // （_kira_src/core/utils/image_compression.py 的 DEFAULT_MAX_SIZE / DEFAULT_QUALITY /
   // DEFAULT_MIN_FILE_SIZE_MB，enabled 默认 True），不是插件配置里的默认。
+  // 用户本轮：只有图片质量例外——默认按插件口径 90（框架自己仍是 95，插件首次启动迁移一次）。
   var CORE_IMG_FIELDS = [
     { k: "core_img_enabled", f: "enabled", t: "图片压缩", type: "switch",
       d: "发图前先压小，省 token。", dft: "开启" },
@@ -1002,7 +1020,7 @@
     { k: "core_img_minmb", f: "min_file_size_mb", t: "压缩阈值", type: "integer", unit: "MB",
       d: "图比这大才压。", min: 0, dft: "1 MB" },
     { k: "core_img_quality", f: "quality", t: "图片质量", type: "integer", unit: "%",
-      d: "压完画质留多少，100 最清楚。", min: 1, max: 100, dft: "95%" }
+      d: "压完画质留多少，100 最清楚。", min: 1, max: 100, dft: "90%" }
   ];
   var coreImgCache = null;   // 框架 bot_config.image_compression 的当前值，loadSettings 里拉
   var coreImgTried = false;  // 拉过一次没有：区分「还没回来」和「真失败」（用户 m14921）
@@ -1033,7 +1051,12 @@
   function imgBlockHtml(){
     var dedup = schemaCache.image_dedup ? rowHtml("image_dedup", schemaCache.image_dedup) : "";
     // 本轮图2：连发图片开关也归「图片压缩」组，跟图片去重并排。
-    var burst = schemaCache.burst_images ? rowHtml("burst_images", schemaCache.burst_images) : "";
+    // 用户本轮：连发图片与「直接显示几张」并成一行（同消息防抖的 pairRowHtml）。
+    var burst = schemaCache.burst_images
+      ? (schemaCache.burst_images_keep
+          ? pairRowHtml("burst_images", "burst_images_keep")
+          : rowHtml("burst_images", schemaCache.burst_images))
+      : "";
     var h = "";
     // 用户 m25921：两个「看图」开关挪去「窗口实验」组，这里只剩压缩参数与两道保护闸。
     if(!coreImgCache){
@@ -1468,7 +1491,7 @@
     var only = (typeof one === "number" && one >= 1 && one <= 3) ? one : null;
     GIFPV.loading = true;
     // 不清 err：下载失败的原因刚写进去，这里一清用户就看不见了（m05556 之后实测）。
-    fetch(API + "/gif-preview", { credentials: "same-origin" })
+    mdFetch(API + "/gif-preview", { credentials: "same-origin" })
       .then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
       .then(function(d){
         GIFPV.status = d || {};
@@ -1507,7 +1530,7 @@
   function gifPvLoadCounts(sig){
     if(GIFPV.countsBusy) return;
     GIFPV.countsBusy = true;
-    fetch(API + "/gif-preview/counts", { credentials: "same-origin" })
+    mdFetch(API + "/gif-preview/counts", { credentials: "same-origin" })
       .then(function(r){ return r.ok ? r.json() : null; })
       .then(function(d){
         GIFPV.countsBusy = false;
@@ -1568,7 +1591,7 @@
   }
 
   function gifPvPost(path, payload){
-    return fetch(API + path, {
+    return mdFetch(API + path, {
       method: "POST", credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {})
@@ -1703,7 +1726,7 @@
   // 文字由这里给——两处共用同一句，别各写一份。
   function cacheScopeHintText(){
     return cacheScopeSid ? ("正在改「" + cacheSessName(cacheScopeSid) + "」自己的缓存设置；" +
-      "灰色胶囊「单独」= 这项这个会话单独设过，点 × 恢复跟随全局。只有窗口快照能单独清理，灰色按钮仅限全局。")
+      "灰色胶囊「单独」= 这项这个会话单独设过，点 × 恢复跟随全局。清理按钮只清这个会话自己的记录。")
       : ("现在" + CACHE_MSG_SCOPE_GLOBAL + "。点页面顶部某个群 / 私聊的卡片，可以只改它自己的。清理会影响所有会话。");
   }
   function renderCacheScopeOptions(){
@@ -1742,13 +1765,24 @@
     if(!body) return;
     var d = cacheStatsData;
     if(!d || !d.ok || !(d.kinds && d.kinds.length)) return;  // 占位 / 失败文案已经由 loadCacheStats 写过
-    var html = d.kinds.map(cacheRowHtml).join("");
+    // 本轮 G2：群聊/私聊里全局项（派生缓存、用量账本等）直接隐藏，合计也只算看得到的行。
+    var shown = (d.kinds || []).filter(function(it){ return !(cacheScopeSid && it && it.global_only); });
+    var html = shown.map(cacheRowHtml).join("");
     if(html !== lastCacheRowsSig || body !== lastCacheRowsEl){
       body.innerHTML = html;
       lastCacheRowsSig = html;
       lastCacheRowsEl = body;
     }
-    setCacheTotal(d.total || null);
+    var total = d.total || null;
+    if(cacheScopeSid){
+      var tn = 0, tmb = 0;
+      shown.forEach(function(it){
+        tn += Number((it && it.count) || 0);
+        tmb += (it && it.mb != null) ? Number(it.mb) : (Number((it && it.bytes) || 0) / 1048576);
+      });
+      total = {count: tn, mb: tmb};
+    }
+    setCacheTotal(total);
     if(cacheScopeSid){
       // 会话模式下不显示全局补充行：这几个键能不能按会话单独设，后端说了算，别在这乱写
       var ex = document.getElementById("cache-extra");
@@ -1766,7 +1800,14 @@
     return get(API + "/overrides?sid=" + encodeURIComponent(sid)).then(function(d){
       if(sid !== cacheScopeSid) return;   // 期间又切走了，别把旧结果画上去
       cacheScopeLoading = false;
-      if(d && d.ok !== false){ cacheScopeOv = d; cacheScopeErr = ""; }
+      if(d && d.ok !== false){
+        cacheScopeOv = d; cacheScopeErr = "";
+        // 用户 m22098：缓存页的读取也把当前会话的生效值同步给设置页缓存，三色图和控件才能跟着一致。
+        if(typeof configCache !== "undefined" && configCache && d.effective){
+          Object.keys(d.effective).forEach(function(k){ configCache[k] = d.effective[k]; });
+        }
+        if(typeof overrideCache !== "undefined" && d.override) overrideCache = d.override;
+      }
       else { cacheScopeOv = null; cacheScopeErr =
         "读这个会话的单独设置失败了：先按全局值显示，改了会再试着保存一次。"; }
       renderCacheRows();
@@ -1782,7 +1823,7 @@
     });
   }
   function postJson(url, body){
-    return fetch(url, {method:"POST", credentials:"same-origin",
+    return mdFetch(url, {method:"POST", credentials:"same-origin",
       headers:{"Content-Type":"application/json"}, body: JSON.stringify(body || {})}
     ).then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); });
   }
@@ -1911,7 +1952,6 @@
   function cacheClearKind(kind, days, btn){
     var sid = cacheScopeSid || "";
     if(!btn || btn.disabled || btn.getAttribute("data-cksid") !== sid || !btn.isConnected) return;
-    if(sid && kind !== "requests") return;
     var sig = JSON.stringify([sid,kind,days]);
     if(cacheClearArm && cacheClearArm.sig === sig && cacheClearArm.btn === btn){
       clearTimeout(cacheClearArm.timer);
@@ -2341,15 +2381,39 @@
   // 插件只要有输入 token 就列出：缓存命中 0 也是真实结果，不能因为 0 就把整行藏掉。
   // 用户 m27354 图2：插件行左侧写名字、右侧百分比单独对齐；父行没有名字，百分比也落在同一条线上。
   function hitRateCellHtml(r){
-    var plugs = rowPlugins(r).filter(function(p){ return isSubagent(p) || Number(p.input) > 0; });
-    // 即使插件没有命中过，也要从父项的分母里扣掉它的输入。
-    var own = hitRateHtml(ownTokens(r));
-    if(!plugs.length) return own;
-    var out = "<span class='puc puc-hit'><span class='pl'><span class='plv'>" + own + "</span></span>";
-    for(var i = 0; i < plugs.length; i++){
-      out += pluginLineHtml(plugs[i], hitRateHtml(plugs[i]), true);
+    var lines = [];
+    // 用户图 3：不再列无标签的总命中率，决策 / 回复 / 各插件各占一行对齐展示。
+    if(r && r.has_kind_usage){
+      if(Number(r.decision_input) > 0 || Number(r.decision_calls) > 0){
+        lines.push("<span class='pl pplug'><span class='pln'>决策</span><span class='plv'>" +
+          hitRateHtml({input: Number(r.decision_input) || 0, cached: Number(r.decision_cached) || 0}) +
+          "</span></span>");
+      }
+      if(Number(r.reply_input) > 0 || Number(r.reply_calls) > 0){
+        lines.push("<span class='pl pplug'><span class='pln'>回复</span><span class='plv'>" +
+          hitRateHtml({input: Number(r.reply_input) || 0, cached: Number(r.reply_cached) || 0}) +
+          "</span></span>");
+      }
+    }else{
+      var own = ownTokens(r);
+      if(own.input > 0){
+        var hasDec = Number(r && r.decision_rounds) > 0;
+        var hasRep = Number(r && r.reply_rounds) > 0;
+        if(hasDec && !hasRep){
+          lines.push("<span class='pl pplug'><span class='pln'>决策</span><span class='plv'>" + hitRateHtml(own) + "</span></span>");
+        }else if(hasRep && !hasDec){
+          lines.push("<span class='pl pplug'><span class='pln'>回复</span><span class='plv'>" + hitRateHtml(own) + "</span></span>");
+        }else{
+          lines.push("<span class='pl'><span class='plv'>" + hitRateHtml(own) + "</span></span>");
+        }
+      }
     }
-    return out + "</span>";
+    var plugs = rowPlugins(r).filter(function(p){ return isSubagent(p) || Number(p.input) > 0; });
+    for(var i = 0; i < plugs.length; i++){
+      lines.push(pluginLineHtml(plugs[i], hitRateHtml(plugs[i]), true));
+    }
+    if(!lines.length) return "<span class='pdim'>—</span>";
+    return "<span class='puc puc-hit'>" + lines.join("") + "</span>";
   }
 
   function partCostHtml(part, detailed){
@@ -2412,9 +2476,7 @@
   }
   function tokenCellHtml(r){
     var unc = uncachedInput(r);
-    var total = (Number(r && r.input) || 0) + (Number(r && r.output) || 0);
     return "<span class='puc'>" +
-      (rowPlugins(r).some(isSubagent) ? "<span class='pl'>合计 " + esc(fmtBig(total)) + "</span>" : "") +
       "<span class='pl'><i class='plt plt-in'>输入</i> " + esc(fmtBig(unc)) + "</span>" +
       "<span class='pl'><i class='plt plt-hit'>命中</i> " + esc(fmtBig(r && r.cached)) + "</span>" +
       "<span class='pl'><i class='plt plt-out'>输出</i> " + esc(fmtBig(r && r.output)) + "</span></span>";

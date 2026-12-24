@@ -32,8 +32,13 @@
       if(!it) return;
       var err = String(it.error || "").trim();
       if(!err) return;
-      var who = String(it.model || "").trim() ||
-        (String(it.via || "") === "fallback" ? "备用模型" : "主模型");
+      // 2026-12-18：谁报的错要一眼看清（主模型还是备用、哪家渠道哪个模型）。
+      var via = String(it.via || "");
+      var tag = via === "fallback" ? "备用模型" : (via === "main" ? "主模型" : "");
+      var nm = String(it.model || "").trim();
+      var pv = String(it.provider || "").trim();
+      var name = (pv && nm && pv !== nm) ? (pv + " / " + nm) : (nm || pv);
+      var who = (tag && name) ? (tag + " " + name) : (name || tag || "模型");
       parts.push(who + "：" + err.slice(0, 200));
     });
     return parts.join("；");
@@ -1009,23 +1014,25 @@
   }
 
 
-  // 记录页 ①–⑤ 的标题和副标题只在这里生成，三档与决策/回复两页共用。
-  var RECORD_SEQ_TITLES = {
-    sys: "① 系统提示词",
-    hist: "② 历史消息",
-    cur: "③ 本轮消息",
-    inj: "④ 注入部分",
-    trace: "⑤ agent 轨迹"
-  };
+  // 记录页 ①–⑥ 的标题和副标题只在这里生成，三档与决策/回复两页共用。
+  // 工具定义常驻第一行，之后系统提示词 → 历史 → 本轮 → 注入 → 轨迹顺延编号；
+  // 裁切快照只有历史这一段，此时从 ① 起连续编号，不跳号。
+  var RECORD_SEQ_LABELS = {tool:"工具定义", sys:"系统提示词", hist:"历史消息", cur:"本轮消息", inj:"注入部分", trace:"agent 轨迹"};
+  var RECORD_SEQ_NUMS = ["①", "②", "③", "④", "⑤", "⑥"];
+  function recordSeqTitle(key, hasTools, trimOnly){
+    var order = trimOnly ? ["hist"] : (hasTools ? ["tool","sys","hist","cur","inj","trace"] : ["sys","hist","cur","inj","trace"]);
+    var i = order.indexOf(key);
+    return i < 0 ? RECORD_SEQ_LABELS[key] : (RECORD_SEQ_NUMS[i] + " " + RECORD_SEQ_LABELS[key]);
+  }
   var RECORD_NO_TRACE_HTML = "<div class='tail-note'>这一轮没有轨迹记录。</div>";
 
   function recordOriginHint(actualRaw){
     if(!actualRaw) return "本地快照投影";
     return actualRaw.boundUnknown ? "历史分界未保存，列出完整组装内容" : "实际发送 · 组装消息原文";
   }
-  function recordSeqSystemSub(chars, names){
-    return "· " + chars + " 字符 · " + names + " 项 · 固定系统内容；缓存状态以轨迹 token 统计为准";
-  }
+ function recordSeqSystemSub(chars, names){
+    return "· " + chars + " 字符 · 固定内容";
+ }
   function recordSeqHistorySub(count, chars, preLen, hits, miss, source){
     var s = "· " + count + " 条 · " + chars + " 字符";
     if(preLen >= 0) s += " · 本地前缀复用 " + hits + " 条 · 非前缀 " + miss + " 条" +
@@ -1036,8 +1043,15 @@
   function recordSeqCurrentSub(count, chars, hint){
     return "· " + count + " 条 · " + chars + " 字符 · " + hint;
   }
-  function recordSeqInjectionSub(segs, chars){
-    return "· " + segs + " 段 · " + chars + " 字符 · 插件注入与宿主动态段，不是聊天消息";
+ function recordSeqInjectionSub(segs, chars){
+    return "· " + segs + " 段 · " + chars + " 字符 · 插件注入与宿主动态段";
+ }
+
+  // Detect old decision traces that copied total elapsed onto every step.
+  function isLegacyDupDecisionElapsed(tr){
+    return !!(tr && tr.kind === "decision" && Number(tr.elapsed) > 0
+      && Array.isArray(tr.steps) && tr.steps.length > 1
+      && tr.steps.every(function(s){ return Number(s && s.time_consumed) === Number(tr.elapsed); }));
   }
 
   // 三档共用折叠头，单步也显示真实 token 与命中统计。
@@ -1048,7 +1062,9 @@
       "<span class='tk'>工具 " + ((tr.tools || []).length) + " 次</span>" +
       "<span class='tk'>流水线总耗时 " + (tr.elapsed || 0) + " 秒</span>";
     var calls = steps.map(function(s){ return s.time_consumed; });
-    if(calls.length && calls.every(function(n){ return n !== null && n !== undefined && isFinite(Number(n)); })){
+    if(isLegacyDupDecisionElapsed(tr)){
+      h += "<span class='tk'>模型调用 " + Number(Number(tr.elapsed).toFixed(3)) + " 秒</span>";
+    } else if(calls.length && calls.every(function(n){ return n !== null && n !== undefined && isFinite(Number(n)); })){
       var modelSeconds = calls.reduce(function(n, x){ return n + Number(x); }, 0);
       h += "<span class='tk'>模型调用 " + Number(modelSeconds.toFixed(3)) + " 秒</span>";
     }
@@ -1081,6 +1097,122 @@
     try { return JSON.stringify(v); } catch(e){ return String(v); }
   }
 
+  // ---- v20 G3：spawn_agent 派发卡 / 委派回执卡 ----
+  var SPAWN_STATUS = {
+    queued:{label:"已排队", cls:"queued"}, pending:{label:"已排队", cls:"queued"},
+    running:{label:"运行中", cls:"running"},
+    completed:{label:"已完成", cls:"done"}, done:{label:"已完成", cls:"done"},
+    error:{label:"失败", cls:"error"}, failed:{label:"失败", cls:"error"},
+    stopped:{label:"已停止", cls:"stopped"}, interrupted:{label:"已中断", cls:"stopped"},
+    cancelled:{label:"已取消", cls:"stopped"}, canceled:{label:"已取消", cls:"stopped"}
+  };
+  function spawnStatusInfo(status){
+    var key = String(status == null ? "" : status).trim().toLowerCase();
+    var hit = SPAWN_STATUS[key];
+    return hit ? {label:hit.label, cls:hit.cls} : {label:key || "未知状态", cls:"unknown"};
+  }
+  function spawnParseReceipt(raw){
+    var s = String(raw == null ? "" : raw).trim();
+    if(!s) return null;
+    var obj = null;
+    if(s.charAt(0) === "{"){ try{ obj = JSON.parse(s); }catch(e){} }
+    if(!obj){
+      var a = s.indexOf("{"), b = s.lastIndexOf("}");
+      if(a >= 0 && b > a){ try{ obj = JSON.parse(s.slice(a, b + 1)); }catch(e){} }
+    }
+    if(!obj){
+      obj = {}; var any = false;
+      s.split(/\r?\n/).forEach(function(line){
+        var m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*?)\s*$/.exec(line);
+        if(m){ obj[m[1]] = m[2]; any = true; }
+      });
+      if(!any) obj = null;
+    }
+    if(!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    var keys = ["id","sid","kind","parent_id","title","permission_sid","status","step_index","turn"];
+    for(var i = 0; i < keys.length; i++){
+      if(Object.prototype.hasOwnProperty.call(obj, keys[i])) return obj;
+    }
+    return null;
+  }
+  function spawnTaskBlock(task){
+    var body = String(task == null ? "" : task);
+    if(!body.trim()) return "";
+    var long = body.length > 160 || body.split(/\r?\n/).length > 3;
+    if(long){
+      return "<details class='spawn-task-fold'><summary>任务内容 · " + body.length + " 字</summary>" +
+             "<div class='spawn-task'>" + esc(body) + "</div></details>";
+    }
+    return "<div class='spawn-task'><span class='spawn-task-k'>任务</span><span class='spawn-task-v'>" +
+           esc(body) + "</span></div>";
+  }
+  function spawnCallCardHtml(c){
+    c = c || {};
+    var a = toolArgsOf(c) || {};
+    var task = a.task != null ? String(a.task) : "";
+    var name = String(a.name != null ? a.name : "").trim();
+    var preset = String(a.preset_name || c.preset_name || "").trim();
+    var cid = String(c.id || "").trim();
+    var h = "<div class='tcall-card spawn-card spawn-call'><div class='spawn-hd'>" +
+            "<span class='spawn-badge'>派发子代理</span>" +
+            "<span class='tcall-name'>spawn_agent</span>" +
+            (name ? "<span class='spawn-title'>" + esc(name) + "</span>" : "") +
+            (preset ? "<span class='spawn-preset'>" + esc(preset) + "</span>" : "") +
+            (cid ? "<span class='spawn-id dim'>" + esc(cid) + "</span>" : "") +
+            "</div>";
+    if(task.trim()) h += spawnTaskBlock(task);
+    else if(!a || !Object.keys(a).length) h += "<div class='spawn-task'><span class='spawn-task-v'>" +
+      esc(traceArgText(c.args) || "（无参数）") + "</span></div>";
+    var extra = [];
+    Object.keys(a).forEach(function(k){
+      if(k === "task" || k === "name" || k === "preset_name") return;
+      extra.push([k, traceArgText(a[k])]);
+    });
+    if(extra.length){
+      h += "<details class='spawn-extra'><summary>其余参数</summary><div class='spawn-kv'>" +
+        extra.map(function(kv){ return "<div class='spawn-kv-row'><span class='k'>" + esc(kv[0]) +
+          "</span><span class='v'>" + esc(kv[1]) + "</span></div>"; }).join("") + "</div></details>";
+    }
+    return h + "</div>";
+  }
+  function spawnReceiptHtml(raw, opts){
+    opts = opts || {};
+    var obj = spawnParseReceipt(raw);
+    if(!obj) return "";
+    var st = spawnStatusInfo(obj.status);
+    var title = String(obj.title == null ? "" : obj.title).trim();
+    var id = String(obj.id == null ? "" : obj.id).trim();
+    var shortId = id.length > 20 ? "…" + id.slice(-12) : id;
+    var h = "<div class='spawn-card spawn-res'><div class='spawn-hd'>" +
+      "<span class='spawn-badge'>子代理回执</span>" +
+      "<span class='tcall-name'>spawn_agent</span>" +
+      "<span class='spawn-status " + st.cls + "'>" + esc(st.label) + "</span>" +
+      (title ? "<span class='spawn-title'>" + esc(title) + "</span>" : "") +
+      (id ? "<span class='spawn-id dim' title='" + esc(id) + "'>" + esc(shortId) + "</span>" : "") +
+      (opts.chars ? "<span class='tres-chars'>" + opts.chars + " 字</span>" : "") +
+      "</div>";
+    if(obj.error) h += "<div class='spawn-error'>" + esc(String(obj.error)) + "</div>";
+    var shown = {id:1,sid:1,kind:1,parent_id:1,title:1,permission_sid:1,status:1,step_index:1,turn:1};
+    var rows = [];
+    Object.keys(obj).forEach(function(k){
+      if(shown[k]) return;
+      var v = obj[k];
+      if(v === null || v === undefined || v === "") return;
+      var txt = typeof v === "object" ? traceArgText(v) : String(v);
+      if(!txt) return;
+      rows.push([k, txt]);
+    });
+    if(opts.tool_call_id) rows.unshift(["tool_call_id", String(opts.tool_call_id)]);
+    if(rows.length){
+      h += "<details class='spawn-detail'><summary>查看详情</summary><div class='spawn-kv'>" +
+        rows.map(function(kv){
+          return "<div class='spawn-kv-row'><span class='k'>" + esc(kv[0]) + "</span>" +
+                 "<span class='v'>" + esc(kv[1]) + "</span></div>";
+        }).join("") + "</div></details>";
+    }
+    return h + "</div>";
+  }
+
   // 一次调用一张卡：卡头工具名 + 参数个数，正文一行一个参数（.k 键 / .v 值）
   function traceCallHtml(calls){
     if(!calls || !calls.length) return "";
@@ -1090,6 +1222,10 @@
       var c = calls[i] || {};
       var name = String(c.name || "").trim() || "工具";
       var a = toolArgsOf(c), keys = a ? Object.keys(a) : [];
+      if(name === "spawn_agent"){
+        h += spawnCallCardHtml(c);
+        continue;
+      }
       h += "<div class='tcall-card'>" +
            "<div class='tcall-hd'><span class='tcall-name'>" + esc(name) + "</span>" +
            (c.id ? "<span class='dim'>" + esc(c.id) + "</span>" : "") + rawNoteHtml(c) +
@@ -1213,10 +1349,10 @@
     var pv = tracePrettyPreview(head) || head.trim();
     var body = tracePrettyLines(raw) || lines(raw);
     return "<details class='tres-fold'><summary>" +
-           "<span class='tres-prev'>" + esc(pv) + "</span>" +
            "<span class='tres-fold-open'>展开全文（" + raw.length + " 字）</span>" +
            "<span class='tres-fold-close'>收起全文</span>" +
            "</summary>" +
+           "<div class='tres-prev'>" + esc(pv) + "</div>" +
            "<div class='tres-body full'>" + body + "</div></details>";
   }
 
@@ -1226,6 +1362,10 @@
     var raw = r.raw_original != null ? rawRowText(r.raw_original) : rawRowText(r.content);
     var name = String(r.name || "").trim() || "工具";
     var chars = (r.chars === null || r.chars === undefined) ? raw.length : r.chars;
+    if(name === "spawn_agent"){
+      var receipt = spawnReceiptHtml(raw, {chars: chars, tool_call_id: r.tool_call_id});
+      if(receipt) return receipt;
+    }
     var tj = tryJson(raw);
     var kind = !raw.trim() ? "空" : (tj.ok ? "JSON" : "文本");
     var cls = kind === "JSON" ? "json" : (kind === "空" ? "empty" : "text");
@@ -1365,6 +1505,195 @@
     if(line) line.outerHTML = recordTrimStatusHtml(hit.record);
   }
 
+  // v17：工具定义是实际输入的一部分。缺失（旧记录）与明确的 0 个工具分开；
+  // 字符数由后端按实际 tools 紧凑 JSON 算好，不用这里格式化后的展示文本充数。
+  function recordToolUsageInfo(record){
+    var r = record || {}, n = Number(r.tool_definition_chars);
+    var recorded = r.tool_definition_recorded === true && isFinite(n) && n >= 0;
+    var bytes = Number(r.tool_definition_bytes);
+    return {recorded:recorded, chars:recorded ? n : 0, bytes:isFinite(bytes) && bytes >= 0 ? bytes : 0,
+      count:Number.isFinite(Number(r.tool_definition_count)) ? Number(r.tool_definition_count) : null,
+      tokensRaw:Number.isFinite(Number(r.tool_definition_tokens_raw)) ? Number(r.tool_definition_tokens_raw) : null,
+      tokensEst:Number.isFinite(Number(r.tool_definition_tokens_est)) ? Number(r.tool_definition_tokens_est) : null};
+  }
+  function recordToolUsageSection(record){
+    var info = recordToolUsageInfo(record);
+    return info.recorded && info.chars > 0 ? {key:"tool_definition", label:"工具定义", chars:info.chars} : null;
+  }
+
+  // Request definitions are input snapshots, independent of the tools executed in the trace.
+  // 图8：不再单独顶一层「请求工具定义 N 次模型调用」，直接并入常驻第一行「① 工具定义」。
+  function recordToolDefinitionsInfo(record){
+    var info = recordToolUsageInfo(record);
+    var calls = Array.isArray(record && record.tool_definition_calls) ? record.tool_definition_calls : [];
+    var count = info.count;
+    if(count === null && calls.length){
+      var first = calls[0] && calls[0].tools;
+      count = Array.isArray(first) ? first.length : null;
+    }
+    return {info:info, calls:calls, count:count === null ? 0 : count};
+  }
+  function recordToolDefinitionsSub(record){
+    var u = recordToolDefinitionsInfo(record);
+    if(!u.info.recorded) return "· 未记录";
+    // G4（v25）：这个数量是这一轮当时实际发给模型的工具定义，不随之后设置页改勾选而变；
+    // 写清「当时」，避免拿历史记录和当前勾选对比时误以为少记了。
+    return "· " + u.info.chars + " 字符 · 当时 " + u.count + " 个工具 · 固定内容";
+  }
+  // v20 G10：工具定义按视图分三档。美化档只给结构化只读工具卡；对照档在卡片底部
+  // 再给可展开的原始 JSON；原文档仍保留完整裸 JSON 懒加载。
+  function toolDefOf(tool){
+    var fn = tool && typeof tool.function === "object" && tool.function ? tool.function : (tool || {});
+    return {name:String(fn.name || (tool && tool.name) || "").trim() || "（未命名）",
+      desc:String(fn.description || (tool && tool.description) || "").trim(),
+      params:fn.parameters || (tool && tool.parameters) || null,
+      strict:fn.strict === true || (tool && tool.strict === true), raw:tool};
+  }
+  function toolDefChars(tool){
+    try{ return JSON.stringify(tool).length; }catch(e){ return 0; }
+  }
+  function toolDefTypeText(schema, depth){
+    if(!schema || typeof schema !== "object") return "any";
+    var t = schema.type;
+    if(Array.isArray(t)) t = t.join("|");
+    if(!t && schema.properties) t = "object";
+    if(!t && schema.items) t = "array";
+    if(!t && schema.enum) t = "enum";
+    if(t === "array" && schema.items && (depth || 0) < 4){
+      return "array<" + toolDefTypeText(schema.items, (depth || 0) + 1) + ">";
+    }
+    return String(t || "any");
+  }
+  function toolDefParams(tool){
+    var d = toolDefOf(tool), ps = d.params;
+    var props = ps && ps.properties && typeof ps.properties === "object" ? ps.properties : null;
+    if(!props) return [];
+    var req = Array.isArray(ps.required) ? ps.required : [];
+    return Object.keys(props).map(function(name){
+      var sc = props[name] && typeof props[name] === "object" ? props[name] : {};
+      return {name:name, type:toolDefTypeText(sc, 0), required:req.indexOf(name) >= 0,
+        desc:typeof sc.description === "string" ? sc.description : "",
+        enumVals:Array.isArray(sc.enum) ? sc.enum : null};
+    });
+  }
+  function recordToolDefCardHtml(tool){
+    var d = toolDefOf(tool), params = toolDefParams(tool), chars = toolDefChars(tool);
+    var summary = params.map(function(p){ return p.name + ":" + p.type; }).join(" · ") || "无参数";
+    var h = "<details class='record-tool-def'>" +
+      "<summary><span class='rtd-name'>" + esc(d.name) + "</span>" +
+      "<span class='rtd-chars'>" + chars + " 字符</span>" +
+      "<span class='rtd-psum'>" + esc(summary) + "</span>" +
+      (d.strict ? "<span class='rtd-strict'>严格</span>" : "") + "</summary>" +
+      "<div class='rtd-body'>" +
+      (d.desc ? "<div class='rtd-desc'>" + esc(d.desc) + "</div>" : "<div class='rtd-desc dim'>（无用途说明）</div>");
+    if(params.length){
+      h += "<div class='rtd-params'>" + params.map(function(p){
+        var badges = "<span class='rtd-type'>" + esc(p.type) + "</span>" +
+          "<span class='rtd-req " + (p.required ? "on" : "off") + "'>" + (p.required ? "必填" : "可选") + "</span>";
+        return "<div class='rtd-param'><div class='rtd-param-hd'><span class='rtd-pname'>" + esc(p.name) + "</span>" +
+          badges + "</div>" +
+          (p.desc ? "<div class='rtd-pdesc'>" + esc(p.desc) + "</div>" : "") +
+          (p.enumVals ? "<div class='rtd-penum'>可选值：" + esc(p.enumVals.map(function(v){
+            return typeof v === "string" ? v : JSON.stringify(v);
+          }).join(" / ")) + "</div>" : "") + "</div>";
+      }).join("") + "</div>";
+    } else {
+      h += "<div class='rtd-empty'>无参数</div>";
+    }
+    return h + "</div></details>";
+  }
+  function recordToolDefsCardsHtml(call){
+    var tools = call && call.tools;
+    if(!Array.isArray(tools)) return "";
+    if(!tools.length) return "<div class='tail-note'>本次调用没有工具定义。</div>";
+    return tools.map(recordToolDefCardHtml).join("");
+  }
+  function recordToolDefinitionsHtml(record, view){
+    var u = recordToolDefinitionsInfo(record), calls = u.calls, body = "";
+    var mode = view === "mixed" || view === "raw" ? view : "pretty";
+    if(!calls.length){
+      body = "<div class='tail-note'>" + (u.info.recorded ? "本次请求没有携带工具定义（0 个工具）。" : "这条记录没有保存工具定义快照。") + "</div>";
+    } else {
+      body = calls.map(function(call, i){
+        var index = call && Number.isSafeInteger(call.index) && call.index > 0 ? call.index : i + 1;
+        var label = calls.length > 1 ? ("第 " + index + " 次 · ") : "";
+        var tools = call && call.tools;
+        if(!Array.isArray(tools)) return "<div class='record-tool-call'><div class='record-tool-call-hd'>" + label + "未记录</div></div>";
+        var callTag = calls.length > 1 ? ("第 " + index + " 次") : "";
+        var callHeader = callTag ? "<div class='record-tool-call-hd'>" + callTag + "</div>" : "";
+        var rawPre = mode === "raw"
+          ? "<pre class='rawblk' tabindex='0' aria-label='" + (label || "本次") + "调用的工具定义 JSON' data-tool-call='" + i + "'></pre>"
+          : (mode === "mixed"
+            ? "<details class='record-tool-raw' data-tool-raw='1'><summary>查看原始 JSON</summary>" +
+              "<pre class='rawblk' tabindex='0' aria-label='" + (label || "本次") + "调用的工具定义 JSON' data-tool-call='" + i + "'></pre></details>"
+            : "");
+        var structured = mode === "raw" ? "" : "<div class='record-tool-defs' data-tool-defs='" + i + "'></div>";
+        // G7（v25）：展开后不再写「N 个工具 · 工具名与完整只读定义」这行描述，也不列下方那行工具名；
+        // 多调用时只留极简「第 N 次」小标记，工具卡片（工具名 + 字符数 + 参数）与原始 JSON 原样保留。
+        return "<div class='record-tool-call'>" +
+          callHeader +
+          structured + rawPre +
+          "</div>";
+      }).join("");
+    }
+    return recordSecFoldHtml("sec:tool", recordSeqTitle("tool", true, false),
+      "<span class='dim' title='这一轮实际发给模型的工具定义；之后在设置页改工具勾选不会改变这条历史记录。'>" + esc(recordToolDefinitionsSub(record)) + "</span>", body);
+  }
+
+  // Keep large schemas out of the collapsed DOM, including identical requests sent on retries.
+  // 工具定义现在只在外层 ① 的 <details> 里：展开它才填 JSON，收起时清空占位。
+  function closestRecordToolFold(node){
+    var p = node;
+    while(p){
+      if(p.getAttribute && p.getAttribute("data-context-fold")) return p;
+      p = p.parentElement || (p.parentNode && p.parentNode.nodeType === 1 ? p.parentNode : null);
+    }
+    return node && node.closest ? node.closest("details") : null;
+  }
+  function bindRecordToolDefinitions(root, calls){
+    if(!Array.isArray(calls) || !calls.length) return;
+    Array.prototype.forEach.call(root.querySelectorAll("[data-tool-defs]"), function(box){
+      var i = Number(box.getAttribute("data-tool-defs"));
+      var call = calls[i];
+      var outer = closestRecordToolFold(box);
+      function updateDefs(){
+        if(!outer || !outer.open){
+          if(box.innerHTML) box.innerHTML = "";
+          return;
+        }
+        if(!box.innerHTML) box.innerHTML = recordToolDefsCardsHtml(call);
+      }
+      box._fillToolDefs = updateDefs;
+      if(outer && outer.addEventListener) outer.addEventListener("toggle", updateDefs);
+      if(outer && outer.open) updateDefs();
+    });
+    Array.prototype.forEach.call(root.querySelectorAll("[data-tool-call]"), function(pre){
+      var i = Number(pre.getAttribute("data-tool-call"));
+      var call = calls[i], tools = call && call.tools;
+      var near = (pre.closest && pre.closest("details")) || pre.parentElement;
+      var inner = near && near.getAttribute && near.getAttribute("data-tool-raw") ? near : null;
+      var fold = inner ? closestRecordToolFold(inner) : closestRecordToolFold(pre);
+      function update(){
+        var visible = !!(fold && fold.open) && (!inner || !!inner.open);
+        if(!visible) pre.textContent = "";
+        else if(!pre.textContent) pre.textContent = JSON.stringify(tools, null, 2);
+      }
+      pre._fillToolCall = update;
+      if(fold && fold.addEventListener) fold.addEventListener("toggle", update);
+      if(inner && inner.addEventListener) inner.addEventListener("toggle", update);
+      if(fold && fold.open) update();
+    });
+  }
+  function fillRecordToolCalls(root){
+    if(!root || !root.querySelectorAll) return;
+    Array.prototype.forEach.call(root.querySelectorAll("[data-tool-defs]"), function(box){
+      if(typeof box._fillToolDefs === "function") box._fillToolDefs();
+    });
+    Array.prototype.forEach.call(root.querySelectorAll("[data-tool-call]"), function(pre){
+      if(typeof pre._fillToolCall === "function") pre._fillToolCall();
+    });
+  }
+
   // 旧决策可能只存了最终输出；仍归到轨迹内，不再另列结果或实发。
   function recordTrace(record, decision, pretty){
     var tr = record.trace || {}, steps = tr.steps || [];
@@ -1406,6 +1735,31 @@
     return body.trim() ? body : esc(raw);
   }
 
+  function traceToolMediaRows(val){
+    if(!val) return [];
+    if(Array.isArray(val)) return val;
+    if(typeof val === "object"){
+      if(Array.isArray(val.media)) return val.media;
+      if(Array.isArray(val.media_refs)) return val.media_refs;
+      if(Array.isArray(val.items)) return val.items;
+    }
+    return [];
+  }
+  function traceOwnMediaHtml(refs, aliases, mixed, r){
+    var rows = traceToolMediaRows(refs);
+    if(!rows.length) return "";
+    var label = "工具附图" + (r && r.name ? " · " + esc(r.name) : "") +
+      (r && r.tool_call_id ? " · " + esc(r.tool_call_id) : "");
+    if(mixed){
+      return "<div class='trace-tool-media'><div class='mixnote'>" + label + "</div>" +
+        "<div class='mono rawtxt'>" + esc(JSON.stringify(rows, null, 2)) + "</div></div>";
+    }
+    var html = thumbsHtml(displayMedia(rows, aliases));
+    if(!html) return "";
+    return "<div class='mgrp tool trace-tool-media'><div class='mc tool'><div class='mc-bd'>" +
+      "<div class='mixnote'>" + label + "</div>" + html + "</div></div></div>";
+  }
+
   function traceHtml(tr, unreported, aliases, mixedPictures, decision){
     var mixed = !!mixedPictures;
     if(!tr || !(tr.steps || []).length) return "";
@@ -1414,10 +1768,8 @@
     // 展开按钮跟 ①②③ 一样排最左（用户 m33271 图2：④ 的按钮跑到右边去了）
     // 头行跟 ①②③ 共用 .seqh：原来自己一套 .trace-hd，字号/间距/颜色都不同，
     // 用户 m33400 说三档「说了要做一样，结果还是有区别」—— 现在四段一个模子。
-    var h = "<div class='seqh'><span class='mini' data-fold='trace'>展开</span>" + RECORD_SEQ_TITLES.trace;
-    h += traceChips(tr, unreported) + "<span class='grow'></span></div>";
-    h += "<div data-foldbody='trace' style='display:none'>";
-    h += traceInjectionsHtml(tr, 0);
+    var h = traceInjectionsHtml(tr, 0);
+    var dupElapsed = isLegacyDupDecisionElapsed(tr);
     steps.forEach(function(s, i){
       h += "<div class='tstep'><div class='th'>第 " + (s.index || 0) + " 步";
       h += "<span class='tk'>入 " + tokText(s.input_tokens) + " · 出 " + tokText(s.output_tokens) + "</span>";
@@ -1433,7 +1785,7 @@
         h += "<span class='tk'>命中 " + tokText(s.cached_tokens) +
              (sHit !== null && sHit !== undefined ? "（" + sHit + "%）" : "") + "</span>";
       }
-      if(s.time_consumed) h += "<span class='tk'>模型调用 " + s.time_consumed + " 秒</span>";
+      if(s.time_consumed && !dupElapsed) h += "<span class='tk'>模型调用 " + s.time_consumed + " 秒</span>";
       h += "</div><div class='tb'>";
       if(s.raw_note) h += rawNoteHtml(s);
       var thought = compactThought(s.reasoning);
@@ -1450,15 +1802,28 @@
                esc(traceArgText(c.args) || "(无参数)") + "</div>";
         });
       }
+      var byCall = s.tool_media_by_call && typeof s.tool_media_by_call === "object" ? s.tool_media_by_call : null;
+      var hasByCall = !!(byCall && Object.keys(byCall).length);
+      var usedByCall = false;
       if(results.length || s.tool_media){
         if(mixed) h += "<div class='mgrp tool'>";
         else if(results.length) h += "<div class='lbl'>工具返回</div>";
         results.forEach(function(r){
-          if(!mixed) h += traceResultHtml(r);
-          else h += toolLineHtml(["工具返回", "tool", r.name, r.tool_call_id, r.raw_note].filter(Boolean).join(" · "),
-            "<div class='mono rawtxt'>" + stepResultText(r, mixedPictures) + "</div>");
+          var ownMedia = null;
+          if(hasByCall && r && r.tool_call_id && Object.prototype.hasOwnProperty.call(byCall, r.tool_call_id)){
+            var own = traceToolMediaRows(byCall[r.tool_call_id]);
+            if(own.length){ ownMedia = traceOwnMediaHtml(own, aliases, mixed, r); usedByCall = true; }
+          }
+          if(!mixed){
+            h += traceResultHtml(r);
+            if(ownMedia) h += ownMedia;
+          } else {
+            h += toolLineHtml(["工具返回", "tool", r.name, r.tool_call_id, r.raw_note].filter(Boolean).join(" · "),
+              "<div class='mono rawtxt'>" + stepResultText(r, mixedPictures) + "</div>");
+            if(ownMedia) h += ownMedia;
+          }
         });
-        if(s.tool_media){
+        if(s.tool_media && !hasByCall){
           var images = Object.assign({media_aliases:aliases,raw_pictures:mixedPictures},s.tool_media);
           h += toolMediaHtml(images, mixed ? "mixed" : "pretty", mixed);
         }
@@ -1469,6 +1834,9 @@
         var output = mixed ? rawParts(value,mixedPictures) : traceOutputBody(value, i === steps.length - 1 && decision);
         h += "<div class='lbl'>" + (calls.length ? "这一步的文本" : "模型输出") + "</div>" +
              "<div class='think out-blk'>" + output + "</div>";
+      } else if(tr.kind === "decision" && i < steps.length - 1 && !s.raw_note && !thought
+                && !calls.length && !results.length && !s.tool_media){
+        h += "<div class='mixnote'>未记录到本步输出（多为首轮返回空内容或非 JSON 后自动重试）</div>";
       }
       if(mixed && s.decision_output){
         h += "<div class='lbl'>决策模型原始输出</div><div class='think out-blk'>" + rawParts(s.decision_output,mixedPictures) + "</div>";
@@ -1476,9 +1844,9 @@
       h += "</div></div>";
       h += traceInjectionsHtml(tr, Number(s.index || 0));
     });
-    h += "</div>";
     // 不重复列“最后实际发出”；模型步骤输出不等于成功发送，实际发送另由 sent 记录。
-    return h;
+    // 图8：⑥ agent 轨迹同样收进整条可点的 record-sec-fold，胶囊排在 summary 里。
+    return recordSecFoldHtml("sec:trace", recordSeqTitle("trace", true, false), traceChips(tr, unreported), h);
   }
 
   // 原文模式：agent 执行过程压成纯文本
@@ -1532,17 +1900,38 @@
   }
 
   // 详情行重新渲染后，把它之前摊开的 ①②③④ 再摊开（用户 m33573：切档后全折回去了）
-  function restoreRowFolds(target, name){
-    var idxs = restoreFolds[name];
-    if(!idxs || !idxs.length) return;
+ function restoreRowFolds(target, name){
+    var kept = restoreFolds[name];
+    if(!kept) return;
     delete restoreFolds[name];
+    var idxs = Array.isArray(kept) ? kept : (kept.bodies || []);
     var bodies = target.querySelectorAll("[data-foldbody]");
     var btns = target.querySelectorAll("[data-fold]");
     idxs.forEach(function(i){
       if(bodies[i]) bodies[i].style.display = "";
       if(btns[i]) btns[i].textContent = "收起";
     });
-  }
+    // 图8：记录段落的 <details data-context-fold> 展开态按 id 恢复；
+    // 恢复后同步 rememberContextFold，再跑一遍展开回调（量高度/补引用/填工具定义）。
+    var foldIds = Array.isArray(kept) ? [] : (kept.folds || []);
+    if(foldIds.length && target.querySelectorAll){
+      var nodes = target.querySelectorAll("details[data-context-fold]");
+      var used = [];
+      foldIds.forEach(function(id){
+        for(var i = 0; i < nodes.length; i++){
+          if(used[i]) continue;
+          if(nodes[i].getAttribute("data-context-fold") !== id) continue;
+          used[i] = 1;
+          if(!nodes[i].open){
+            nodes[i].open = true;
+            if(typeof nodes[i].ontoggle === "function") nodes[i].ontoggle();
+            else if(nodes[i].contextKey && typeof rememberContextFold === "function") rememberContextFold(nodes[i].contextKey, true);
+          }
+          break;
+        }
+      });
+    }
+ }
 
   // v4.35（用户 m19642）：同一条消息在 messages 里是「[00:22] [message_id: X] …」，
   // 到了 user_prompt 里会换成「[Oct 30 2026 00:22 Fri] [message_id: X] …」——逐字比对
@@ -2279,13 +2668,13 @@
 
  var sessionsInFlight = null;
   var sessionsLightInFlight = null;
-  function getContextSessions(light){
+  function getContextSessions(light, signal){
     // 轻量状态拍不能挂在较慢的完整会话列表后面。
     if(light ? sessionsLightInFlight : sessionsInFlight){
       return light ? sessionsLightInFlight : sessionsInFlight;
     }
     var url = API + "/context-sessions" + (light ? "?light=1" : "");
-    var p = get(url).then(function(d){
+    var p = get(url, signal ? {signal: signal} : undefined).then(function(d){
       (d.items || []).forEach(sampleStateClock);
       if(light) sessionsLightInFlight = null; else sessionsInFlight = null;
       return d;
@@ -2298,9 +2687,12 @@
   }
   // 用上一次的缓存先铺满页面，免得外壳重建 iframe 时整块空白。
   var overviewInFlight = null;
-  function loadOverview(){
+  function loadOverview(signal){
     if(overviewInFlight) return overviewInFlight;
-    overviewInFlight = get(API + "/overview?light=1").then(function(d){ cachePut("ov", d); renderCards(d); }).catch(function(e){ document.getElementById("subtitle").textContent = "读取失败：" + e.message; }).then(function(){ overviewInFlight = null; });
+    overviewInFlight = get(API + "/overview?light=1", signal ? {signal: signal} : undefined).then(function(d){ cachePut("ov", d); renderCards(d); }).catch(function(e){
+      if(e && e.name === "AbortError") return;
+      document.getElementById("subtitle").textContent = "读取失败：" + e.message;
+    }).then(function(){ overviewInFlight = null; });
     return overviewInFlight;
   }
 

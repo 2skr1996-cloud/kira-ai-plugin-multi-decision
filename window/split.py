@@ -159,15 +159,20 @@ _META_RE = re.compile(
 
 def _strip_quote_spans(text: str) -> str:
     """剥掉引用 / 转发 / 卡片段，只留本条自己说的话。"""
+    return _map_own_text(text, None)
+
+
+def _map_own_text(text, transform):
+    """Transform direct text, or drop protected spans when extracting it."""
     s = str(text or "")
     if not s or "[" not in s:
         return s
-    out, i, n = [], 0, len(s)
+    out, start, i, n = [], 0, 0, len(s)
     while i < n:
         if not s.startswith(_QUOTE_SPAN_OPENERS, i):
-            out.append(s[i])
             i += 1
             continue
+        out.append(transform(s[start:i]) if transform else s[start:i])
         depth, j, end = 0, i, -1
         while j < n:
             ch = s[j]
@@ -181,12 +186,279 @@ def _strip_quote_spans(text: str) -> str:
             j += 1
         if end < 0:
             out.append(s[i:])
-            break
-        i = end + 1
+            return "".join(out)
+        if transform:
+            out.append(s[i:end + 1])
+        start = i = end + 1
+    out.append(transform(s[start:]) if transform else s[start:])
     return "".join(out)
 
 
-def _mention_in_quote_only(body: str, names) -> bool:
+_NATIVE_PATH = re.compile(
+    r"\[(Image|Sticker) attached, file_path: (?:data[\\/]|[A-Za-z]:[\\/]|[\\/])"
+    r"(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\]"
+)
+
+def native_slots(text):
+    """3.5.3 adds paths to native attachments, not to the slot identity."""
+    if not text or " attached, file_path: " not in text:
+        return text
+    return _map_own_text(text, lambda body: _NATIVE_PATH.sub(r"[\1 attached]", body))
+
+
+def native_message_copies(messages):
+    return mark_copies(messages, (), normalizer=lambda body: _map_mention_text(body, native_slots))
+
+
+_AT_TAG_RE = re.compile(r"\[At\s+([^\[\]\n]{0,240})\]")
+
+
+def _at_tag_parts(text):
+    """把文本里的 [At ...] 标记拆成 (pid, nickname) 列表。"""
+    out = []
+    for m in _AT_TAG_RE.finditer(str(text or "")):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        low = inner.lower()
+        pid, nick = "", ""
+        if "(nickname:" in low:
+            i = low.index("(nickname:")
+            pid = inner[:i].strip()
+            rest = inner[i + len("(nickname:"):].strip()
+            nick = rest[:-1].strip() if rest.endswith(")") else rest
+        elif inner.endswith(")") and "(" in inner:
+            left, right = inner.rsplit("(", 1)
+            nick = left.strip()
+            pid = right[:-1].strip()
+        else:
+            pid = inner
+        out.append((pid, nick))
+    return out
+
+
+def _clean_ids(values):
+    out = []
+    for value in values or ():
+        s = str(value or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def self_ids_of_message(message, extra_ids=None) -> list:
+    """这条消息里机器人自己的账号号；消息自带 self_id 优先，其次用插件配置兜底。"""
+    ids = []
+    if message is not None:
+        try:
+            ids.append(str(getattr(message, "self_id", "") or "").strip())
+        except Exception:
+            pass
+        try:
+            bot = getattr(message, "bot", None)
+            if bot is not None:
+                ids.append(str(getattr(bot, "user_id", "") or "").strip())
+        except Exception:
+            pass
+        try:
+            raw = getattr(message, "raw_message", None)
+            if isinstance(raw, dict):
+                ids.append(str(raw.get("self_id") or "").strip())
+        except Exception:
+            pass
+    ids = _clean_ids(ids)
+    return ids or _clean_ids(extra_ids)
+
+
+def _at_targets_self(pid, self_ids) -> bool:
+    pid = str(pid or "").strip()
+    if not pid:
+        return False
+    if pid.lower() == "all":
+        return True
+    return pid in _clean_ids(self_ids)
+
+
+def at_display_name(pid, nickname="", self_ids=None, self_name="") -> str:
+    """聊天里显示的 @ 名字：At 指向机器人自己时用会话里的机器人名。
+
+    朋友 2026-12-20 复现：回复别人时 @bot，宿主把 At 元素的昵称写成了引用发送者。
+    认人只按 QQ 号（pid），显示名字改用会话里机器人自己叫什么，不再照抄错昵称。
+    """
+    name = str(self_name or "").strip()
+    pid = str(pid or "").strip()
+    if name and pid and pid.lower() != "all" and pid in _clean_ids(self_ids):
+        return name
+    return str(nickname or pid or "").strip()
+
+
+def rewrite_self_at_tags(text, self_ids=None, self_name="") -> str:
+    """把正文里指向机器人自己的 [At ...] 昵称换成会话机器人名；引用块里的原话不动。"""
+    s = str(text or "")
+    name = str(self_name or "").strip()
+    ids = _clean_ids(self_ids)
+    if not s or not name or not ids or "[At" not in s:
+        return s
+
+    def replace_tag(tag):
+        parts = _at_tag_parts(tag)
+        if not parts:
+            return tag
+        pid = str(parts[0][0] or "").strip()
+        if not pid or pid.lower() == "all" or pid not in ids:
+            return tag
+        inner = tag[3:-1].strip()
+        if "(nickname:" in inner.lower():
+            return "[At %s(nickname: %s)]" % (pid, name)
+        if inner.endswith(")") and "(" in inner:
+            return "[At %s(%s)]" % (name, pid)
+        return "[At %s(nickname: %s)]" % (pid, name)
+
+    out, i, n = [], 0, len(s)
+    while i < n:
+        if s.startswith(_QUOTE_SPAN_OPENERS, i):
+            depth, j, end = 0, i, -1
+            while j < n:
+                ch = s[j]
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end = j
+                        break
+                j += 1
+            if end < 0:
+                out.append(s[i:])
+                break
+            out.append(s[i:end + 1])
+            i = end + 1
+            continue
+        if s.startswith("[At", i) and (i + 3 >= n or s[i + 3] in " \t"):
+            m = _AT_TAG_RE.match(s, i)
+            if m:
+                out.append(replace_tag(m.group(0)))
+                i = m.end()
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def message_mentions_self(message, extra_ids=None) -> bool:
+    """本条消息自己（不含引用内容）是否通过 At 的账号号 @ 到机器人。"""
+    ids = self_ids_of_message(message, extra_ids)
+    if not ids:
+        return False
+    try:
+        chain = list(getattr(message, "chain", None) or [])
+    except Exception:
+        chain = []
+    for el in chain:
+        if hasattr(el, "chain"):
+            continue
+        if type(el).__name__ != "At" and not hasattr(el, "pid"):
+            continue
+        try:
+            pid = str(getattr(el, "pid", "") or "").strip()
+        except Exception:
+            continue
+        if _at_targets_self(pid, ids):
+            return True
+    try:
+        raw = getattr(message, "raw_message", None)
+        if isinstance(raw, dict):
+            for seg in (raw.get("message") or []):
+                if not isinstance(seg, dict) or str(seg.get("type") or "") != "at":
+                    continue
+                qq = str((seg.get("data") or {}).get("qq") or "").strip()
+                if _at_targets_self(qq, ids):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def self_at_names_of_message(message, extra_ids=None, self_name="") -> list:
+    """本条消息里指向机器人自己的 At 的昵称/号（用于 @ 别人判定不把自己算别人）。
+
+    self_name：会话里机器人自己的显示名。宿主可能把 At 昵称写成引用发送者
+    （朋友 2026-12-20 复现）；传了 self_name 就记机器人名，不把人名当自己的别名。
+    """
+    ids = self_ids_of_message(message, extra_ids)
+    names = []
+    target = str(self_name or "").strip()
+    if not ids:
+        return names
+
+    def add(value):
+        s = str(value or "").strip()
+        if s and s not in names:
+            names.append(s)
+
+    try:
+        chain = list(getattr(message, "chain", None) or [])
+    except Exception:
+        chain = []
+    for el in chain:
+        if hasattr(el, "chain"):
+            continue
+        try:
+            pid = str(getattr(el, "pid", "") or "").strip()
+        except Exception:
+            continue
+        if not pid or not _at_targets_self(pid, ids):
+            continue
+        try:
+            if pid.lower() == "all":
+                add(getattr(el, "nickname", "") or "")
+            else:
+                add(target or getattr(el, "nickname", "") or "")
+        except Exception:
+            pass
+        if pid.lower() != "all":
+            add(pid)
+    try:
+        raw = getattr(message, "raw_message", None)
+        if isinstance(raw, dict):
+            for seg in (raw.get("message") or []):
+                if not isinstance(seg, dict) or str(seg.get("type") or "") != "at":
+                    continue
+                data = seg.get("data") or {}
+                qq = str(data.get("qq") or "").strip()
+                if not _at_targets_self(qq, ids):
+                    continue
+                if qq.lower() != "all":
+                    add(qq)
+                    add(target or data.get("name") or data.get("nickname") or "")
+                else:
+                    add(data.get("name") or data.get("nickname") or "")
+    except Exception:
+        pass
+    return names
+
+
+def self_at_names_in_text(text, self_ids) -> list:
+    """从已有 raw 文本的 [At ...] 标记里找出指向机器人自己账号号的昵称（旧待发用）。"""
+    names = []
+    for pid, nick in _at_tag_parts(_strip_quote_spans(str(text or ""))):
+        if not _at_targets_self(pid, self_ids):
+            continue
+        for value in (nick, pid):
+            s = str(value or "").strip()
+            if s and s not in names and s.lower() != "all":
+                names.append(s)
+    return names
+
+
+def _self_at_in_text(text, self_ids) -> bool:
+    for pid, _nick in _at_tag_parts(_strip_quote_spans(str(text or ""))):
+        if _at_targets_self(pid, self_ids):
+            return True
+    return False
+
+
+def _mention_in_quote_only(body: str, names, self_ids=None, at_names=None) -> bool:
     """名字只出现在引用 / 转发 / 卡片段里，本条自己说的话里没有。
 
     用户 m22683：这种标记是错的，要摘掉。但「昵称改过、当前名字对不上」的
@@ -196,7 +468,14 @@ def _mention_in_quote_only(body: str, names) -> bool:
     stripped = _strip_quote_spans(body)
     if stripped == body:
         return False
+    for pid, _nick in _at_tag_parts(stripped):
+        if _at_targets_self(pid, self_ids):
+            return False
     lowered = stripped.lower()
+    for name in at_names or ():
+        name = str(name or "").strip().lower()
+        if name and ("@" + name) in lowered:
+            return False
     for name in names or ():
         name = str(name or "").strip()
         if name and name.lower() in lowered:
@@ -204,14 +483,14 @@ def _mention_in_quote_only(body: str, names) -> bool:
     return True
 
 
-def mark_mention(chunk: str, names) -> str:
+def mark_mention(chunk: str, names, self_ids=None, at_names=None) -> str:
     """一条消息里提到机器人时，在 meta 后面插一个 [@你]。
 
     只在 meta 段之后插，正文一个字不动——用户 m23841 要的就是这个位置。
-    names 是昵称 + 外号，宽松匹配（正文里出现就算），因为 QQ 侧「@某人」
-    落下来就是一段普通文本，没有结构化标记可依。
+    names 是昵称 + 外号，宽松匹配（正文里出现就算）；有 [At ...] 标记时
+    先按机器人账号号认，并把明确指向别人的 At 从按名匹配的文本里抠掉。
     """
-    if not chunk or not names:
+    if not chunk or (not names and not _clean_ids(self_ids) and not at_names):
         return chunk
     m = _META_RE.match(chunk)
     if not m:
@@ -222,29 +501,44 @@ def mark_mention(chunk: str, names) -> str:
     if MARK.strip() in body:
         return chunk
     # 用户 m22683：引用块里 @ 了机器人不算本条艾特——引用的是别人说的话，
-    # 剥掉引用 / 转发 / 卡片段之后再判昵称。
-    lowered = _strip_quote_spans(body).lower()
-    for name in names:
+    # 剥掉引用 / 转发 / 卡片段之后再判。结构化 [At pid(...)] 先按机器人账号号认；
+    # 带 id 的 At 明确指向别人时，不再按昵称子串误认成叫到自己。
+    stripped = _strip_quote_spans(body)
+    ids = _clean_ids(self_ids)
+    if ids:
+        parts = _at_tag_parts(stripped)
+        if any(_at_targets_self(pid, ids) for pid, _ in parts):
+            return m.group("meta") + MARK + body
+        if parts:
+            # 明确指向别人的 At 只从“按名字匹配”的文本里抠掉，避免昵称里含机器人名字时误中；
+            # 同一行正文里另行普通提到的机器人名字仍按原宽松匹配。
+            stripped = _AT_TAG_RE.sub(" ", stripped)
+    lowered = stripped.lower()
+    for name in names or ():
         name = str(name or "").strip()
         if name and name.lower() in lowered:
+            return m.group("meta") + MARK + body
+    for name in at_names or ():
+        name = str(name or "").strip().lower()
+        if name and ("@" + name) in lowered:
             return m.group("meta") + MARK + body
     return chunk
 
 
-def mark_block(text: str, names) -> str:
+def mark_block(text: str, names, self_ids=None, at_names=None) -> str:
     """一条 content 里可能挤着好几条群消息（一行一条），逐行判、逐行标。
 
     以前整段直接交给 mark_mention，正则的 ^ 只认第一行，同一条 user 里
     第二条起永远拿不到标记——窗口里就表现为「@你 时有时无」（用户 m12833）。
     """
-    if not isinstance(text, str) or not text or not names:
+    if not isinstance(text, str) or not text or (not names and not _clean_ids(self_ids) and not at_names):
         return text
     if "\n" not in text:
-        return mark_mention(text, names)
+        return mark_mention(text, names, self_ids, at_names)
     lines = text.split("\n")
     changed = False
     for i, line in enumerate(lines):
-        new = mark_mention(line, names)
+        new = mark_mention(line, names, self_ids, at_names)
         if new != line:
             lines[i] = new
             changed = True
@@ -294,7 +588,7 @@ def mention_results(content) -> dict:
     return results
 
 
-def normalize_mention_content(content, names, results):
+def normalize_mention_content(content, names, results, self_ids=None, at_names=None):
     """首次出现才判昵称；已知mid只复用正/负结果，不冻结整条正文或媒体。
 
     results是调用方持有的mid→bool；只把真正新增mid的结果写回。无meta不改写，
@@ -305,12 +599,12 @@ def normalize_mention_content(content, names, results):
         for i, line in enumerate(lines):
             head = _MENTION_HEAD_RE.match(line)
             if not head:
-                lines[i] = mark_mention(line, names)
+                lines[i] = mark_mention(line, names, self_ids, at_names)
                 continue
             mid = head.group(1).strip()
             meta = _META_RE.match(line)
             if mid not in results:
-                new = mark_mention(line, names)
+                new = mark_mention(line, names, self_ids, at_names)
                 results[mid] = bool(meta and new[meta.end("meta"):].startswith(MARK))
                 lines[i] = new
                 continue
@@ -322,7 +616,12 @@ def normalize_mention_content(content, names, results):
                 lines[i] = meta.group("meta") + MARK + suffix
             elif not results[mid] and marked:
                 lines[i] = meta.group("meta") + suffix[len(MARK):]
-            elif marked and _mention_in_quote_only(suffix[len(MARK):], names):
+            elif (not results[mid] and not marked and self_ids
+                  and _self_at_in_text(suffix, self_ids)):
+                # 旧窗口按昵称没认出自己；现在有明确的机器人账号号 At，补上标记。
+                lines[i] = meta.group("meta") + MARK + suffix
+                results[mid] = True
+            elif marked and _mention_in_quote_only(suffix[len(MARK):], names, self_ids, at_names):
                 # 用户 m22683：引用块里的 @ 不算本条艾特——旧窗口里已经打错的
                 # 标记在这里按新口径重算一次，重载后自己纠正。只摘「名字只在
                 # 引用里」的那种，其余旧标记保持冻结。
@@ -342,9 +641,9 @@ def _set_content(msg, content) -> None:
         pass
 
 
-def mark_messages(messages, names) -> int:
+def mark_messages(messages, names, self_ids=None, at_names=None) -> int:
     """对一串消息里 role=user 的正文打唤醒标记，返回改动条数。"""
-    if not messages or not names:
+    if not messages or (not names and not _clean_ids(self_ids) and not at_names):
         return 0
     changed = 0
     for msg in messages:
@@ -352,7 +651,7 @@ def mark_messages(messages, names) -> int:
             continue
         content = _get(msg, "content")
         if isinstance(content, str):
-            new = mark_block(content, names)
+            new = mark_block(content, names, self_ids, at_names)
             if new != content:
                 _set_content(msg, new)
                 changed += 1
@@ -364,7 +663,7 @@ def mark_messages(messages, names) -> int:
                 if not isinstance(item, dict) or item.get("type") != "text":
                     continue
                 text = str(item.get("text") or "")
-                new = mark_block(text, names)
+                new = mark_block(text, names, self_ids, at_names)
                 if new != text:
                     parts[i] = dict(item, text=new)
                     hit = True
@@ -374,7 +673,7 @@ def mark_messages(messages, names) -> int:
     return changed
 
 
-def mark_copies(messages, names, normalizer=None):
+def mark_copies(messages, names, normalizer=None, self_ids=None, at_names=None):
     """给一批消息打唤醒标记，返回新列表：改过的复制一份，不动调用方手里的对象。
 
     框架给过来的消息对象是它自己的记忆条目，就地改会把标记写回框架那边，
@@ -387,7 +686,7 @@ def mark_copies(messages, names, normalizer=None):
             continue
         content = _get(msg, "content")
         new = (normalizer(content) if normalizer is not None else
-               _map_mention_text(content, lambda text: mark_block(text, names)))
+               _map_mention_text(content, lambda text: mark_block(text, names, self_ids, at_names)))
         if new == content:
             out.append(msg)
             continue
@@ -532,7 +831,7 @@ def _with_refs(content, refs) -> list:
 
 def direct_image_slots(text):
     """本人正文的发图位置，不把引用、转发和卡片内的占位当成另发。"""
-    own = _strip_quote_spans(text)
+    own = _strip_quote_spans(native_slots(text))
     return sum(own.count(marker) for marker in (_IMAGE_PLACEHOLDER, "[Sticker attached]", "[图片]", "[表情]"))
 
 
@@ -552,6 +851,10 @@ def _trim_quoted_images(messages, *, preserve_numbered=False):
     out = []
     touched = False
     for m in messages:
+        _burst_members = _get(m, "burst_members")
+        if isinstance(_burst_members, (list, tuple)) and len(_burst_members) > 1:
+            out.append(m)
+            continue
         content = _get(m, "content")
         managed = [p for p in _images_of(content) if _ref_owner(p)]
         if len(managed) <= 1:
@@ -567,7 +870,7 @@ def _trim_quoted_images(messages, *, preserve_numbered=False):
         ):
             out.append(m)
             continue
-        text = _plain_text(content)
+        text = native_slots(_plain_text(content))
         # 中文正文也有逐张占位；引用或转发预览里的中文占位不算作本人另发的图。
         own = _strip_quote_spans(text)
         n_ph = (text.count(_IMAGE_PLACEHOLDER) + text.count("[Sticker attached]")
@@ -619,13 +922,18 @@ def regroup_images(messages, *, preserve_numbered=False):
     hashes = []
     for m in msgs:
         text = _plain_text(_get(m, "content"))
-        hashes.append(
-            {
-                hashlib.sha256(mid.strip().encode("utf-8")).hexdigest()
-                for mid in _ID_RE.findall(text)
-                if mid.strip()
-            }
-        )
+        own = {
+            hashlib.sha256(mid.strip().encode("utf-8")).hexdigest()
+            for mid in _ID_RE.findall(text)
+            if mid.strip()
+        }
+        burst_members = _get(m, "burst_members")
+        if isinstance(burst_members, (list, tuple)):
+            for mid in burst_members:
+                s = str(mid or "").strip()
+                if s:
+                    own.add(hashlib.sha256(s.encode("utf-8")).hexdigest())
+        hashes.append(own)
 
     contents = [_get(m, "content") for m in msgs]
     new_contents = list(contents)

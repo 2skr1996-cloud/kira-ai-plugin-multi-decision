@@ -103,6 +103,8 @@
     var modeShown = dmNow ? dmMode : mode;
     var bandOn = !!efTop.bands_enabled && !dmNow;
     var adaptOn = (mode === "adaptive") && !dmNow;
+    // 用户 m22098：私聊卡片不再显示概率/计数模式和概率数值。
+    if(!dmNow){
       out.push({t: bandOn ? "曲线模式" : (MODE_LABEL[modeShown] || (modeShown ? modeShown : "-")), sec:"top"});
       // v3.23（用户 m45332 第5条）：光一个「阈值 10」看不出现在到哪了。
       // 概率模式显示「最近 24 小时实际概率/配置概率」，计数模式显示「已攒/阈值」。
@@ -129,11 +131,14 @@
           out.push({t: "阈值 " + (c.threshold || "-"), sec:"top"});
         }
       }
+    }
     // v4.52（用户 m28586 第 6 项）：这句话原来跟实现不符——keep 数的是「窗口里
     // 一共留几条」（bot 回复也占名额），trim 数的是「用户消息（窗口内 + 待发）」。
+    // v5.00（用户 图1）：私聊卡片精简成三行，第三行放「窗口 20/80」——所以私聊把窗口胶囊归到
+    // 状态行（sec:"st"），再加 plain 保住中性实底，别跟着状态行变成虚线灰框。
     out.push(c.window
-      ? {t: "窗口 " + c.keep + "/" + c.trim, sec:"top"}
-      : {t: "窗口关", sec:"top", on:false});
+      ? {t: "窗口 " + c.keep + "/" + c.trim, sec: dmNow ? "st" : "top", plain: dmNow}
+      : {t: "窗口关", sec: dmNow ? "st" : "top", on:false, plain: dmNow});
     // 用户 m13250 第 4 条：私聊也走同一条触发链了，后面那些开关（兜底/合并/防抖/休息/静默/休兜）
     // 对私聊同样有效，不再提前 return。
     // 用户 m08226 第 2 条：状态行顺序改成 兜底/合并 → 防抖 → 休息 → 静默 → 休兜。
@@ -151,7 +156,11 @@
     // v3.93（用户 m07570 图2）：胶囊改名「决策模式」（设置页里 advanced_enabled 早就叫这个名字，
     // 「进阶」是旧名残留）；位置紧接 top 那一行（也就是「全局配置」下面），颜色保留紫色 hi-adapt——
     // 用户要的就是「用个特殊颜色」，跟节奏/随机那些绿蓝胶囊分开。
-    if(!dmNow && ef.advanced_enabled){
+    if(dmNow){
+      // 用户 m22098：私聊右下角按实际回复模式显示 必回模式 / 决策模式 / JEV 模式。
+      // 用户 m31323：必回模式改名基础模式（三档都是 100% 概率判断）。
+      out.push({t: ef.jev_enabled ? "JEV 模式" : (ef.advanced_enabled ? "决策模式" : "基础模式"), sec: "st", on: true, hi: "dec", right: true});
+    } else if(ef.advanced_enabled){
       // v3.94（用户 m08398 图9）：位置钉到状态行最右（就是首行「独立配置/全局配置」正下方），
       // 颜色换成紫色实底 hi-dec——以前 hi-adapt 那点浅底打不过下面 .cfg.st .chip.on 的绿，
       // 看着跟别的状态胶囊一样。
@@ -162,7 +171,8 @@
     var eta = sEta[sid] || {};
     var etaAt = Number(eta.at) || 0;
     var etaKind = String(eta.kind || "");
-    if(rhythmMode){
+    // 用户 m31323：私聊不需要节奏模式，卡片上不显示「节奏 / 随机」，也不显示计数模式的「合并」。
+    if(!dmNow && rhythmMode){
       // v3.81（用户 m02645 图2）：伪随机改名「节奏模式」——开 = 按间隔排队回，关 = 每条独立掷骰；
       // 概率、曲线、动态调整三种模式共用同一套（动态调整是强制开，且只对群聊生效）。
       var dynNow = (c.mode === "adaptive") && bandOnNow && !dmNow;
@@ -172,7 +182,7 @@
         // 「随机」也是一直在生效的掷骰方式，所以两种都点亮，只换颜色：节奏绿、随机蓝（hi-rand）。
         t: pseudoOn ? "节奏" : "随机", sec: "st", on: true, hi: pseudoOn ? "" : "rand"
       });
-    } else {
+    } else if(!dmNow){
       // 计数模式：这一格是连发合并（掷骰模式不用它，所以不显示）。
       out.push({
         t: "合并", sec: "st", on: !!ef.burst_merge_enabled
@@ -226,11 +236,12 @@
     var t = obj ? (x.t || "") : String(x === undefined || x === null ? "" : x);
     var sec = obj ? (x.sec || "") : "";
     // v3.73（用户 m24640 第 3 条）：x.hi 给胶囊换个专属颜色（目前只有动态调整用 hi-adapt）
+    // v5.00（用户 图1）：x.plain 让胶囊在状态行里保持中性实底（私聊那颗「窗口 20/80」）。
     var cls = "chip" + (sec === "st" ? " st" : "") +
               (obj && x.on === true ? " on" : "") + (obj && x.on === false ? " off" : "") +
               (obj && x.ok === true ? " ok" : "") +
               (obj && x.hi ? " hi-" + x.hi : "") +
-              (obj && x.right ? " rt" : "");
+              (obj && x.right ? " rt" : "") + (obj && x.plain ? " plain" : "");
     // 倒计时胶囊（静默 / 休兜）：把目标时刻写在属性上，每秒只改这一颗的文字，
     // 不重画列表——重画会丢滚动位置和悬停状态（用户 m08226 第 2 条）。
     var eta = (obj && x.eta) ? " data-eta='" + esc(String(x.eta)) + "' data-eta-lbl='" + esc(x.lbl || "") + "'" : "";
@@ -296,7 +307,12 @@
     }
     return "<span class='avw' data-ch='" + esc(ch) + "'>" + img + "</span>";
   }
-  function get(url){ return fetch(url, {credentials:"same-origin"}).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }); }
+  function get(url, opts){
+    var init = {credentials:"same-origin"};
+    if(opts && opts.signal) init.signal = opts.signal;
+    if(opts && opts.cache) init.cache = opts.cache;
+    return fetch(url, init).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); });
+  }
   function post(url){ return fetch(url, {method:"POST", credentials:"same-origin"}).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }); }
 
   // 页内模态（v3.26，用户 m46693 ②）：外壳把插件页放在 sandbox iframe 里，没给
@@ -870,9 +886,9 @@ var ctxSnapRequest = 0;
     }
     if(s && s.busy){
       if(s.busy_since !== undefined && !(s.busy_since > 0))
-        return "<span class='dot wait'></span><b class='wait'>运行中 · 准备请求</b>";
+        return "<span class='dot wait'></span><b class='wait'>运行 · 准备请求</b>";
       if(s.stalled) return "<span class='dot bad'></span><b class='bad'>运行超时 " + fmtDur(busyElapsed(s)) + "</b>";
-      return "<span class='dot ok'></span><b class='ok'>运行中 · 已请求 " + fmtDur(busyElapsed(s)) + "</b>";
+      return "<span class='dot ok'></span><b class='ok'>运行 " + fmtDur(busyElapsed(s)) + "</b>";
     }
     if(s && s.retry_in > 0){
       return "<span class='dot bad'></span><b class='bad'>运行出错 · " + s.retry_in + " 秒后重试" +
@@ -882,6 +898,10 @@ var ctxSnapRequest = 0;
     if(s && s.last_error){
       return "<span class='dot bad'></span><b class='bad'>上次出错：" +
              esc(String(s.last_error).slice(0, 18)) + "</b>";
+    }
+    if(s && s.subagent_running_count > 0 && s.subagent_running_since > 0){
+      return "<span class='dot ok'></span><b class='ok'>子代理运行中" +
+             (s.subagent_running_count > 1 ? " ×" + s.subagent_running_count : "") + "</b>";
     }
     // last_mark 描述收消息时的计数，不代表现在仍在运行或上一轮未完成。
     return "<span class='dot idle'></span><span class='idle'>等待触发</span>";
@@ -900,6 +920,7 @@ var ctxSnapRequest = 0;
     }
     if(s && s.queued) return "wait";
     if(s && s.last_error) return "bad";
+    if(s && s.subagent_running_count > 0 && s.subagent_running_since > 0) return "ok";
     return "wait";   // 等待触发：亮蓝灯（要求见上）
   }
   // 竖杠本身就是那盏灯：运行时绿、等待/排队蓝、出错红，关掉的会话靠 .it.off 压成深灰。
@@ -1419,7 +1440,7 @@ var ctxSnapRequest = 0;
   // （240 字如果是 4 行，按钮点了也不会有变化，用户会以为坏了）
   function estLines(t){
     var n = 0;
-    String(t == null ? "" : t).split("\n").forEach(function(l){
+    String(t == null ? "" : t).split(/\r\n|\r|\n/).forEach(function(l){
       n += Math.max(1, Math.ceil(l.length / 60));
     });
     return n;

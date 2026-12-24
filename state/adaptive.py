@@ -247,6 +247,60 @@ class AdaptiveStats:
         self._dirty.clear()
         return removed
 
+    def clear_stats_session(self, sid: str, cutoff: float | None = None) -> int:
+        """只清某个会话的按天统计（stats/<sid>.json），不动其他会话和用量账。"""
+        sid = str(sid or "").strip()
+        if not sid:
+            return 0
+        self.flush()
+        path = self._path(sid)
+        if not path.is_file():
+            return 0
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return 0
+        if not isinstance(raw, dict):
+            return 0
+        removed = 0
+        keep = None
+        if cutoff is None:
+            removed = len(raw)
+            try:
+                path.unlink()
+            except Exception:
+                return 0
+        else:
+            keep = {}
+            for day, val in raw.items():
+                try:
+                    day_ts = time.mktime(time.strptime(str(day), "%Y-%m-%d")) + 86400
+                except Exception:
+                    day_ts = 0
+                if day_ts and day_ts <= cutoff:
+                    removed += 1
+                else:
+                    keep[day] = val
+            if not removed:
+                return 0
+            try:
+                if keep:
+                    tmp = path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(keep, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+                    os.replace(tmp, path)
+                else:
+                    path.unlink()
+            except Exception:
+                return 0
+        for key in list(self._data.keys()):
+            if self._path(key) == path:
+                if keep is None:
+                    self._data.pop(key, None)
+                else:
+                    self._data[key] = dict(keep)
+                self._dirty.discard(key)
+        return removed
+
     def clear_ledger_before(self, cutoff: float) -> int:
         """只删用量账（*.jsonl + archive/*.jsonl）里早于 cutoff 的行。"""
         if not cutoff:

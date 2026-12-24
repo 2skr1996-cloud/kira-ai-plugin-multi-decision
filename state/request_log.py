@@ -23,9 +23,12 @@ from core.logging_manager import get_logger
 
 from .image_labels import ImageLabel
 from .subagent_handoff import WAIT_NOTE_NAME, is_handoff_note_text
+from .tool_call_log import append_call
 from .prefix_projection import comparison_pair, legacy_record_estimate, valid_fingerprints
-from .tracer import (_approx_tokens, _est_from_parts, _flat_of,
-                      _prompt_tokens_est, _record_model, usage_event)
+from .tracer import (_approx_tokens, _est_from_parts, _est_from_parts_v2, _flat_of,
+                      _prompt_tokens_est, _prompt_tokens_est_legacy, _record_model,
+                      _tool_definition_tokens_est, prompt_estimate_fields,
+                      record_tool_definition_usage, usage_event)
 
 try:  # 同包内的计数口径，测试桩里没有就退回「数组长度」
     from ..window.trim import count_messages as _count_messages
@@ -920,8 +923,13 @@ def _common_prefix_len(a: str, b: str) -> int:
     return lo
 
 
-def _token_share_estimate(series: list, data: dict) -> tuple:
-    """这一轮大概能命中多少 token（百分比）；返回 (值, 依据)，算不出来时值给 None。"""
+def _token_share_estimate(series: list, data: dict, previous: Optional[dict] = None) -> tuple:
+    """这一轮大概能命中多少 token（百分比）；返回 (值, 依据)，算不出来时值给 None。
+
+    v17：明确的工具定义按同一 v2 系数计入分母；只有与上一轮同类记录的工具定义
+    完全一致且已有可复用消息前缀时，才把它计入可复用分子，否则只压低命中预估。
+    旧记录缺工具快照仍按原口径，不擅自补零或扣减。
+    """
     try:
         pref = int(data.get("cache_prefix_len") or 0)
     except (TypeError, ValueError):
@@ -955,14 +963,26 @@ def _token_share_estimate(series: list, data: dict) -> tuple:
             pos = index.get(str(item.get("mid") or ""))
             if pos is not None:
                 mapped[pos] += 1
-    total = _est_from_parts(_approx_tokens(str(data.get("system_prompt") or "")), 0, model)
+    usage = record_tool_definition_usage(data)
+    tools_known = bool(usage.get("tool_definition_recorded"))
+    tools_est = _tool_definition_tokens_est(data) if tools_known else 0
+    # 新口径用独立 v2 系数；工具定义先只保证进入分母。
+    weight_of = ((lambda raw, count: _est_from_parts_v2(raw, count, model))
+                 if tools_known else (lambda raw, count: _est_from_parts(raw, count, model)))
+    total = weight_of(_approx_tokens(str(data.get("system_prompt") or "")), 0)
     head = total
     for pos, text in enumerate(texts):
-        weight = (_est_from_parts(_approx_tokens(text), max(images[pos], mapped[pos]), model)
+        weight = (weight_of(_approx_tokens(text), max(images[pos], mapped[pos]))
                   + _EST_MSG_OVERHEAD)
         total += weight
         if pos < pref:
             head += weight
+    if tools_known and tools_est > 0:
+        total += tools_est
+        same_tools = bool(previous and previous.get("tool_sig") == usage.get("tool_definition_signature"))
+        # pref>0 表示已有可复用的消息公共前缀；只有工具表也没变才算进可复用分子。
+        if pref > 0 and same_tools:
+            head += tools_est
     if total <= 0:
         return None, "no_tokens"
     share = head * 100.0 / total * _EST_BLOCK_ROUND
@@ -991,6 +1011,27 @@ def _cache_reported_of(data: dict):
             if isinstance(flag, bool):
                 return flag
     return None
+
+
+def _apply_tool_definition_fields(record: dict) -> dict:
+    """把工具定义统计冻结进新记录，并把同一份字符数接入 sections / total_chars。
+
+    只读兼容：旧记录缺 tool_definition_calls 时返回空字典，不补 0、不改文件。
+    重入安全：已冻结的字段原样取回，tool_definition 段只保留一份。
+    """
+    usage = record_tool_definition_usage(record)
+    if not usage.get("tool_definition_recorded"):
+        return {}
+    record.update(usage)
+    sections = record.get("sections")
+    if isinstance(sections, list):
+        clean = [s for s in sections if not (isinstance(s, dict) and s.get("key") == "tool_definition")]
+        chars = int(usage.get("tool_definition_chars") or 0)
+        if chars > 0:
+            clean.append({"key": "tool_definition", "label": "工具定义", "chars": chars})
+        record["sections"] = clean
+        record["total_chars"] = sum(int(s.get("chars") or 0) for s in clean if isinstance(s, dict))
+    return usage
 
 
 class RequestLog:
@@ -1705,6 +1746,8 @@ class RequestLog:
         # 轮次身份，prepared 投影的本轮筛选不能反过来借展示候选认人。
         request_round_rows = round_rows
         hist_messages = messages
+        raw_messages = messages
+        cut = None
         if round_rows and len(messages) >= len(round_rows):
             k = len(round_rows)
             # v4.52：不再逐字比（窗口带完整日期、快照只有 [HH:MM]），改按 message_id 认人。
@@ -1712,7 +1755,6 @@ class RequestLog:
             # 最后才是 bot 回复」，快照里却常常只有 [本轮, 注记]，两边差一条，
             # zip 一配就全错，切分永远失败（用户本轮：回复记录 ③ 里同一条 @
             # 出现两次）。改成从尾部往回找「连续 k 条与本轮完全相同」的那一段。
-            cut = None
             for start in range(len(messages) - k, -1, -1):
                 ok = True
                 for i in range(k):
@@ -1727,6 +1769,34 @@ class RequestLog:
                     break
             if cut is not None:
                 hist_messages = messages[:cut]
+        # 连发图片合并（2026-12-19，任务 m47425）：回复这边的记录也按本轮真正发出去的
+        # 请求合并（合并在 state/reply_media.py 的 _wire_request 里做），不然 ②③ 还是
+        # 两条、跟「实际组装」对不上。只动记录行，窗口本体与实时窗仍是真实的两条；
+        # 跟着「连发图片」开关走（开关关掉时 mark 里的 burst_merge 就是 False）。
+        burst_merge = False
+        try:
+            _media_mark = getattr(request, "_mdp_prepared_reply_media", None)
+            burst_merge = bool(isinstance(_media_mark, dict) and _media_mark.get("burst_merge"))
+        except Exception:
+            burst_merge = False
+        if burst_merge:
+            try:
+                from ..window.burst_images import merge_image_bursts as _merge_bursts
+                _merged, _mapping, _members = _merge_bursts(messages)
+                if _members:
+                    messages = _merged
+                    if cut is None:
+                        # 分不出历史/本轮时，本轮行单独按同一套合并，形状保持一致
+                        if round_rows:
+                            round_rows, _, _ = _merge_bursts(round_rows)
+                            request_round_rows = round_rows
+                    else:
+                        cut = _mapping[cut] if cut < len(_mapping) else len(_merged)
+                        hist_messages = messages[:cut]
+                        round_rows = messages[cut:]
+                        request_round_rows = round_rows
+            except Exception:
+                logger.exception("[multi-decision] 回复记录连发合并失败（照旧逐条记）")
         # 用户 m14877：窗口尾部常常是「[本轮 user…] + [决策注记]」或者「[决策注记] + [本轮 user…]」，
         # 注记是给这一轮看的，不该画在 ②（历史）的最后一条 —— 那是上一轮的位置。
         # 从历史尾部把连续的注记摘出来，等组装时插到 ③（本轮）开头，跟原文一致。
@@ -2031,11 +2101,14 @@ class RequestLog:
         for key, late in list(self._late.items()):
             if now - late.get("ts", now) > 900:
                 self._late.pop(key, None)
+        # Re-staging the same event during a retry must not erase prior client calls.
+        previous = self._pending.get((sid, str(event_id))) if event_id else None
         record = {
             "ts": now,
             "sid": sid,
             "event_id": str(event_id or ""),
             "trim_source": "reply",
+            "tool_definition_calls": (previous or {}).get("tool_definition_calls", []),
             "trim_status": ("missing" if getattr(request, "_mdp_trim_request", False)
                             and getattr(request, "_mdp_reply_trim_injected", False) else "not_requested"),
             **({"observation_root": observation_root} if observation_root and observation_root != event_id else {}),
@@ -2074,11 +2147,13 @@ class RequestLog:
             # 拼起来的整串，其实每条早就分开发给模型了；页面按这个逐条画，
             # 才不会把三十条群消息显示成一大坨（用户 m24807）。
             "user_prompt_parts": [{"name": nm, "text": text} for nm, text in up_parts],
-            "window_size": len(messages),
+            # 窗口这几项统计仍按合并前的行数算：窗口本体没合并，柱子和「窗口」列
+            # 不该因为请求里合并了两条就连条数都变。
+            "window_size": len(raw_messages),
             # 窗口真实条数（含本轮刚记进去的那条），页面上「窗口」列用这个
             "window_total": int(window_total or 0),
             # 真实消息条数：一条 user 里可能装着十几条群消息（框架把一批拼成一条）
-            "window_counted": _count_messages(messages),
+            "window_counted": _count_messages(raw_messages),
             # 只数用户侧（role=user）：走势图柱子悬浮报的是「群里说了多少条」，
             # bot 自己的回复不占窗口位数（用户 m42220）。快照标题仍用含 bot 的 counted。
             # v3.24：标一下这个数是「窗口里当场数的」，老记录没有这个键，
@@ -2090,7 +2165,7 @@ class RequestLog:
                 else _count_messages(
                     [
                         m
-                        for m in messages
+                        for m in raw_messages
                         if str(
                             (m.get("role") if isinstance(m, dict) else getattr(m, "role", "")) or ""
                         )
@@ -2099,7 +2174,7 @@ class RequestLog:
                 )
             ),
             # 用户 m19791：不含摘要的真实用户条数，走势柱与快照标题都按它站高。
-            "window_user_chat": _count_chat_user_rows(messages),
+            "window_user_chat": _count_chat_user_rows(raw_messages),
             "assembled": assembled,
             **({"reply_projection": "prepared_reply_forecast"} if has_prepared_projection else
                {"reply_projection": "retained_round_forecast"} if retained_ready else {}),
@@ -2145,6 +2220,13 @@ class RequestLog:
             logger.exception("[multi-decision] 记录待补渲染的提示词失败（不影响本轮请求）")
 
     # ------------------------------------------------------------------ 落盘
+
+    def note_tool_definitions(self, sid: str, event_id: str, tools) -> None:
+        """Attach to this exact request, never to a newer reply in the same chat."""
+        record = self._pending.get((sid, str(event_id or "")))
+        if record is not None:
+            append_call(record.setdefault("tool_definition_calls", []), tools)
+            self._save_inflight(sid, event_id, record)
 
     def note_reply_trim(self, sid: str, event_id: str, status: str) -> None:
         """Only update the staged request that actually carried the task."""
@@ -2610,6 +2692,8 @@ class RequestLog:
         """
         sid = str(sid or "")
         try:
+            # v17：此时回复的逐次模型调用定义已补进 record，决策也已带全；统一在此冻结。
+            _apply_tool_definition_fields(record)
             folder = self.dir / _safe_sid(sid)
             folder.mkdir(parents=True, exist_ok=True)
             name = f"{int(record['ts'] * 1000)}.json"
@@ -2849,6 +2933,11 @@ class RequestLog:
         # v3.97（用户 m09615 图9）：③ 只放这一轮新来的那批（决策时还挂在待发里的），
         # 以前塞的是整段 transcript，等于把 ② 又铺了一遍，转发消息还会被拆成好几条。
         inc = [_to_dict(m) for m in (data.get("incoming") or [])]
+        # 连发图片合并前的真实行（engine 传 window_raw）：窗口统计与触发条数仍按它数，
+        # 窗口本体没合并，柱子不该因为请求里并了两条就掉一格。
+        _wraw = data.get("window_raw") if isinstance(data.get("window_raw"), dict) else {}
+        w_msgs = [_to_dict(m) for m in (_wraw.get("messages") or [])] or msgs
+        w_inc = [_to_dict(m) for m in (_wraw.get("incoming") or [])] or inc
         # v4.12（用户 m18246/m18275 第 2 条）：②③ 的展示投影。engine 那边用
         # view_of 算好了（跟回复快照同一套，带 media），这里只负责接住并按同样的
         # 切法同步切一份——否则 dec_split 之后 ② 会拿全量投影去对切过的历史，
@@ -2899,7 +2988,7 @@ class RequestLog:
         user_text = str(data.get("user_prompt") or "")
         if not user_text:
             user_text = transcript + (("\n\n" + dyn_text) if dyn_text.strip() else "")
-        body = [m for m in msgs if str((m or {}).get("role") or "") in ("user", "assistant")]
+        body = [m for m in w_msgs if str((m or {}).get("role") or "") in ("user", "assistant")]
         # v3.93（用户 m07570 图7）：决策记录换成回复记录同款模板——① 决策提示词
         # ② 聊天历史 ③ 本轮输入 ④ agent 轨迹。以前 sections 给空数组，页面只能拿
         # 兜底字数，③④ 也被 isDecSnap 整段跳过，看起来就只有两块。
@@ -2940,15 +3029,83 @@ class RequestLog:
                          started=now, ended=now, model=str(data.get("model") or ""),
                          usage=copy.deepcopy(stats_usage))
         step_template = dec_trace["steps"][0]
-        dec_trace["steps"] = [{**step_template, **copy.deepcopy(item), "index": index,
-                               "ts": item["ts"], "usage_ts": item["ts"],
-                               "input_tokens": item["input"], "output_tokens": item["output"],
-                               "cached_tokens": item["cached"],
-                               "cache_hit": (round(item["cached"] * 100.0 / item["input"], 1)
-                                             if (item["input"] and (item["cached"] or item.get("cached_reported")))
-                                             else None),
-                               "text": step_template["text"] if index == len(stats_usage) else ""}
-                              for index, item in enumerate(stats_usage, 1)]
+        raw_steps = [s for s in (data.get("steps") or []) if isinstance(s, dict)]
+        if raw_steps:
+            # Prefer real per-call steps captured by DecisionPhase (latency, text, retry note).
+            built_steps = []
+            for index, raw_s in enumerate(raw_steps, 1):
+                s_in = int(raw_s.get("input_tokens") or 0)
+                s_out = int(raw_s.get("output_tokens") or 0)
+                s_rep = raw_s.get("cached_reported")
+                s_cached = raw_s.get("cached_tokens")
+                if s_cached is None and s_rep:
+                    s_cached = 0
+                s_hit = (round(int(s_cached) * 100.0 / s_in, 1)
+                         if (s_in and s_cached is not None and (int(s_cached) or s_rep))
+                         else None)
+                s_ts = float(raw_s.get("ts") or now)
+                s_time = float(raw_s.get("time_consumed") or 0.0)
+                s_text = str(raw_s.get("text") or "")
+                if index == len(raw_steps) and not s_text and step_template["text"]:
+                    s_text = step_template["text"]
+                step = {
+                    **step_template,
+                    **copy.deepcopy(raw_s),
+                    "index": index,
+                    "ts": s_ts,
+                    "usage_ts": s_ts,
+                    "input_tokens": s_in,
+                    "output_tokens": s_out,
+                    "cached_tokens": s_cached,
+                    "cached_reported": s_rep,
+                    "cache_hit": s_hit,
+                    "time_consumed": (round(s_time, 3) if s_time > 0 else None),
+                    "reasoning": str(raw_s.get("reasoning") or ""),
+                    "tool_calls": copy.deepcopy(raw_s.get("tool_calls") or []),
+                    "tool_results": copy.deepcopy(raw_s.get("tool_results") or []),
+                    "text": s_text,
+                }
+                built_steps.append(step)
+            dec_trace["steps"] = built_steps
+        else:
+            # Legacy usage-only fallback: derive per-step duration instead of duplicating total elapsed.
+            built_steps = []
+            used_sec = 0.0
+            for index, item in enumerate(stats_usage, 1):
+                raw_t = item.get("time_consumed")
+                if raw_t is not None and float(raw_t or 0.0) > 0:
+                    step_time = round(float(raw_t), 3)
+                elif len(stats_usage) == 1:
+                    step_time = round(elapsed, 3) if elapsed else None
+                elif index < len(stats_usage):
+                    nxt_ts = float(stats_usage[index].get("ts") or item["ts"])
+                    dt = max(0.0, nxt_ts - float(item["ts"]))
+                    if elapsed > 0 and used_sec + dt > elapsed:
+                        dt = max(0.0, elapsed - used_sec)
+                    step_time = round(dt, 3) if dt > 0 else None
+                    used_sec += dt
+                else:
+                    rem = max(0.0, elapsed - used_sec) if elapsed > 0 else 0.0
+                    step_time = round(rem, 3) if rem > 0 else None
+                step = {
+                    **step_template,
+                    **copy.deepcopy(item),
+                    "index": index,
+                    "ts": item["ts"],
+                    "usage_ts": item["ts"],
+                    "input_tokens": item["input"],
+                    "output_tokens": item["output"],
+                    "cached_tokens": item["cached"],
+                    "cache_hit": (round(item["cached"] * 100.0 / item["input"], 1)
+                                  if (item["input"] and (item["cached"] or item.get("cached_reported")))
+                                  else None),
+                    "time_consumed": step_time,
+                    "text": step_template["text"] if index == len(stats_usage) else "",
+                }
+                if index < len(stats_usage) and not step["text"] and not step.get("raw_note"):
+                    step["raw_note"] = "本次调用未输出有效 JSON，已自动重试"
+                built_steps.append(step)
+            dec_trace["steps"] = built_steps
         # v4.41（用户 m21541）：决策的体积估算以前只算 system + 本轮文字，图上花的
         # 体积完全没进账。这里跟回复记录用同一套键（payload_metrics 认这 8 个），
         # 页面的「体积估算」立刻能写成「文 X · 图 Y」，本页合计也把图算上。
@@ -2996,21 +3153,21 @@ class RequestLog:
                                    if transcript.strip() else [])
                                   + ([{"name": "dynamic_tail", "text": dyn_text}]
                                      if dyn_text.strip() else [])),
-            "window_size": len(msgs),
-            "window_total": _count_messages(msgs),
-            "window_counted": _count_messages(msgs),
+            "window_size": len(w_msgs),
+            "window_total": _count_messages(w_msgs),
+            "window_counted": _count_messages(w_msgs),
             "window_user": _count_messages(
-                [m for m in msgs if str((m or {}).get("role") or "") == "user"]
+                [m for m in w_msgs if str((m or {}).get("role") or "") == "user"]
             ),
             # v4.57（用户 m29312）：决策读的是「窗口 + 待发」，柱子只数窗口就少一截——
             # 12:26:40 那根写 14 条用户，这一轮其实看到 20 条，下一轮并窗后又变 20，
             # 看着像「先吞掉、下一轮再补回来」。这里把待发那批单独记下来，页面按
             # 「窗口 + 待发」显示，并把拆分写进悬停。
-            "window_pending_count": len(inc),
+            "window_pending_count": len(w_inc),
             "window_pending_user": _count_messages(
-                [m for m in inc if str((m or {}).get("role") or "") == "user"]
+                [m for m in w_inc if str((m or {}).get("role") or "") == "user"]
             ),
-            "window_user_chat": _count_chat_user_rows(msgs),
+            "window_user_chat": _count_chat_user_rows(w_msgs),
             "window_user_src": "window",
             "assembled": [
                 {"role": "system", "content": system_text, "tag": "system"},
@@ -3063,6 +3220,15 @@ class RequestLog:
             "decision_effort": str(data.get("effort") or ""),
             "decision_via": str(data.get("via") or ""),
             "decision_attempts": int(data.get("attempts") or 0),
+            # 用户 m07898：主模型失败切备用时，每个模型这一轮的真实报错要留下来。
+            # 以前只留在内存里的 rec，快照与列表行都没写，页面只剩一个「备用」徽标，
+            # 看不出为什么换（2026-12-18 用户反馈：记录里什么都没有）。
+            "model_errors": [
+                {"model": str(e.get("model") or ""),
+                 "via": str(e.get("via") or ""),
+                 "error": str(e.get("error") or "")[:600]}
+                for e in (data.get("model_errors") or []) if isinstance(e, dict)
+            ],
             # v4.39（用户 m20816）：这一轮决策带了几张图。0 张 = 那会儿没图、或者
             # 开关关着、或者带图那次失败退回了纯文字（fallback 为真）。
             "decision_images": [it for it in (data.get("images") or []) if isinstance(it, dict)],
@@ -3076,6 +3242,8 @@ class RequestLog:
             # 记录页的「用时」列才能写成「防抖 7s + 2s」。
             "decision_debounce": float(data.get("debounce") or 0.0),
             "decision_tools": list(data.get("tools_used") or []),
+            **({"tool_definition_calls": data["tool_definition_calls"]}
+               if "tool_definition_calls" in data else {}),
             "decision_system_names": names,
             "decision_transcript": transcript,
             # 用户 m06706：这次判定走的是哪条链。记录页不加徽标，但要能查——
@@ -3714,7 +3882,7 @@ class RequestLog:
                 prefix_chars: int = 0, total_chars: int = 0,
                 prefix_tokens: int = 0, total_tokens: int = 0,
                 previous_name: str = "", gap_seconds=None,
-                prompt_tokens_est: int = 0, token_est=None,
+                prompt_tokens_est: int = 0, prompt_estimate=None, token_est=None,
                 token_basis: str = "") -> dict:
         """把一份快照文件投影成列表行（文件解析与行构造分开）。
 
@@ -3724,6 +3892,19 @@ class RequestLog:
         (文件名, mtime_ns, size) 命中，未变过的文件不再解析。
         默认值对应「轻量行」：不做前缀/命中预估，payload_bytes 取记录里写好的。
         """
+        usage = record_tool_definition_usage(data)
+        tools_known = bool(usage.get("tool_definition_recorded"))
+        est_fields = prompt_estimate or prompt_estimate_fields(data)
+        prompt_tokens_est = int(prompt_tokens_est or est_fields.get("prompt_tokens_est") or 0)
+        tools_bytes = int(usage.get("tool_definition_bytes") or 0) if tools_known else 0
+        pbytes_total = None
+        if tools_known:
+            try:
+                pbase = data.get("total_estimated_bytes")
+                pbase = int(pbase) if isinstance(pbase, (int, float)) else int(pbytes or data.get("payload_bytes") or 0)
+                pbytes_total = pbase + tools_bytes
+            except (TypeError, ValueError):
+                pbytes_total = None
         return {
 
             "name": path.name,
@@ -3820,6 +4001,13 @@ class RequestLog:
             "watchdog_released": int(data.get("watchdog_released") or 0),
             "total_chars": data.get("total_chars") or 0,
             "payload_bytes": pbytes,
+            "payload_bytes_including_tools": pbytes_total,
+            "tool_definition_recorded": tools_known,
+            "tool_definition_count": usage.get("tool_definition_count") if tools_known else None,
+            "tool_definition_chars": usage.get("tool_definition_chars") if tools_known else None,
+            "tool_definition_bytes": tools_bytes if tools_known else None,
+            "tool_definition_tokens_raw": usage.get("tool_definition_tokens_raw") if tools_known else None,
+            "tool_definition_tokens_est": est_fields.get("tool_definition_tokens_est") if tools_known else None,
             **payload_metrics(data),
             # est_hit 为旧客户端保留；数值含义仍是 JSON 字符比例。
             "est_hit": est,
@@ -3839,6 +4027,9 @@ class RequestLog:
             # v4.87（用户 m13442 第 2 条）：完整 prompt 的 token 估计（文本 + 图片）。
             # 中转不回报 cached 时，前端拿它当分母反推命中。
             "prompt_tokens_est": prompt_tokens_est,
+            "prompt_tokens_est_total": est_fields.get("prompt_tokens_est_total"),
+            "prompt_tokens_est_legacy": est_fields.get("prompt_tokens_est_legacy"),
+            "prompt_tokens_est_basis": est_fields.get("prompt_tokens_est_basis") or "legacy_text_v1",
             # v3.52（用户 m07864 第 4 条）：本轮新消息里带了几张图。
             # 命中预估要按「这张图是不是这轮刚加的」折算成不参与缓存的 token。
             "incoming_image_count": _count_image_parts(data.get("incoming_with_native") or []),
@@ -3875,6 +4066,14 @@ class RequestLog:
             if isinstance(data.get("decision_jev"), dict) else "",
             "decision_via": data.get("decision_via") or "",
             "decision_attempts": int(data.get("decision_attempts") or 0),
+            # 用户 m07898：决策行也带本轮各模型的真实报错（主模型失败切备用时要能看出
+            # 为什么换；老快照没有这个键就按空列表，页面照旧显示）。
+            "model_errors": [
+                {"model": str(e.get("model") or ""),
+                 "via": str(e.get("via") or ""),
+                 "error": str(e.get("error") or "")[:300]}
+                for e in (data.get("model_errors") or []) if isinstance(e, dict)
+            ],
             "decision_elapsed": float(data.get("decision_elapsed") or 0.0),
             # 用户 m05124 第 8 条：决策轮的防抖等待（触发 → 真正开始判）。
             "decision_debounce": float(data.get("decision_debounce") or 0.0),
@@ -3987,18 +4186,23 @@ class RequestLog:
         previous_name = ""
         gap_seconds = None
         cur_flat = _flat_of(data)
+        usage_cur = record_tool_definition_usage(data)
         prev = self._prev_meta(folder, entries, idx, metas, cur_outcome)
         metas[(name, mtime_ns, size)] = {
             "flat": cur_flat,
             "ts": data.get("ts") or 0,
             "outcome": cur_outcome,
             "flow": is_subagent_flow_record(data),
+            "tool_sig": (usage_cur.get("tool_definition_signature")
+                         if usage_cur.get("tool_definition_recorded") else None),
             # 有没有找到「同类」的上一轮。只找到兜底那一份时，窗口一变深就可能
             # 冒出真正的同类，所以这种行下次要重算。
             "same": prev is not None and prev[1].get("outcome") == cur_outcome,
         }
-        prompt_tokens_est = _prompt_tokens_est(data, cur_flat)
-        token_est, token_basis = _token_share_estimate(self._series_of(data), data)
+        prompt_estimate = prompt_estimate_fields(data, cur_flat)
+        prompt_tokens_est = prompt_estimate["prompt_tokens_est"]
+        token_est, token_basis = _token_share_estimate(
+            self._series_of(data), data, prev[1] if prev is not None else None)
         if prev is not None:
             prev_name, prev_meta = prev
             if cur_flat:
@@ -4017,7 +4221,7 @@ class RequestLog:
             total_chars=total_chars, prefix_tokens=prefix_tokens,
             total_tokens=total_tokens, previous_name=previous_name,
             gap_seconds=gap_seconds, prompt_tokens_est=prompt_tokens_est,
-            token_est=token_est, token_basis=token_basis,
+            prompt_estimate=prompt_estimate, token_est=token_est, token_basis=token_basis,
         )
 
     def _prev_meta(self, folder, entries: list, idx: int, metas: dict,
@@ -4036,9 +4240,12 @@ class RequestLog:
                     data = json.loads((folder / name).read_bytes())
                 except Exception:
                     continue
+                usage_prev = record_tool_definition_usage(data)
                 meta = {"flat": _flat_of(data), "ts": data.get("ts") or 0,
                         "outcome": _outcome_of(data),
-                        "flow": is_subagent_flow_record(data)}
+                        "flow": is_subagent_flow_record(data),
+                        "tool_sig": (usage_prev.get("tool_definition_signature")
+                                     if usage_prev.get("tool_definition_recorded") else None)}
                 metas[key] = meta
             # 子代理流程那条记录不是一轮请求：既不当同类，也不当兜底基准，
             # 否则下一轮的命中预估会拿它的空投影去比，算出 0%（用户 m53816）。
@@ -4142,9 +4349,11 @@ class RequestLog:
                     data = json.loads((folder / name).read_text(encoding="utf-8"))
                 except Exception:
                     continue
+                est_fields = prompt_estimate_fields(data)
                 row = self._row_of(
                     folder / name, data,
-                    prompt_tokens_est=_prompt_tokens_est(data),
+                    prompt_tokens_est=est_fields["prompt_tokens_est"],
+                    prompt_estimate=est_fields,
                 )
                 cache[key] = row
             rows.append(dict(row))
@@ -4163,7 +4372,13 @@ class RequestLog:
         try:
             if not path.is_file():
                 return None
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                # 旧文件零回写：只在返回的副本上补算已有 tool_definition_calls 的统计。
+                usage = record_tool_definition_usage(data)
+                if usage.get("tool_definition_recorded") and not data.get("tool_definition_recorded"):
+                    data.update(usage)
+            return data
         except Exception:
             logger.exception("[multi-decision] 读取请求记录失败")
             return None

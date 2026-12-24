@@ -16,7 +16,8 @@ k 就是这个模型相对默认口径的整体缩放。攒够样本后取 k 的
 （58 轮实测 corr=0.82），两参数最小二乘会被共线性带飞——实测 OLS 的 MAE 0.055
 反而比默认值的 0.047 更差；只估一个 k 是 0.046，稳得多。
 
-存储：<插件数据目录>/token_calib.json，删掉就会从默认值重新学。
+存储：旧口径在 <插件数据目录>/token_calib.json；含工具定义的新口径在
+<插件数据目录>/token_calib_v2.json（独立学习，不复用旧系数）。删掉对应的文件就会从默认值重新学。
 """
 
 from __future__ import annotations
@@ -253,7 +254,100 @@ class TokenCalib:
                     pass
 
 
+class TokenCalibV2(TokenCalib):
+    """含工具定义原始估算的独立校准库；旧 token_calib.json 不回写、不混用。
+
+    样本：[text_raw, imgs, tools_raw, input_tokens, tag]。拟合基准：
+    DEFAULT_TEXT_SCALE * (text_raw + tools_raw) + DEFAULT_IMAGE_TOKENS * imgs。
+    """
+
+    VERSION = 2
+    FORMULA = "f*(text_raw+tools_raw)+g*images"
+
+    def _load(self) -> None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return
+        if self._mtime == st.st_mtime_ns:
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict) or raw.get("version") != self.VERSION or raw.get("formula") != self.FORMULA:
+            return
+        models = raw.get("models")
+        if isinstance(models, dict):
+            self._models = models
+            self._mtime = st.st_mtime_ns
+
+    def observe_v2(self, model, text_tokens, image_count, tools_tokens, input_tokens, key: str = "") -> None:
+        if not LEARN_ENABLED:
+            return
+        name = _norm(model)
+        try:
+            text = int(text_tokens)
+            imgs = int(image_count)
+            tools = int(tools_tokens)
+            inp = int(input_tokens)
+        except (TypeError, ValueError):
+            return
+        if not name or text < 0 or tools < 0 or text + tools <= 0 or inp <= 0 or imgs < 0:
+            return
+        tag = str(key or "")[:120]
+        with self._lock:
+            self._load()
+            entry = self._models.get(name)
+            if not isinstance(entry, dict):
+                entry = {}
+            rows = entry.get("samples")
+            if not isinstance(rows, list):
+                rows = []
+            if tag and any(isinstance(r, list) and len(r) > 4 and r[4] == tag for r in rows):
+                return
+            rows.append([text, imgs, tools, inp, tag])
+            del rows[:-MAX_SAMPLES]
+            entry["samples"] = rows
+            entry["n"] = len(rows)
+            fit_rows = [(int(r[0]) + int(r[2]), int(r[1]), int(r[3]))
+                        for r in rows if isinstance(r, list) and len(r) >= 4]
+            fit = _fit(fit_rows)
+            if fit:
+                entry["f"] = round(_blend(fit[0], DEFAULT_TEXT_SCALE, len(rows)), 6)
+                entry["g"] = round(_blend(fit[1], DEFAULT_IMAGE_TOKENS, len(rows)), 3)
+                entry["spread"] = round(_spread(fit_rows), 4)
+            entry["updated"] = int(time.time())
+            self._models[name] = entry
+            self._save()
+
+    def _save(self) -> None:
+        tmp: Optional[Path] = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp")
+            os.close(fd)
+            tmp = Path(name)
+            tmp.write_text(json.dumps({"version": self.VERSION, "formula": self.FORMULA, "models": self._models},
+                                      ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, self.path)
+            tmp = None
+            try:
+                self._mtime = self.path.stat().st_mtime_ns
+            except OSError:
+                self._mtime = None
+        except Exception:
+            pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
 _STORE: Optional[TokenCalib] = None
+_STORE_V2: Optional[TokenCalibV2] = None
 _STORE_LOCK = threading.Lock()
 
 
@@ -264,6 +358,36 @@ def configure(path) -> TokenCalib:
         if _STORE is None or _STORE.path != Path(path):
             _STORE = TokenCalib(path)
         return _STORE
+
+
+def configure_v2(path) -> TokenCalibV2:
+    """由 Tracer 初始化；含工具定义的新口径使用独立文件，旧 v1 数据不动。"""
+    global _STORE_V2
+    with _STORE_LOCK:
+        if _STORE_V2 is None or _STORE_V2.path != Path(path):
+            _STORE_V2 = TokenCalibV2(path)
+        return _STORE_V2
+
+
+def factors_v2(model: str) -> tuple:
+    store = _STORE_V2
+    if store is None:
+        return DEFAULT_TEXT_SCALE, DEFAULT_IMAGE_TOKENS
+    return store.factors(model)
+
+
+def gate_v2(model: str) -> float:
+    store = _STORE_V2
+    if store is None:
+        return GATE_DEFAULT
+    return store.gate(model)
+
+
+def observe_v2(model, text_tokens, image_count, tools_tokens, input_tokens, key: str = "") -> None:
+    store = _STORE_V2
+    if store is None:
+        return
+    store.observe_v2(model, text_tokens, image_count, tools_tokens, input_tokens, key)
 
 
 def factors(model: str) -> tuple:

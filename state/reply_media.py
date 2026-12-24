@@ -43,6 +43,33 @@ def _label_tool_media_images(messages):
     return _LABELER(messages)
 
 
+_BURST_MERGER = None
+
+
+def _merge_burst_rows(messages):
+    """把紧挨着的同人纯图消息并成一条（连发图片合并；离线按路径加载同一份实现）。"""
+    global _BURST_MERGER
+    if _BURST_MERGER is None:
+        try:
+            from ..window.burst_images import merge_image_bursts as fn
+        except ImportError:
+            import importlib.util
+            import sys
+            from pathlib import Path
+
+            name = "_mdp_burst_images_standalone"
+            mod = sys.modules.get(name)
+            if mod is None:
+                path = Path(__file__).resolve().parent.parent / "window" / "burst_images.py"
+                spec = importlib.util.spec_from_file_location(name, path)
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+            fn = mod.merge_image_bursts
+        _BURST_MERGER = fn
+    return _BURST_MERGER(messages)
+
+
 _MARK = "_mdp_prepared_reply_media"
 _ONCE = "_mdp_final_hint_once"
 _OWNER = "_mdp_reply_media_owner"
@@ -111,6 +138,16 @@ def _add_text(content, text, *, front=False):
         return text + content if front else content + text
     part = {"type": "text", "text": text}
     return [part, *content] if front else [*content, part]
+
+
+def _row_with_content(message, content):
+    """Rebind one wire row's content for dict messages and objects alike."""
+    item = copy(message)
+    if isinstance(item, dict):
+        item["content"] = content
+    else:
+        item.content = content
+    return item
 
 
 def _owner(method):
@@ -251,6 +288,7 @@ class ReplyMediaAdapter:
         # 用户 m8xxx：调用模型前先给插件一次改 request 的机会（最后一轮提醒就是在这里替换）。
         self._on_request = on_request
         self.on_display = None
+        self.on_send = None
         self._token = object()
         self._family_token = _FAMILY_TOKEN
         self._manager = None
@@ -381,7 +419,7 @@ class ReplyMediaAdapter:
     def _call_wrapper(self, previous, *, stream, client=None):
         def bypass(request):
             # Other plugins can use this factory too, including their own final-step hints.
-            return self._only_marked and not (
+            return getattr(request, _ONCE, False) or self._only_marked and not (
                 getattr(request, "_mdp_reply_round", None) is not None
                 or getattr(request, "_mdp_reply_budget", None) is not None
                 or getattr(request, _MARK, None) is not None
@@ -394,8 +432,6 @@ class ReplyMediaAdapter:
             appended = None
             # 一次模型调用可能穿过两层客户端包装（代理会把请求浅拷贝一层）：只让最外层
             # 改写/追加，内层直接直通，否则步数会被多算一次（实测第 1 步就报 2/2）。
-            if getattr(request, _ONCE, False):
-                return args, kwargs, None
             budget = getattr(request, "_mdp_reply_budget", None)
             if budget and budget["done"] + 1 >= budget["steps"]:
                 # 只断开本轮请求的引用，不能清空共享工具池。提醒开关不控制权限。
@@ -409,11 +445,12 @@ class ReplyMediaAdapter:
                     # 模型归属只用于记录，不影响发送。
                     if self.logger is not None:
                         self.logger.debug("[multi-decision] 记录实际回复模型失败", exc_info=True)
-            if self._on_request is not None:
+            if self._on_request is not None or self.on_send is not None:
                 try:
                     setattr(request, _ONCE, True)
                 except Exception:
                     pass
+            if self._on_request is not None:
                 try:
                     appended = self._on_request(request)
                 except Exception:
@@ -440,6 +477,13 @@ class ReplyMediaAdapter:
                 return (wire, *args[1:]), kwargs, appended
             return args, {**kwargs, "request": wire}, appended
 
+        def outgoing(args, kwargs):
+            if self.on_send is None:
+                return args, kwargs
+            if args:
+                return (self.on_send(args[0]), *args[1:]), kwargs
+            return args, {**kwargs, "request": self.on_send(kwargs.get("request"))}
+
         def checker(args, kwargs):
             request = args[0] if args else kwargs.get("request")
             owner = getattr(request, "_mdp_reply_round", None)
@@ -463,6 +507,7 @@ class ReplyMediaAdapter:
                 args, kwargs, appended = await arguments(args, kwargs)
                 try:
                     await check()
+                    args, kwargs = outgoing(args, kwargs)
                     async with aclosing(previous(*args, **kwargs)) as chunks:
                         try:
                             async for chunk in chunks:
@@ -488,6 +533,7 @@ class ReplyMediaAdapter:
                 args, kwargs, appended = await arguments(args, kwargs)
                 try:
                     await check()
+                    args, kwargs = outgoing(args, kwargs)
                     try:
                         response = await previous(*args, **kwargs)
                     except BaseException:
@@ -536,7 +582,7 @@ class ReplyMediaAdapter:
             state["running"] = False
 
     def stage(self, request, prepared_incoming, *, event=None, retained=None,
-              controlled=False, duplicates=None) -> int:
+              controlled=False, duplicates=None, burst_merge=False) -> int:
         if self._closed:
             raise ReplyMediaPreparationError("reply media adapter is closed")
         rows = list(prepared_incoming or [])
@@ -625,7 +671,7 @@ class ReplyMediaAdapter:
             raise ReplyMediaPreparationError("no provider client factory or event model group for reply media")
         setattr(request, _MARK, {"token": self._token, "raw": tuple(raw),
                                 "ready": deepcopy([_get(row, "content") for row in rows]),
-                                "retained": kept})
+                                "retained": kept, "burst_merge": bool(burst_merge)})
         return len(rows)
 
     def _wire_request(self, request, *, preview=False):
@@ -657,6 +703,12 @@ class ReplyMediaAdapter:
         if tuple(getattr(p, "content", None) for p in message_prompts) != mark["raw"]:
             raise ReplyMediaPreparationError("message prompts changed after media staging")
         rendered, projected, prefix, index = [], [], "", 0
+        # Non-message injections that hang on the head/tail of this round's reply
+        # rows would make a pure-image burst row look textual; burst merge detaches
+        # only those two ends and re-attaches them after merging. Injections sitting
+        # between two message rows are never detached so adjacency still breaks.
+        lead_prefix = ""
+        tail_suffixes = []
         for prompt in prompts:
             to_string = getattr(prompt, "to_string", None)
             if not callable(to_string):
@@ -668,6 +720,8 @@ class ReplyMediaAdapter:
             if getattr(prompt, "name", "") != "message":
                 if projected:
                     projected[-1] = _add_text(projected[-1], text)
+                    if text:
+                        tail_suffixes.append(text)
                 else:
                     prefix += text
                 continue
@@ -679,17 +733,67 @@ class ReplyMediaAdapter:
                 tail = text[len(original):]
                 if projected:
                     projected[-1] = _add_text(projected[-1], tail)
+                    if tail:
+                        tail_suffixes.append(tail)
                 else:
                     prefix += tail
                 index += 1
                 continue
             content = deepcopy(mark["ready"][index])
+            if prefix:
+                # The accumulated lead only ever lands on the first real message row.
+                lead_prefix = prefix
             content = _add_text(content, prefix, front=True)
             prefix = ""
+            # text[len(original):] here is this row's own tail, never an injection.
             projected.append(_add_text(content, text[len(original):]))
+            tail_suffixes = []
             index += 1
         if prefix:
             projected.append(prefix)
+            tail_suffixes = []
+        clean_projected, detached_lead, detached_tails = None, "", []
+        if mark.get("burst_merge") and projected:
+            clean_projected = deepcopy(projected)
+
+            def _drop_lead(row, text):
+                """Remove one injected leading text; None when the row is not ours."""
+                if isinstance(row, str):
+                    return row[len(text):] if row.startswith(text) else None
+                if (isinstance(row, list) and row and isinstance(row[0], dict)
+                        and row[0].get("type") == "text"):
+                    head = str(row[0].get("text") or "")
+                    if head == text:
+                        return list(row[1:])
+                    if head.startswith(text):
+                        return [dict(row[0], text=head[len(text):]), *row[1:]]
+                return None
+
+            def _drop_tail(row, text):
+                """Remove one injected trailing text; None when the row is not ours."""
+                if isinstance(row, str):
+                    return row[:-len(text)] if row.endswith(text) else None
+                if (isinstance(row, list) and row and isinstance(row[-1], dict)
+                        and row[-1].get("type") == "text"):
+                    last = str(row[-1].get("text") or "")
+                    if last == text:
+                        return list(row[:-1])
+                    if last.endswith(text):
+                        return [*row[:-1], dict(row[-1], text=last[:-len(text)])]
+                return None
+
+            if lead_prefix:
+                dropped = _drop_lead(clean_projected[0], lead_prefix)
+                if dropped is not None:
+                    clean_projected[0] = dropped
+                    detached_lead = lead_prefix
+            if tail_suffixes:
+                for suffix in reversed(tail_suffixes):
+                    dropped = _drop_tail(clean_projected[-1], suffix)
+                    if dropped is None:
+                        break
+                    clean_projected[-1] = dropped
+                    detached_tails.insert(0, suffix)
         expected = "".join(rendered)
         candidates = []
         for i, message in enumerate(messages):
@@ -720,19 +824,70 @@ class ReplyMediaAdapter:
             replacement.append(item)
         wire = copy(request)
         wire.messages = deepcopy(messages[:position] + replacement + messages[position + 1:])
+        boundary = position + len(replacement)
+        sent_parts = replacement
+        if mark.get("burst_merge"):
+            try:
+                if detached_lead or detached_tails:
+                    head_rows = deepcopy(messages[:position])
+                    tail_rows = deepcopy(messages[position + 1:])
+                    clean_replacement = [_row_with_content(messages[position], content)
+                                         for content in deepcopy(clean_projected)]
+                    if detached_lead:
+                        # Keep detached leading text inside this round instead of crossing history.
+                        head_merged, _, _ = _merge_burst_rows(head_rows)
+                        mid_merged, _, _ = _merge_burst_rows(clean_replacement)
+                        tail_merged, _, _ = _merge_burst_rows(tail_rows)
+                        if mid_merged:
+                            mid_merged = list(mid_merged)
+                            mid_merged[0] = _row_with_content(
+                                mid_merged[0],
+                                _add_text(_get(mid_merged[0], "content"), detached_lead, front=True),
+                            )
+                            last_content = _get(mid_merged[-1], "content")
+                            for suffix in detached_tails:
+                                last_content = _add_text(last_content, suffix)
+                            mid_merged[-1] = _row_with_content(mid_merged[-1], last_content)
+                            start = len(head_merged)
+                            boundary = start + len(mid_merged)
+                            wire.messages = list(head_merged) + mid_merged + list(tail_merged)
+                            sent_parts = list(mid_merged)
+                    else:
+                        merged, mapping, _members = _merge_burst_rows(head_rows + clean_replacement)
+                        merged = list(merged)
+                        if clean_replacement:
+                            last_idx = mapping[position + len(clean_replacement) - 1]
+                            last_content = _get(merged[last_idx], "content")
+                            for suffix in detached_tails:
+                                last_content = _add_text(last_content, suffix)
+                            merged[last_idx] = _row_with_content(merged[last_idx], last_content)
+                        start = mapping[position]
+                        boundary = mapping[position + len(clean_replacement)]
+                        wire.messages = merged + list(tail_rows)
+                        sent_parts = list(merged[start:boundary])
+                else:
+                    merged, mapping, _members = _merge_burst_rows(wire.messages)
+                    start = mapping[position]
+                    boundary = mapping[boundary]
+                    wire.messages = merged
+                    sent_parts = list(merged[start:boundary])
+            except Exception:
+                if self.logger:
+                    self.logger.debug("[multi-decision] 回复请求连发图片合并失败（照旧逐条发）",
+                                      exc_info=True)
         # 用户 m29577：工具续步里宿主补的「Media returned by tool call(s)」附图消息
         # 带真图却没有编号；沿着前文已有的〔图 #N〕接着编，模型能按图号对上。
         wire.messages = _label_tool_media_images(wire.messages)
         # The initial projection ends at this batch. When the real call arrives,
         # remember only its replacement rows, not later tools or original media.
         if preview:
-            mark["projection_count"] = len(replacement)
+            mark["projection_count"] = len(sent_parts)
         elif "projection_count" in mark and "sent_parts" not in mark:
-            mark["sent_parts"] = replacement
+            mark["sent_parts"] = sent_parts
         if not preview and self.on_display is not None:
             try:
                 self.on_display(getattr(request, "_mdp_reply_round", None), wire.messages,
-                                position + len(replacement))
+                                boundary)
             except Exception:
                 if self.logger:
                     self.logger.debug("[multi-decision] 未取得续步展示副本", exc_info=True)
@@ -778,6 +933,7 @@ class ReplyMediaAdapter:
         self._on_check = None
         self._on_client = None
         self.on_display = None
+        self.on_send = None
         if self._manager is not None and self._factory is not None:
             _restore(self._manager, "get_model_client", self._factory)
         for ref in self._clients:

@@ -1,22 +1,22 @@
 {
   "display_name": "多样决策",
   "plugin_id": "kira-ai-plugin-multi-decision",
-  "version": "B3.1.10",
+  "version": "B3.1.11",
   "author": "sijun",
-  "description": "接管群聊触发判定与上下文窗口：多样规则决策（计数 / 概率 / 节奏 / 模型判定）、唤醒&必回与休息时段开关、配额与退避、自管窗口，替代默认聊天的掷骰子判定。",
+  "description": "按消息数、概率、时段或模型判断群聊何时回复。群聊和私聊可分别设置提示词、工具和上下文窗口，随时回看决策理由。",
   "repo": "https://github.com/2skr1996-cloud/kira-ai-plugin-multi-decision",
   "tags": [
-    "聊天",
-    "决策",
-    "上下文",
-    "窗口"
+    "群聊",
+    "私聊",
+    "回复决策",
+    "上下文"
   ],
   "core_version": ">=3.0.0",
   "icon": "icon.svg",
   "locales": {
     "en": {
       "display_name": "Multi-Decision",
-      "description": "Takes over group-chat trigger decisions and the context window: multi-rule decisions (count / probability / pacing / model-judged), wake & must-reply and rest-window switches, quota and backoff, plus a self-managed window — replacing the default dice-roll judgement."
+      "description": "Choose when to reply in groups by message count, probability, time of day or model judgment. Set prompts, tools and context windows separately for groups and private chats, and review each decision."
     }
   }
 }

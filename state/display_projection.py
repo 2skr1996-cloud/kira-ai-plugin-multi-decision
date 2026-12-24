@@ -618,6 +618,105 @@ def _burst_hidden_count(text) -> int:
     return int(match.group(1)) if match else 0
 
 
+def _mark_burst_orig(all_ready, model_refs, raw_sid, public_media):
+    """把发给模型的几张按请求顺序排前面，其余标成没进上下文（用户 m45240）。
+
+    张数已经核过，这里只认路径对得上的那几张；有一张对不上就整份照原样给，
+    免得把没进上下文的图标错位置。
+    """
+    pool, sent = list(all_ready), []
+    digests = _derived_digests(model_refs)
+    if len(digests) != len(model_refs):
+        digests = [""] * len(model_refs)
+    for ref, digest in zip(model_refs, digests):
+        if digest:
+            # Derived model-side image: its cached original is named by the source digest.
+            hit = next((item for item in pool
+                        if str(item.get("path") or "").rsplit("/", 1)[-1].lower().startswith(
+                            digest.lower())), None)
+        else:
+            want = str(_public_ref(ref, raw_sid, public_media).get("path") or "")
+            hit = next((item for item in pool if want and str(item.get("path") or "") == want), None)
+            if hit is None:
+                _base = want.rsplit("/", 1)[-1].lower()
+                hit = next((item for item in pool if _base and
+                            str(item.get("path") or "").rsplit("/", 1)[-1].lower() == _base), None)
+        if hit is None:
+            return list(all_ready)
+        pool.remove(hit)
+        sent.append(hit)
+    return [dict(item) for item in sent] + [dict(item, notctx=1) for item in pool]
+
+
+def _merged_burst_orig(item, members, raw_sid, public_media,
+                       burst_media_for_mid=None, original_media_for_mid=None):
+    """连发合并行的美化档原图：按成员顺序拼，每条带 group，没进上下文的标 notctx。
+
+    模型侧可能是压缩/派生后的那份（mdp_<源图摘要>），成员原图按摘要前缀认回；
+    成员原图取不回、或跟模型侧那几张对不上时返回 []（调用方不采用）。"""
+    sent_refs = [ref for ref in item.get("media") or [] if isinstance(ref, dict)]
+    sent_content = [ref for ref in _content_refs(item) or [] if isinstance(ref, dict)]
+    if not sent_refs:
+        sent_refs = sent_content
+    digests = []
+    if sent_content and len(sent_content) == len(sent_refs):
+        digests = _derived_digests(sent_content)
+    if not any(digests) and sent_refs is not sent_content:
+        digests = _derived_digests(sent_refs)
+    if len(digests) != len(sent_refs):
+        digests = [""] * len(sent_refs)
+    sent_left = []
+    for ref, digest in zip(sent_refs, digests):
+        _pub = _public_ref(ref, raw_sid, public_media)
+        _path = str(_pub.get("path") or _pub.get("url") or "")
+        if _path:
+            sent_left.append({"path": _path, "digest": str(digest or "").lower()})
+    out, matched = [], 0
+    for group, mid in enumerate(members):
+        ready = []
+        for fn in (burst_media_for_mid, original_media_for_mid):
+            if not callable(fn):
+                continue
+            try:
+                got = fn(mid) or []
+            except Exception:
+                got = []
+            ready = [_public_ref(ref, raw_sid, public_media)
+                     for ref in got if isinstance(ref, dict)]
+            ready = [ref for ref in ready
+                     if (ref.get("path") or ref.get("url")) and not ref.get("missing")]
+            if ready:
+                break
+        if not ready:
+            return []
+        sent, hidden = [], []
+        for ref in ready:
+            _path = str(ref.get("path") or ref.get("url") or "")
+            _base = _path.rsplit("/", 1)[-1].lower()
+            _hit = None
+            for _k, _cand in enumerate(sent_left):
+                _dg = _cand.get("digest") or ""
+                if _dg:
+                    if _base.startswith(_dg):
+                        _hit = _k
+                        break
+                elif _path == _cand.get("path") or (
+                        _base and _base == str(_cand.get("path") or "").rsplit("/", 1)[-1].lower()):
+                    _hit = _k
+                    break
+            if _hit is not None:
+                sent_left.pop(_hit)
+                matched += 1
+                sent.append(dict(ref, group=group))
+            else:
+                hidden.append(dict(ref, group=group, notctx=1))
+        out.extend(sent)
+        out.extend(hidden)
+    if sent_left or not matched or not out:
+        return []
+    return out
+
+
 def _native_unavailable_count(chain) -> int:
     """宿主消息库 chain 里源站就没下载下来的图（file_type=unavailable）。"""
     items = chain
@@ -665,6 +764,10 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
             continue
         mid = message_id(item, text_of_content=text_of_content)
         row = native_rows.get(mid) if isinstance(native_rows, dict) else None
+        # Merged burst rows carry several members; a single first member's native row
+        # must never collapse the merged own_media down to one image.
+        _members = item.get("burst_members")
+        _is_merged_burst = isinstance(_members, list) and len(_members) > 1
         _unavail = _native_unavailable_count(row.get("chain")) if isinstance(row, dict) else 0
         extract = text_of_content or content_text
         texts = []
@@ -683,7 +786,7 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
             "direct_reply": direct, "source": "unknown",
         }
         native_candidates = []
-        if (isinstance(row, dict) and row.get("session_id") == raw_sid
+        if (not _is_merged_burst and isinstance(row, dict) and row.get("session_id") == raw_sid
                 and str(row.get("platform_message_id") or "") == mid
                 and isinstance(row.get("chain"), list)):
             known, refs, direct, body = _native_display(row["chain"], raw_sid, public_media)
@@ -769,7 +872,62 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
         # 用户 m21787 图3/图4：记录里的 media 是发给模型的那一份——动图被拼成九宫格、
         # 大图被压成静态，美化档要显示聊天里原本那张。按 message_id 回插件索引取原图，
         # 另存 orig_media，前端只在美化档用它；对照 / 原文档仍看模型侧，两边不互相覆盖。
-        if mid and callable(original_media_for_mid):
+        # 连发合并：同一人紧挨着的纯图消息并成一条后，美化档按成员顺序拼出每条的原图，
+        # 成员之间标 group 让前端画竖线；被折叠没进上下文的标 notctx（橙色虚线）。
+        if _is_merged_burst and "orig_media" not in display:
+            _merged_orig = _merged_burst_orig(
+                item, [str(x).strip() for x in _members if str(x or "").strip()],
+                raw_sid, public_media, burst_media_for_mid, original_media_for_mid)
+            if _merged_orig:
+                display["orig_media"] = _merged_orig
+                # Sync own_media with the sent subset so callers never compare against a single member.
+                _sent_orig = [dict(ref) for ref in _merged_orig if not ref.get("notctx")]
+                display.update(
+                    own_media_known=True,
+                    own_media=_sent_orig,
+                    unassigned_media=[],
+                    source="burst_merged",
+                )
+        # Detect burst hint and explicit content refs before single-item original_media_for_mid fallback.
+        _whole = " ".join(texts)
+        try:
+            _raw_orig = extract(item.get("raw_original"))
+        except Exception:
+            _raw_orig = ""
+        if isinstance(_raw_orig, str) and _raw_orig:
+            _whole = _whole + "\n" + _raw_orig
+        _hidden_n = _burst_hidden_count(_whole)
+        _explicit_refs = _content_refs(item)
+        _folded_all = (_hidden_n > 0 and _explicit_refs is not None and len(_explicit_refs) == 0)
+        # 连发折叠：记录只存发给模型的几张，美化档要能看到被折叠的图。按 message_id
+        # 从消息库取回全部原图，张数必须正好等于「现有张数 + 提示的未发张数」才采用。
+        if _hidden_n > 0 and mid and callable(burst_media_for_mid) and not _is_merged_burst:
+            # Prefer explicit content/raw refs so fallback item.media never hides a 0-image fold.
+            if _explicit_refs is not None:
+                _model_refs = [ref for ref in _explicit_refs if isinstance(ref, dict)]
+            else:
+                _model_refs = [ref for ref in item.get("media") or [] if isinstance(ref, dict)]
+            _own_n = len(_model_refs)
+            try:
+                _all = burst_media_for_mid(mid) or []
+            except Exception:
+                _all = []
+            _all_ready = [_public_ref(ref, raw_sid, public_media)
+                          for ref in _all if isinstance(ref, dict)]
+            _all_ready = [ref for ref in _all_ready
+                          if (ref.get("path") or ref.get("url")) and not ref.get("missing")]
+            if ((_own_n > 0 or _explicit_refs is not None) and len(_all_ready) == _own_n + _hidden_n
+                    and "orig_media" not in display):
+                display["orig_media"] = _mark_burst_orig(_all_ready, _model_refs, raw_sid,
+                                                       public_media)
+                if _own_n == 0:
+                    display.update(
+                        own_media_known=True,
+                        own_media=[],
+                        unassigned_media=[],
+                        source="burst_folded_all",
+                    )
+        if mid and callable(original_media_for_mid) and not _is_merged_burst and not _folded_all and "orig_media" not in display:
             try:
                 _orig = original_media_for_mid(mid) or []
             except Exception:
@@ -855,34 +1013,9 @@ def project_items(items, raw_sid: str, native_rows: dict, *, public_media, text_
             # 模型侧一张图都没记、本条却有确定的 own_media 时，索引里的原图
             # 对不上号，不能只看张数相同就当成替换源（转发镜像会这样串进来）。
             _own_n = len(display.get("own_media") or [])
-            if _ready_orig and (not _own_n or (_now and len(_ready_orig) == _own_n)):
+            if (_ready_orig and "orig_media" not in display
+                    and (not _own_n or (_now and len(_ready_orig) == _own_n))):
                 display["orig_media"] = _ready_orig
-        # 连发折叠：记录只存发给模型的几张，美化档要能看到被折叠的图。按 message_id
-        # 从消息库取回全部原图，张数必须正好等于「现有张数 + 提示的未发张数」才采用。
-        _whole = " ".join(texts)
-        try:
-            _raw_orig = extract(item.get("raw_original"))
-        except Exception:
-            _raw_orig = ""
-        if isinstance(_raw_orig, str) and _raw_orig:
-            _whole = _whole + "\n" + _raw_orig
-        _hidden_n = _burst_hidden_count(_whole)
-        if _hidden_n > 0 and mid and callable(burst_media_for_mid):
-            # 张数按模型侧那份（item.media / 正文里的图引用）核对，不用 native 全量。
-            _model_refs = [ref for ref in item.get("media") or [] if isinstance(ref, dict)]
-            if not _model_refs:
-                _model_refs = [ref for ref in _content_refs(item) or [] if isinstance(ref, dict)]
-            _own_n = len(_model_refs)
-            try:
-                _all = burst_media_for_mid(mid) or []
-            except Exception:
-                _all = []
-            _all_ready = [_public_ref(ref, raw_sid, public_media)
-                          for ref in _all if isinstance(ref, dict)]
-            _all_ready = [ref for ref in _all_ready
-                          if (ref.get("path") or ref.get("url")) and not ref.get("missing")]
-            if _own_n and len(_all_ready) == _own_n + _hidden_n:
-                display["orig_media"] = _all_ready
         # 用户 m21787 图1/图2：框架把被引用那条消息的图也挂到引用它的消息上，页面分不清
         # 归属——引用块只剩「图片」占位，外层多出一排「归属未确认的附件」。按被引用消息的
         # message_id 回索引取它自己的图，挂到 direct_reply.media 上，并从外层未确认里剔掉。

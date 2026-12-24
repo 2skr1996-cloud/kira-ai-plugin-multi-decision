@@ -315,6 +315,9 @@ class WindowState:
     skipped: List[dict] = field(default_factory=list)
     # 已见过的框架消息身份独立于可裁切正文，热重载后也不能把旧回复当新消息。
     framework_seen_ids: List[str] = field(default_factory=list)
+    # 已撤回的 message_id（用户 m30556 图1）：原消息摘掉以后，宿主历史 / 待发
+    # 若又回传同一条，也要拦住，不能让它悄悄回到上下文。
+    recalled_ids: List[str] = field(default_factory=list)
     # Per-turn display evidence, deliberately outside messages and pending.
     observations: List[dict] = field(default_factory=list)
 
@@ -344,6 +347,7 @@ class WindowState:
             # 跳过记录也留着：热重载后页面那一组不能凭空消失
             "skipped": [s for s in self.skipped if isinstance(s, dict)],
             "framework_seen_ids": list(self.framework_seen_ids[-4096:]),
+            "recalled_ids": list(self.recalled_ids[-1024:]),
             "observations": list(self.observations),
         }
 
@@ -358,6 +362,7 @@ class WindowState:
             decisions=[d for d in (data.get("decisions") or []) if isinstance(d, dict)],
             skipped=[s for s in (data.get("skipped") or []) if isinstance(s, dict)],
             framework_seen_ids=[str(mid) for mid in (data.get("framework_seen_ids") or [])][-4096:],
+            recalled_ids=[str(mid) for mid in (data.get("recalled_ids") or []) if str(mid or "").strip()][-1024:],
             observations=[o for o in (data.get("observations") or [])
                           if isinstance(o, dict) and o.get("owner") and isinstance(o.get("parts"), list)],
         )
@@ -580,6 +585,11 @@ def merge_framework_messages(state: WindowState, framework_messages, seed_limit:
     ])
     incoming = patch_forward_shells(incoming)
     trusted = expand_packed_messages(list(trusted_messages or []))
+    # 用户 m30556 图1：撤回过的编号不再参与合并（宿主历史 / 待发都可能把它又送回来）。
+    _recalled = set(state.recalled_ids or [])
+    if _recalled:
+        incoming = [m for m in incoming if not (ids_of([m]) & _recalled)]
+        trusted = [m for m in trusted if not (ids_of([m]) & _recalled)]
     # 用户 m13676：框架回传的历史里也可能夹着「什么都没说」的助手条目，
     # 进来之前先丢掉，别让它在窗口里长住。
     incoming, _gone_in = drop_empty_bot_replies(incoming)
@@ -818,6 +828,10 @@ def merge_trusted_messages(state: WindowState, messages) -> int:
         m for m in (messages or [])
         if (_get(m, "role") or "") != "system"
     ])
+    # 用户 m30556 图1：已经撤回的消息，待发再送来也不并回窗口。
+    _recalled = set(state.recalled_ids or [])
+    if _recalled:
+        incoming = [m for m in incoming if not (ids_of([m]) & _recalled)]
     # 窗口里的旧形态先收口：打包成一条的、占位与原件并存的、成对重复的，
     # 不收口就认不准「这个我到底有没有」。待发为空也跑一次——判不回的那一轮
     # 顺手把存量重复清掉，跟 collect 那条路的行为一致。

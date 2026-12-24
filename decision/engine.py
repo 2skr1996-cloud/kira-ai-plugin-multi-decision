@@ -33,6 +33,7 @@ from .forward_fetch import fetch_forward_items, remember_by_mid, media_for_mid
 from .reference_guard import blocks_reference_delivery
 from ..state.session_state import SessionState
 from ..state.sids import normalize_sid
+from ..state.tool_call_log import decision_tool_calls
 from ..state.summary_module import summary_task_kind
 from ..state.subagent_handoff import (attach_handoff_note, attach_wait_note, project_handoff_history,
                                     read_subagent_turn, running_children)
@@ -43,7 +44,7 @@ from ..state.subagent_usage import (
 from ..state.retry_history import RETRY_META
 from ..state.image_labels import ImageLabel
 from ..state.reply_media import ReplyMediaAdapter, image_paths, message_image_paths
-from ..state.media_rescue import apply_placeholder, needs_rescue, rescue_in_background
+from ..state.media_rescue import apply_placeholder, needs_rescue, rescue_in_background, strip_sticker_name
 from ..state.reply_delivery import REPLY_ATTEMPT, ReplyDeliveryGuard, qq_partial_id
 from ..state.reply_publication import REPLY_PUBLICATION, ReplyPublicationGuard
 from ..state import compat
@@ -51,7 +52,10 @@ from ..state.model_pool import NoReplyModel, client_identity, plan_for, pool_for
 from ..state.patch_gate import require_callable
 from ..state.sticker_delivery import send_decision_sticker, settle_sends, sticker_echo
 from ..window.buffer import ids_of
-from ..window.split import _looks_image, mark_mention, split_user_content
+from ..window.split import (_looks_image, mark_mention, split_user_content,
+                            message_mentions_self, native_slots, self_at_names_of_message,
+                            self_ids_of_message, at_display_name,
+                            rewrite_self_at_tags)
 from ..window.smart_trim import decision_trim_status, split_reply_trim_status
 
 # 「不触发短语」比对前先剥掉这些：句尾标点、空白、常见装饰符。
@@ -177,7 +181,11 @@ from ..window.manager import (
     is_notice_shell_text,
     pending_tags,
     has_text_body,
+    has_video_card,
+    is_video_card_only_message,
     strip_file_placeholders,
+    strip_link_card_placeholders,
+    strip_video_card_segments,
     strip_error_messages,
 )
 
@@ -868,6 +876,40 @@ def _looks_json_card(element) -> bool:
     return str(rep).strip().startswith("[Json card")
 
 
+def _has_video_card(message, text) -> bool:
+    """这条消息里有没有视频卡片链接——正文里的视频 JSON 卡片/文本视频分享，或 chain 里的视频卡片元素。
+
+    「丢弃视频卡片」与「裁切视频卡片」共用同一套视频卡片判定；转发不算。
+    """
+    if _is_forward_message(message, text):
+        return False
+    if has_video_card(str(text or "")):
+        return True
+    try:
+        chain = getattr(message, "chain", None) or ()
+    except Exception:
+        return False
+    for element in chain:
+        if _looks_json_card(element):
+            card_txt = _json_card_text(element)
+            if card_txt and has_video_card(card_txt):
+                return True
+    return False
+
+
+def _is_pure_video_card(message, text: str, media: str = "") -> bool:
+    """不带额外文字、图片或文件的纯视频卡片链接消息。"""
+    if media in ("image", "file", "video", "sticker", "record"):
+        return False
+    if not _has_video_card(message, text):
+        return False
+    return not has_text_body(strip_video_card_segments(text))
+
+
+#: 兼容旧名
+_has_json_card = _has_video_card
+
+
 def _json_card_text(element) -> str:
     """把 Json 卡片元素拼成框架历史里的 [Json card {...}] 一行。"""
     try:
@@ -921,8 +963,19 @@ def _inbound_text(element) -> str:
     return ""
 
 
-def extract_text(message) -> str:
-    """取出消息里所有文本片段拼成一个字符串。"""
+def extract_text(message, self_ids=None, self_name="") -> str:
+    """取出消息里所有文本片段拼成一个字符串。
+
+    self_name：会话里机器人自己的显示名。At 的 pid 指向机器人自己时，宿主可能把
+    昵称写成引用发送者（朋友 2026-12-20 复现），这里按账号号认自己、按机器人名显示。
+    """
+    if not str(self_name or "").strip():
+        try:
+            self_name = str(getattr(getattr(message, "bot", None), "nickname", "") or "").strip()
+        except Exception:
+            self_name = ""
+    if str(self_name or "").strip():
+        self_ids = self_ids_of_message(message, self_ids)
     try:
         chain = getattr(message, "chain", None) or []
     except Exception:
@@ -938,9 +991,11 @@ def extract_text(message) -> str:
             # 艾特本身也是内容：群里只发一个 @ 不写字时，只收 Text 会得到空正文，
             # 待发卡片就只剩一个「(空)」（用户 m33778）。
             try:
-                nm = str(getattr(element, "nickname", "") or getattr(element, "pid", "") or "")
+                pid = str(getattr(element, "pid", "") or "")
+                nick = str(getattr(element, "nickname", "") or "")
             except Exception:
-                nm = ""
+                pid = nick = ""
+            nm = at_display_name(pid, nick or pid, self_ids, self_name)
             if nm:
                 parts.append("@" + nm)
         elif isinstance(element, Emoji):
@@ -1391,18 +1446,30 @@ def _fill_empty_nickname(raw: str, name: str, sender: str) -> str:
     return _NICK_EMPTY_RE.sub(_sub, raw, count=1)
 
 
-def raw_line_of(message, text: str, sender: str, name: str, ts: float = 0.0, lookup=None) -> str:
+def raw_line_of(message, text: str, sender: str, name: str, ts: float = 0.0, lookup=None,
+                self_ids=None, self_name="") -> str:
     """拼一条「和框架记忆里长得一样」的消息行。
 
     优先用框架给的 message_str；它为空时（实测 webchat 通道就是这样）按框架
     的格式自己拼一份，带 message_id 和昵称，下一轮真进记忆时才能对得上、
     不会在窗口里出现两条一样的消息。
+
+    self_ids / self_name：正文里指向机器人自己的 [At ...] 按会话机器人名显示；
+    宿主写错的昵称（引用发送者）不会留在待发原文和模型请求里。
     """
+    if not str(self_name or "").strip():
+        try:
+            self_name = str(getattr(getattr(message, "bot", None), "nickname", "") or "").strip()
+        except Exception:
+            self_name = ""
+    if str(self_name or "").strip():
+        self_ids = self_ids_of_message(message, self_ids)
     raw = str(getattr(message, "message_str", "") or "").strip()
     if raw:
         raw = _fill_forward_shell(message, raw)
         # 用户 m15963 第 2 条：私聊原文的昵称位是空的，补上再往下走
         raw = _fill_empty_nickname(raw, name, sender)
+        raw = rewrite_self_at_tags(raw, self_ids, self_name)
         if raw.endswith("] |") and str(text or "").strip():
             raw += " " + text.strip()
         elif text and " | " in raw:
@@ -1513,6 +1580,207 @@ def _event_messages(event) -> list:
     return msgs
 
 
+def _notice_as_dict(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _notice_pick_raw(raw_event, message=None):
+    """Find the OneBot raw event dict from event/message containers or JSON strings."""
+    candidates = []
+    for holder in (raw_event, message):
+        if holder is None:
+            continue
+        direct = _notice_as_dict(holder)
+        if direct is not None:
+            candidates.append(direct)
+        for attr in ("raw_message", "raw_event", "raw_event_dict", "raw", "event"):
+            try:
+                value = getattr(holder, attr, None)
+            except Exception:
+                value = None
+            data = _notice_as_dict(value)
+            if data is not None:
+                candidates.append(data)
+    for data in candidates:
+        if "notice_type" in data:
+            return data
+        nested = data.get("event") if isinstance(data, dict) else None
+        nested = _notice_as_dict(nested)
+        if nested is not None and "notice_type" in nested:
+            return nested
+    return {}
+
+
+def _notice_emoji_likes_text(raw) -> str:
+    likes = raw.get("likes")
+    if not isinstance(likes, list):
+        likes = []
+    rows = []
+    for item in likes:
+        if isinstance(item, dict):
+            emoji = (item.get("emoji_id") or item.get("emoji") or item.get("id")
+                     or item.get("face_id") or item.get("emoji_code") or "")
+            try:
+                count = int(item.get("count") or item.get("num") or 1)
+            except (TypeError, ValueError):
+                count = 1
+            add = True
+            for key in ("is_add", "add", "added"):
+                if key in item and item.get(key) is not None:
+                    add = bool(item.get(key))
+                    break
+            action = str(item.get("action") or item.get("op") or item.get("type") or "").lower()
+            if "unlike" in action or "delete" in action or "remove" in action or action in ("del", "sub"):
+                add = False
+            elif "like" in action or action in ("add", "set"):
+                add = True
+            rows.append("表情=%s×%d(%s)" % (emoji or "?", count, "增" if add else "删"))
+        elif item is not None:
+            rows.append(str(item))
+    if not rows and raw.get("emoji_id"):
+        rows.append("表情=%s×%s(增)" % (raw.get("emoji_id"), raw.get("count") or 1))
+    return "；".join(rows)
+
+
+def _describe_inbound_notice(raw_event, message=None) -> dict:
+    """Describe a OneBot/QQ notice using stable label/detail fields.
+
+    Pure function: never touches plugin state and never raises for malformed raw
+    events. Records with no notice_type produce empty fields (backward compatible).
+    """
+    out = {"notice_type": "", "notice_sub_type": "", "notice_label": "", "notice_detail": ""}
+    try:
+        raw = _notice_pick_raw(raw_event, message)
+        if not isinstance(raw, dict) or not raw.get("notice_type"):
+            return out
+        nt = str(raw.get("notice_type") or "").strip()
+        sub = str(raw.get("sub_type") or raw.get("notice_sub_type") or "").strip()
+        out["notice_type"] = nt
+        out["notice_sub_type"] = sub
+        low = sub.lower()
+        uid = raw.get("user_id", raw.get("sender_id", ""))
+        target = raw.get("target_id", raw.get("target", ""))
+        if nt == "notify":
+            if low == "poke" or "poke" in low:
+                out["notice_label"] = "戳一戳"
+                action = ""
+                info = raw.get("raw_info")
+                texts = []
+                if isinstance(info, list):
+                    for item in info:
+                        if isinstance(item, dict):
+                            text = (item.get("txt") or item.get("text") or item.get("action")
+                                    or item.get("title") or item.get("name") or item.get("label") or "")
+                            if text:
+                                texts.append(str(text))
+                        elif item is not None:
+                            texts.append(str(item))
+                elif isinstance(info, dict):
+                    action = str(info.get("txt") or info.get("text") or info.get("action") or "")
+                elif info is not None:
+                    action = str(info)
+                action = action or " / ".join(dict.fromkeys(texts))
+                parts = []
+                if uid not in ("", None):
+                    parts.append("user_id=%s" % uid)
+                if target not in ("", None):
+                    parts.append("target_id=%s" % target)
+                if action:
+                    parts.append("动作=%s" % action)
+                out["notice_detail"] = " ".join(parts)
+            elif low == "input_status" or "input_status" in low:
+                out["notice_label"] = "输入状态"
+                status = raw.get("status_text") or raw.get("event_type") or raw.get("status") or ""
+                parts = ["user_id=%s" % uid] if uid not in ("", None) else []
+                if status not in ("", None):
+                    parts.append("状态=%s" % status)
+                out["notice_detail"] = " ".join(parts)
+            else:
+                out["notice_label"] = "通知(notify%s)" % (("." + sub) if sub else "")
+                out["notice_detail"] = "user_id=%s" % uid if uid not in ("", None) else ""
+        elif nt in ("group_msg_emoji_like", "friend_msg_emoji_like"):
+            out["notice_label"] = "贴表情"
+            mid = raw.get("message_id", raw.get("msg_id", ""))
+            parts = []
+            if mid not in ("", None):
+                parts.append("message_id=%s" % mid)
+            if uid not in ("", None):
+                parts.append("user_id=%s" % uid)
+            like_text = _notice_emoji_likes_text(raw)
+            if like_text:
+                parts.append(like_text)
+            out["notice_detail"] = "；".join(parts)
+        elif nt in ("group_recall", "friend_recall"):
+            out["notice_label"] = "撤回消息"
+            parts = []
+            for key in ("message_id", "user_id", "operator_id"):
+                val = raw.get(key)
+                if val not in ("", None):
+                    parts.append("%s=%s" % (key, val))
+            out["notice_detail"] = " ".join(parts)
+        elif nt == "group_ban":
+            out["notice_label"] = "解除禁言" if low in ("lift_ban", "unban", "lift") else "禁言"
+            parts = []
+            duration = raw.get("duration", raw.get("duration_seconds"))
+            if duration not in ("", None):
+                parts.append("时长=%s秒" % duration)
+            for key in ("user_id", "operator_id", "group_id"):
+                val = raw.get(key)
+                if val not in ("", None):
+                    parts.append("%s=%s" % (key, val))
+            out["notice_detail"] = " ".join(parts)
+        elif nt == "group_increase":
+            out["notice_label"] = "入群通知"
+            parts = ["%s=%s" % (key, raw.get(key)) for key in ("user_id", "operator_id", "group_id")
+                     if raw.get(key) not in ("", None)]
+            if sub:
+                parts.insert(0, "sub_type=%s" % sub)
+            out["notice_detail"] = " ".join(parts)
+        elif nt == "group_decrease":
+            out["notice_label"] = "退群通知"
+            parts = ["%s=%s" % (key, raw.get(key)) for key in ("user_id", "operator_id", "group_id")
+                     if raw.get(key) not in ("", None)]
+            if sub:
+                parts.insert(0, "sub_type=%s" % sub)
+            out["notice_detail"] = " ".join(parts)
+        else:
+            out["notice_label"] = "通知(%s%s)" % (nt, (":" + sub) if sub else "")
+            parts = ["%s=%s" % (key, raw.get(key)) for key in ("user_id", "operator_id", "group_id")
+                     if raw.get(key) not in ("", None)]
+            out["notice_detail"] = " ".join(parts)
+    except Exception:
+        return out
+    return out
+
+
+def _recall_message_id(raw_event, message=None) -> str:
+    """撤回通知（group_recall / friend_recall）里被撤回消息的 message_id；不是撤回返回空串。"""
+    try:
+        raw = _notice_pick_raw(raw_event, message)
+    except Exception:
+        raw = {}
+    if not isinstance(raw, dict):
+        return ""
+    if str(raw.get("notice_type") or "").strip() not in ("group_recall", "friend_recall"):
+        return ""
+    for key in ("message_id", "msg_id"):
+        val = raw.get(key)
+        if val not in ("", None):
+            return str(val).strip()
+    return ""
+
+
 def _event_notice_messages(event) -> list:
     """这一轮事件里哪些消息是 is_notice 通知（别的插件回调）。
 
@@ -1522,6 +1790,34 @@ def _event_notice_messages(event) -> list:
     return [m for m in _event_messages(event)
             if bool(getattr(m, "is_notice", False))]
 
+
+
+#: 跨会话交接通知的文案特征：宿主 session_send 用 publish_notice 把交接说明投到
+#: 目标会话。3.5.2 写「你接收到来自会话…转发到本会话的跨会话消息」；更新版写
+#: 「你已从来源会话…来到当前会话…内部交接说明」。两种都认。
+_CROSS_SESSION_NOTICE_MARKS = ("来源会话", "跨会话消息", "内部交接说明")
+
+
+def is_cross_session_notice(message) -> bool:
+    """这条通知是不是宿主跨会话工具（session_send）送来的交接说明。
+
+    用户 m42670：朋友在群里让 bot「去别的群说一句话」，宿主确实把交接说明作为
+    is_notice 通知投给了目标群，但插件以前把通知一律丢掉，目标群那一轮从来没触发。
+    这里只认这一类；别的插件通知（出图回调等）照旧丢。
+    """
+    if not bool(getattr(message, "is_notice", False)):
+        return False
+    try:
+        mid = str(getattr(message, "message_id", "") or "").strip()
+    except Exception:
+        mid = ""
+    if mid and mid != "system_message":
+        return False
+    try:
+        text = extract_text(message) or ""
+    except Exception:
+        text = ""
+    return any(mark in text for mark in _CROSS_SESSION_NOTICE_MARKS)
 
 
 #: 打包 user 消息里的消息号；重试去重只认它，认不出就不动。
@@ -1606,6 +1902,7 @@ class DecisionEngine:
             on_client=self._note_reply_client,
             on_check=self._check_reply_round, on_request=self._on_reply_call, only_marked=True)
         self._reply_media.on_display = self._observe_reply
+        self._reply_media.on_send = self._outgoing_tool_definitions
         self._reply_delivery = ReplyDeliveryGuard(self.ctx, logger=logger)
         self._reply_publication = ReplyPublicationGuard(self.ctx, logger=logger)
         # 用户 m24700 第 ⑤ 条：私有补丁先过准入层（宿主版本 + 结构），跳过也留痕。
@@ -2057,10 +2354,18 @@ class DecisionEngine:
         async def check():
             await self._check_reply_round(owner)
 
+        owner_task = task or attempt.task
+        if owner_task is not None:
+            check.owner_task = owner_task
+        check.force_on_detached = lambda: self._closed
+        check.reply_event = event
+
         raw_sid = getattr(event, "sid", None) or getattr(getattr(event, "session", None), "sid", None)
         check.blocks_reference = lambda session, chain: blocks_reference_delivery(
             self.plugin, sid, raw_sid, session, chain)
-        self._reply_delivery.set_check(check)  # Tool children inherit the frozen owner, including reloads.
+        # Only the initiating reply task owns the guard; background tasks that
+        # inherit this context skip it unless the engine is closing/closed.
+        self._reply_delivery.set_check(check)
 
     def _track_reply_task(self, attempt, task) -> None:
         if task is None or task in attempt.tasks:
@@ -2081,6 +2386,30 @@ class DecisionEngine:
         if attempt and attempt.owner == owner and getattr(attempt, "decision_timing", None):
             return attempt
         return None
+
+    def _outgoing_tool_definitions(self, request):
+        """Keep and record the host originals after it rebuilds tools and the final-step guard runs."""
+        owner = getattr(request, "_mdp_reply_round", None)
+        if not isinstance(owner, tuple) or len(owner) != 4 or owner[0] is not self._reply_failure_token:
+            return request
+        _, sid, eid, _ = owner
+        tools = getattr(request, "tools", None)
+        store = getattr(self.plugin, "tool_definitions", None)
+        if tools and store is not None:
+            try:
+                # The compatibility boundary only returns a deep copy of the host schemas;
+                # legacy custom overrides are never read. Keep the executor request pristine.
+                outgoing = copy.copy(request)
+                outgoing.tools = store.apply(tools)
+                request = outgoing
+            except Exception:
+                logger.exception("[multi-decision] 复制原始工具定义失败，本次直接使用请求原件")
+        if self.request_log is not None:
+            try:
+                self.request_log.note_tool_definitions(sid, eid, getattr(request, "tools", None))
+            except Exception:
+                logger.exception("[multi-decision] 未能记录回复工具定义，不影响本轮请求")
+        return request
 
     def _on_reply_call(self, request):
         attempt = self._timed_reply(request)
@@ -2232,6 +2561,7 @@ class DecisionEngine:
         if body != raw:
             response.text_response = body
         event._mdp_reply_trim_vote = None
+        event._mdp_reply_trim_raw = None
         if not requested:
             return
         _, sid, eid, epoch = owner
@@ -2240,10 +2570,36 @@ class DecisionEngine:
                 or flow.epoch != epoch or flow.event_id != eid
                 or self._active_rounds.get(sid) != eid):
             return
+        # 暂存真实解析结果：若本步随后因「仅 spawn_agent + 已有正文」提前收尾，
+        # finalize_early_reply_trim 会据此恢复裁切投票与状态，避免被误记为 missing。
+        event._mdp_reply_trim_raw = (
+            owner, status, bool(body.strip()), getattr(response, "status", None) != "error"
+        )
         if getattr(response, "tool_calls", None):
             status = "missing"  # An intermediate tool step is not the final answer.
         elif status == "approved" and body.strip() and getattr(response, "status", None) != "error":
             event._mdp_reply_trim_vote = owner
+        if self.request_log is not None:
+            self.request_log.note_reply_trim(sid, eid, status)
+
+    def finalize_early_reply_trim(self, event, step=None) -> None:
+        """Recover the real reply_trim decision when spawn_early_finish ends Step 1 as final."""
+        owner = getattr(event, "_mdp_reply_trim_owner", None)
+        if owner is None or owner != getattr(event, "_mdp_reply_round", None):
+            return
+        raw_info = getattr(event, "_mdp_reply_trim_raw", None)
+        if not isinstance(raw_info, tuple) or len(raw_info) != 4 or raw_info[0] != owner:
+            return
+        _, status, has_body, ok_status = raw_info
+        _, sid, eid, epoch = owner
+        flow = self._input_flows.get(sid)
+        if (self._closed or flow is None or flow.phase != "active"
+                or flow.epoch != epoch or flow.event_id != eid
+                or self._active_rounds.get(sid) != eid):
+            return
+        event._mdp_reply_trim_vote = (
+            owner if (status == "approved" and has_body and ok_status) else None
+        )
         if self.request_log is not None:
             self.request_log.note_reply_trim(sid, eid, status)
 
@@ -2503,6 +2859,7 @@ class DecisionEngine:
         request._mdp_reply_trim_injected = False
         event._mdp_reply_trim_owner = None
         event._mdp_reply_trim_vote = None
+        event._mdp_reply_trim_raw = None
 
         # 原生图片引用必须指向真实存在的文件（用户 m05205）：框架的
         # resolve_media_references 遇到被清理掉的图会抛 ValueError，而这一抛
@@ -2523,6 +2880,7 @@ class DecisionEngine:
         self._hoist_identity(request, sid)
 
         self._strip_group_tags(request)
+        self._fix_self_at_names(request, sid, event=event)
 
         # v4.06（用户 m12879）：本轮真正的 message_id 得在这里算——下面的
         # _strip_seen_incoming 会把已经并进窗口的那几条从 user_prompt 里剔掉，
@@ -2618,7 +2976,7 @@ class DecisionEngine:
                 if policy is not None:
                     policy["actual"] = tool_docs
                     if layouts is not None:
-                        layouts.reply_tools_for(tool_names, remember=False)
+                        layouts.reply_tools_for(tool_names, remember=False, sid=sid)
             except Exception:
                 logger.debug("[multi-decision] 原生子代理工具说明保留宿主原路径", exc_info=True)
         if layouts is not None and reply_prompt is not None:
@@ -2982,6 +3340,7 @@ class DecisionEngine:
             def native_protocol_text(content, mid):
                 # Pending labels and host formatting differ only at proven native slots.
                 # Only this message's real top-level elements can prove equivalence.
+                host_self_ids, host_self_name = self._self_at_view(sid, event=event)
                 batch = [m for m in getattr(event, "messages", None) or []
                          if str(getattr(m, "message_id", "") or "") == mid]
                 if len(batch) != 1:
@@ -3014,12 +3373,17 @@ class DecisionEngine:
                     # it renders the same element as [At pid(nickname: nick)].
                     host = "[At %s(nickname: %s)]" % (pid, nick) if nick else "[At %s]" % pid
                     variants = {token, host}
-                    slots.append((variants, "@" + (nick or pid)))
+                    shown = at_display_name(pid, nick or pid, host_self_ids, host_self_name)
+                    if shown and shown != (nick or pid):
+                        # 插件把指向自己的 At 昵称改成了会话机器人名，这里一并认。
+                        variants.add("[At %s(nickname: %s)]" % (pid, shown))
+                        variants.add("[At %s(%s)]" % (shown, pid))
+                    slots.append((variants, "@" + (shown or pid)))
                     tokens.update(variants)
                 if not slots:
                     return None
-                text = original_text(content)
-                if any(token in str(getattr(e, "text", "") or "")
+                text = native_slots(original_text(content))
+                if any(token in native_slots(str(getattr(e, "text", "") or ""))
                        for e in chain for token in media_tokens):
                     return None
                 # Match every proved slot once, in native element order. Extra/literal
@@ -3266,7 +3630,7 @@ class DecisionEngine:
         rows = history + extra
         prepared = self.window.prepare_messages(sid, rows, keep=keep, media_by_id=media_by_id,
                                                 dedup_identical=True, burst_ids=burst_ids,
-                                                hint_images=self.window.reply_hint_images_tools())
+                                                hint_images=self.window.reply_hint_images_tools(sid))
         if len(prepared) != len(rows):
             raise ValueError("media preparation changed message count")
         ready, offset, kept_ids = [], len(history), []
@@ -3323,7 +3687,8 @@ class DecisionEngine:
         try:
             count = self._reply_media.stage(
                 request, ready, event=event, retained=descriptor, controlled=controlled,
-                duplicates=dup_ids)
+                duplicates=dup_ids,
+                burst_merge=bool(self.window is not None and self.window.burst_merge_enabled(sid)))
             if descriptor:
                 request._mdp_retained_ready = dict(descriptor)
             return count
@@ -3431,22 +3796,55 @@ class DecisionEngine:
             logger.exception("[multi-decision] 剔除重复本轮消息失败（已忽略）")
             return 0
 
+    def _fix_self_at_names(self, request, sid: str = "", event=None) -> int:
+        """本轮消息里指向机器人自己的 At 昵称改成会话机器人名。
+
+        宿主给 At 的昵称可能是引用发送者（朋友 2026-12-20 复现）。只改本轮
+        user_prompt 里的 message 段，不动历史；改名后本轮请求和之后入窗的记录一致。
+        """
+        try:
+            ids, name = self._self_at_view(sid, event=event)
+            if not ids or not name:
+                return 0
+            changed = 0
+            for prompt in getattr(request, "user_prompt", None) or []:
+                if getattr(prompt, "name", "") != "message":
+                    continue
+                content = getattr(prompt, "content", "")
+                if isinstance(content, str):
+                    fixed = rewrite_self_at_tags(content, ids, name)
+                elif isinstance(content, (list, tuple)):
+                    parts = [dict(p, text=rewrite_self_at_tags(str(p.get("text") or ""), ids, name))
+                             if isinstance(p, dict) and p.get("type") == "text" else p
+                             for p in content]
+                    fixed = tuple(parts) if isinstance(content, tuple) else parts
+                else:
+                    continue
+                if fixed != content:
+                    prompt.content = fixed
+                    changed += 1
+            return changed
+        except Exception:
+            logger.exception("[multi-decision] 本轮自己 At 名字修正失败（不改历史）")
+            return 0
 
     def _mark_mentions(self, request, sid: str = "") -> int:
         """Normalize only new message Prompts; never rewrite the already-sent history."""
         try:
             normalizer = None
             if self.window is not None and self._c("window_enabled", sid):
-                normalizer = lambda content: self.window.normalize_mentions(sid, content)
+                normalizer = lambda content: self.window.normalize_mentions(
+                    sid, content, self_ids=self._self_ids(sid))
             else:
                 names = [str(self.plugin.bot_name_for(sid) or "").strip()]
                 names.extend(str(n or "").strip() for n in (self._c("nicknames", sid) or []))
                 names = [n for n in names if n]
+                self_ids = self._self_ids(sid)
                 def normalizer(content):
                     if isinstance(content, str):
-                        return mark_mention(content, names)
+                        return mark_mention(content, names, self_ids)
                     if isinstance(content, (list, tuple)):
-                        parts = [dict(p, text=mark_mention(str(p.get("text") or ""), names))
+                        parts = [dict(p, text=mark_mention(str(p.get("text") or ""), names, self_ids))
                                  if isinstance(p, dict) and p.get("type") == "text" else p
                                  for p in content]
                         return tuple(parts) if isinstance(content, tuple) else parts
@@ -4544,6 +4942,7 @@ class DecisionEngine:
         try:
             _rescue_sid = self._raw_sids.get(_sid0, "") or _sid0
             apply_placeholder(message, _rescue_sid)
+            strip_sticker_name(message, _rescue_sid)
             if needs_rescue(message, _rescue_sid):
                 rescue_in_background(message, _rescue_sid)
         except Exception:
@@ -4598,11 +4997,38 @@ class DecisionEngine:
             return
 
         # Only local notices reach this point; stale subagent returns exited above.
+        # 用户 m42670：跨会话交接通知是宿主让 bot 在目标群开口的唯一触发源，要放行；
+        # 别的插件通知（出图回调等）照旧丢。
         if getattr(event, "is_notice", False) or getattr(message, "is_notice", False):
-            event.discard(force=True)
-            self._note_skipped(sid, message, extract_text(message), media_kind(message), now,
-                               reason="notice")
-            return
+            if not is_cross_session_notice(message):
+                event.discard(force=True)
+                _self_ids, _self_name = self._self_at_view(sid, message)
+                # 用户 m30556 图1：撤回通知到了就把原消息从待发 / 窗口摘掉，
+                # 原文只留在「撤回消息」这张提示卡里。
+                _recall_text = ""
+                try:
+                    _recall_mid = _recall_message_id(event, message)
+                    if _recall_mid and self.window is not None:
+                        _recalled = self.window.recall_message(sid, _recall_mid, now)
+                        if _recalled.get("found"):
+                            _recall_text = str(_recalled.get("text") or _recalled.get("raw") or "").strip()
+                            # v27.1（用户 m35283）：撤回的是待发里已经计过数的那条，
+                            # 就把它的那份计数退回去。不退的话 3 分钟后静默兜底还当
+                            # 它没处理，会为一条已经撤回的消息再冒泡一次（15:37:07 那回）。
+                            if str(_recalled.get("from") or "") == "pending":
+                                _mk = str(_recalled.get("mark") or "")
+                                _w = 1.0 if _mk == "counted" else (0.5 if _mk == "filtered" else 0.0)
+                                if _w and st.counter > 0:
+                                    st.counter = max(0.0, float(st.counter) - _w)
+                except Exception:
+                    logger.debug("[multi-decision] 撤回原消息失败（已忽略）", exc_info=True)
+                _skip_item = self._note_skipped(
+                    sid, message,
+                    extract_text(message, self_ids=_self_ids, self_name=_self_name),
+                    media_kind(message), now, reason="notice", raw_event=event)
+                if _recall_text and isinstance(_skip_item, dict):
+                    _skip_item["text"] = _recall_text
+                return
 
         await self._prepare_session_input(sid)
 
@@ -4611,6 +5037,15 @@ class DecisionEngine:
         blocked = getattr(self.window, "blocked_input_mid", None)
         blocked_mid = blocked(sid, sender, getattr(message, "message_id", ""),
                               getattr(message, "message_str", "")) if sender and callable(blocked) else ""
+        # 纯视频卡片在「丢弃视频卡片」开启时直接 discard，不进宿主缓冲区（防后续轮次从 buffer 捞回进上下文）。
+        _skip_vcard_recv = False
+        if not blocked_mid and not (sender and reference_ids and sender in reference_ids(sid)):
+            if bool(self._c("link_card_skip_context", sid)):
+                _s_ids, _s_nm = self._self_at_view(sid, message)
+                _recv_txt = extract_text(message, self_ids=_s_ids, self_name=_s_nm)
+                _recv_media = media_kind(message)
+                if _is_pure_video_card(message, _recv_txt, _recv_media):
+                    _skip_vcard_recv = True
         if blocked_mid:
             if not event.discard(force=True):
                 return
@@ -4619,6 +5054,10 @@ class DecisionEngine:
             if not event.discard(force=True):
                 return
             event._mdp_reference_only = True
+        elif _skip_vcard_recv:
+            if not event.discard(force=True):
+                return
+            event._mdp_video_card_skip = True
         elif not event.buffer(force=True):
             return
 
@@ -4649,13 +5088,14 @@ class DecisionEngine:
         if message is None:
             return
         now = time.time()
-        text = extract_text(message)
+        _self_ids, _self_name = self._self_at_view(sid, message)
+        text = extract_text(message, self_ids=_self_ids, self_name=_self_name)
         media = media_kind(message)
         sender = sender_id_of(message)
         if sender and sender == str(getattr(message, "self_id", "") or ""):
             return
         if getattr(event, "is_notice", False) or getattr(message, "is_notice", False):
-            self._note_skipped(sid, message, text, media, now, reason="notice")
+            self._note_skipped(sid, message, text, media, now, reason="notice", raw_event=event)
             return
         skip_file = (bool(self._c("file_skip_context", sid)) and media in ("file", "video")
                      and not _is_forward_message(message, text))
@@ -4664,6 +5104,15 @@ class DecisionEngine:
             return
         if skip_file:
             text = strip_file_placeholders(text)
+        # 用户本轮：丢弃视频卡片（默认关）。不带文字的视频卡片链接整条不进上下文，
+        # 带文字的只留文字——与裁切视频卡片共用同一套判定逻辑。
+        skip_card = (bool(self._c("link_card_skip_context", sid))
+                     and _has_video_card(message, text))
+        if skip_card and _is_pure_video_card(message, text, media):
+            self._note_skipped(sid, message, text, "link_card", now, reason="link_card")
+            return
+        if skip_card:
+            text = strip_video_card_segments(text)
         # 用户 m19461 第 5 条：私聊宿主不给昵称，这里换成问到的真名
         name = await self._dm_name_of(sid, sender, sender_name_of(message))
         media_refs = []
@@ -4686,12 +5135,17 @@ class DecisionEngine:
             logger.debug("[multi-decision] 静音私聊缓存图片失败（已忽略）", exc_info=True)
         try:
             raw_line = raw_line_of(message, text, sender, name, now,
-                                   lookup=lambda mid: _quoted_text(self.window, sid, mid))
+                                   lookup=lambda mid: _quoted_text(self.window, sid, mid),
+                                   self_ids=_self_ids, self_name=_self_name)
             if skip_file:
                 raw_line = strip_file_placeholders(raw_line)
+            if skip_card:
+                raw_line = strip_link_card_placeholders(raw_line)
             item = self.window.push_pending(
                 sid, sender, name, text, media, now, raw_line,
                 media_refs=media_refs, files=file_refs_of(message),
+                self_ids=_self_ids,
+                at_self_names=self_at_names_of_message(message, _self_ids, _self_name),
             )
         except Exception:
             logger.exception("[multi-decision] 静音私聊记窗口消息失败（已忽略）")
@@ -4707,34 +5161,60 @@ class DecisionEngine:
             logger.debug("[multi-decision] 静音私聊折叠待发失败（已忽略）", exc_info=True)
 
     def _note_skipped(self, sid: str, message, text: str, media: str, now: float, *,
-                      reason: str = "file") -> None:
+                      reason: str = "file", raw_event=None):
         """记一条「没进上下文」的消息，页面单独一组显示（用户 m5411）。
 
         只给界面看：不进窗口、不进待发、不进 user_prompt。raw 用框架那行原文，
         视频/文件的名字就在里面（[Video name: …]）。
         """
         if self.window is None:
-            return
+            return None
         try:
             sender = sender_id_of(message)
             name = sender_name_of(message)
-            raw_line = raw_line_of(message, text, sender, name, now)
+            _self_ids, _self_name = self._self_at_view(sid, message)
+            raw_line = raw_line_of(message, text, sender, name, now,
+                                   self_ids=_self_ids, self_name=_self_name)
             # 用户 m32048：带上这条自己的 message_id 和「挡下来时窗口/待发里最后一条」
             # 的编号，页面按锚点把虚线卡插回原位，快照也照这个位置存。
             st = getattr(self.window, "_states", {}).get(sid)
-            self.window.push_skipped(
+            notice = {"notice_type": "", "notice_sub_type": "",
+                      "notice_label": "", "notice_detail": ""}
+            try:
+                ahead = raw_event if raw_event is not None else (
+                    getattr(message, "raw_message", None) or getattr(message, "raw_event", None))
+                notice = _describe_inbound_notice(ahead, message)
+            except Exception:
+                pass
+            return self.window.push_skipped(
                 sid, sender, name, text, media, now, raw_line,
                 files=file_refs_of(message), reason=reason,
                 source="入站通知" if reason == "notice" else "入站消息",
                 mid=self.window._bl_mid_of(raw_line) or str(getattr(message, "message_id", "") or ""),
                 after_mid=self.window._last_mid(st),
+                notice_type=notice.get("notice_type", ""),
+                notice_sub_type=notice.get("notice_sub_type", ""),
+                notice_label=notice.get("notice_label", ""),
+                notice_detail=notice.get("notice_detail", ""),
             )
         except Exception:
             logger.debug("[multi-decision] 记跳过消息失败（已忽略）", exc_info=True)
+            return None
 
     async def _admit_message(self, event, sid: str, st, now: float, flow) -> None:
         """Internal replay entry: already buffered, ordered, no receive accounting."""
         message = event.message
+        # 用户 m30556 图1：已经撤回的消息就算又被送来（宿主补历史 / 重放）也不再进上下文。
+        try:
+            _rmid = str(getattr(message, "message_id", "") or "").strip()
+        except Exception:
+            _rmid = ""
+        if _rmid and self.window is not None and self.window.is_recalled(sid, _rmid):
+            try:
+                event.discard(force=True)
+            except Exception:
+                pass
+            return
         if _is_subagent_return(message):
             flow.subagent_notice = event
             self._trigger(sid, _SUBAGENT_RETURN, st, immediate=True)
@@ -4750,7 +5230,8 @@ class DecisionEngine:
 
         def _log_msg(result):
             self._write_log(sid, result, msg_ts=msg_ts)
-        text = extract_text(message)
+        _self_ids, _self_name = self._self_at_view(sid, message)
+        text = extract_text(message, self_ids=_self_ids, self_name=_self_name)
         media = media_kind(message)
         # 用户 m04896 第 5 条：丢弃文件视频窗口（默认开）。
         # 纯文件 / 视频消息整条不进；带文字的文件消息只留文字，把文件占位摘掉。
@@ -4767,12 +5248,26 @@ class DecisionEngine:
             _log_msg("file_skip")
             self._note_skipped(sid, message, text, media, now)
             return
+        # 用户本轮：丢弃视频卡片（默认关）。不带文字的视频卡片链接整条不进上下文，
+        # 带文字的只留文字——跳过必须发生在 _stash_trigger / flow.ready 之前，且清掉宿主缓冲残留。
+        pre_vcard_skip = bool(getattr(event, "_mdp_video_card_skip", False))
+        skip_card = (bool(self._c("link_card_skip_context", sid))
+                     and _has_video_card(message, text))
+        if pre_vcard_skip or (skip_card and _is_pure_video_card(message, text, media)):
+            if not pre_vcard_skip:
+                await self._discard_active_input(sid, [event])
+            self._mark(sid, None, "link_card")
+            _log_msg("link_card_skip")
+            self._note_skipped(sid, message, text, "link_card", now, reason="link_card")
+            return
         if not reference and not blocked_mid:
             self._stash_trigger(sid, event)
             flow.ready.append(event)
         flow.admitting = (event, now)
         if skip_file:
             text = strip_file_placeholders(text)
+        if skip_card:
+            text = strip_video_card_segments(text)
 
         # 上下文页要「一直能看到下一轮会送给 agent 什么」，这里挂进窗口的待发列表
         pend = None
@@ -4807,9 +5302,12 @@ class DecisionEngine:
                 # 用户 m19461 第 5 条：私聊宿主不给昵称，这里换成问到的真名
                 _who = await self._dm_name_of(sid, sender, sender_name_of(message))
                 raw_line = raw_line_of(message, text, sender, _who, now,
-                                       lookup=lambda mid: _quoted_text(self.window, sid, mid))
+                                       lookup=lambda mid: _quoted_text(self.window, sid, mid),
+                                       self_ids=_self_ids, self_name=_self_name)
                 if skip_file:
                     raw_line = strip_file_placeholders(raw_line)
+                if skip_card:
+                    raw_line = strip_link_card_placeholders(raw_line)
                 if blocked_mid and (self.window._bl_mid_of(raw_line) != blocked_mid
                                     or self.window._bl_uid_of(raw_line) != sender):
                     # Plain-text adapters can omit identity. Keep that identity
@@ -4822,6 +5320,8 @@ class DecisionEngine:
                     raw_line,
                     media_refs=media_refs,
                     files=file_refs,
+                    self_ids=_self_ids,
+                    at_self_names=self_at_names_of_message(message, _self_ids, _self_name),
                 )
             except Exception:
                 logger.exception("[multi-decision] 记窗口待发消息失败（已忽略）")
@@ -4858,6 +5358,10 @@ class DecisionEngine:
         in_rest = self._in_rest_window(now, sid)
         must = self._must_reason(event, text, sid)
         direct = self._direct_reason(event, text, sid)
+        # 用户 m42670：跨会话交接通知就是宿主让 bot 在目标群开口的那一轮，不管宿主
+        # 有没有带「被 @」标记，都按必回触发，否则通知放行了也走不到回复。
+        if not must and is_cross_session_notice(message):
+            must = "mention"
         if in_rest:
             if not self._c("rest_wake_always", sid):
                 must = ""
@@ -5883,6 +6387,52 @@ class DecisionEngine:
             pass
         return [name for name in out if name]
 
+    def _self_ids(self, sid: str = "") -> list:
+        """机器人自己的账号号（QQ 号），用于识别结构化 At 指向自己。"""
+        ids = []
+        try:
+            qq = str(getattr(self.plugin, "bot_qq", "") or "").strip()
+            if qq:
+                ids.append(qq)
+        except Exception:
+            pass
+        try:
+            ident = getattr(self.plugin, "_bot_identity", None)
+            if isinstance(ident, dict):
+                qq = str(ident.get("qq") or "").strip()
+                if qq and qq not in ids:
+                    ids.append(qq)
+        except Exception:
+            pass
+        return ids
+
+    def _self_at_view(self, sid: str = "", message=None, event=None) -> tuple:
+        """机器人在这个会话里的账号号 + 显示名（修正自己 At 的显示用）。
+
+        账号号优先用插件配置 / 适配器识别到的，再补消息自带的 self_id；显示名用
+        bot_name_for（设置页昵称 > 探测到的群名片）。
+        """
+        ids = list(self._self_ids(sid))
+        msgs = [message] if message is not None else []
+        if event is not None:
+            msgs = _event_messages(event) or msgs
+        for m in msgs:
+            for one in self_ids_of_message(m):
+                if one and one not in ids:
+                    ids.append(one)
+        names = self._own_names(sid)
+        name = names[0] if names else ""
+        if not name:
+            # 设置和探测都没有名字时，用消息自带的机器人昵称兜底（仍不是引用发送者）。
+            for m in msgs:
+                try:
+                    name = str(getattr(getattr(m, "bot", None), "nickname", "") or "").strip()
+                except Exception:
+                    name = ""
+                if name:
+                    break
+        return ids, name
+
     def _must_reason(self, event, text: str, sid: str = "") -> str:
         """L0 必回：叫到就回，跳过模型判断。
 
@@ -5896,6 +6446,12 @@ class DecisionEngine:
             mentioned = bool(event.is_mentioned)
         except Exception:
             mentioned = False
+        if not mentioned:
+            try:
+                mentioned = message_mentions_self(getattr(event, "message", None),
+                                                  self._self_ids(sid))
+            except Exception:
+                mentioned = False
         if mentioned and self._c("mention_always_reply", sid):
             return "mention"
         if self._c("name_wake_always_reply", sid):
@@ -5914,6 +6470,12 @@ class DecisionEngine:
             mentioned = bool(event.is_mentioned)
         except Exception:
             mentioned = False
+        if not mentioned:
+            try:
+                mentioned = message_mentions_self(getattr(event, "message", None),
+                                                  self._self_ids(sid))
+            except Exception:
+                mentioned = False
         # v3.30（用户 m47796 第 4 条）：@ 拆成「艾特触发 / 艾特必回」两个开关。
         # 用户 m00347：「触发」这一路只算一次直达触发（主流程里 reason 记成 wake）。
         if mentioned and self._c("mention_trigger", sid):
@@ -5946,10 +6508,13 @@ class DecisionEngine:
         与记账从此走同一处，别再各算各的。
         """
         sid = st.sid
+        # 用户 m19146（2026-12-18）：私聊「回复模式」三选一（必回 / 决策 / JEV）后，
+        # 私聊页不再暴露计数 / 概率触发档；每条通过公共门槛（休息时段、静默、短语、
+        # 配额等）的消息都进触发判定——必回直接回，决策 / JEV 再交给 _decision_gate 判。
+        # 群聊的计数 / 概率 / 曲线 / 动态调整仍走下面原分支。
+        if _is_dm_sid(sid):
+            return True, "probability", 100.0
         mode = self._c("trigger_mode", sid)
-        # v3.70（用户 m21533 第 3 条）：动态调整也不对私聊开放，私聊退回概率判定。
-        if mode == "adaptive" and _is_dm_sid(sid):
-            mode = "probability"
 
         # v3.71（用户 m23596 第 5/8 条）：动态调整 = 曲线 + 自动调每段概率。
         # 按「这一段现在的概率」每条独立掷骰；这个概率由 BandTuner 按每段的平均
@@ -6408,6 +6973,9 @@ class DecisionEngine:
         for on_key, num_key, tag in self._SILENT_SKIP_RULES:
             if tag == "file_video" and skip_file_ctx:
                 continue
+            # 用户 m37349（任务 v41）：私聊去掉「艾特别人」静默过滤，群聊仍照原规则。
+            if tag == "at_other" and _is_dm_sid(sid):
+                continue
             if not self._c(on_key, sid):
                 continue
             try:
@@ -6485,7 +7053,7 @@ class DecisionEngine:
         except Exception:
             return False
         rows = [it for it in (items or []) if isinstance(it, dict)
-                and it.get("mark") not in ("reference", "blacklist")]
+                and it.get("mark") not in ("reference", "blacklist", "bot")]
         if not rows:
             return bool(items)
         rules = self._silent_skip_rules(sid)
@@ -6493,7 +7061,7 @@ class DecisionEngine:
             return False
         short_len = self._silent_short_len(sid)
         bot_names = self._silent_bot_names(sid)
-        tags_list = [pending_tags(it, short_len, bot_names) for it in rows]
+        tags_list = [pending_tags(it, short_len, bot_names, self._self_ids(sid)) for it in rows]
         kept = 0
         for idx in range(len(rows)):
             if self._silent_filtered(rules, tags_list, idx):
@@ -6516,7 +7084,7 @@ class DecisionEngine:
         except Exception:
             return False
         rows = [it for it in (items or []) if isinstance(it, dict)
-                and it.get("mark") not in ("reference", "blacklist")]
+                and it.get("mark") not in ("reference", "blacklist", "bot")]
         if not rows:
             return False
         rules = self._silent_skip_rules(sid)
@@ -6524,7 +7092,7 @@ class DecisionEngine:
             return False
         short_len = self._silent_short_len(sid)
         bot_names = self._silent_bot_names(sid)
-        tags_list = [pending_tags(it, short_len, bot_names) for it in rows]
+        tags_list = [pending_tags(it, short_len, bot_names, self._self_ids(sid)) for it in rows]
         return self._silent_filtered(rules, tags_list, len(rows) - 1)
 
     def silent_eta(self, sid: str) -> dict:
@@ -6791,8 +7359,12 @@ class DecisionEngine:
         # 用户看到的就是「@ 完一秒多才动」。抖动只服务计数 / 概率那一路「攒一会儿再决定」。
         # 用户 m13212 后：这条改成设置项「必回不等防抖」，默认开；关掉就一起等。
         must_go = str(reason or "") in ("mention", "nickname")
-        _skip_raw = self._c("jitter_skip_must_go", sid)
-        skip_must = True if _skip_raw is None else bool(_skip_raw)
+        # 用户 m37349（任务 v41）：私聊不再读该开关，必回也照常按消息防抖等待；群聊仍按开关生效。
+        if _is_dm_sid(sid):
+            skip_must = False
+        else:
+            _skip_raw = self._c("jitter_skip_must_go", sid)
+            skip_must = True if _skip_raw is None else bool(_skip_raw)
         jitter_on = bool(self._c("jitter_enabled", sid)) and not immediate and not (must_go and skip_must)
         jitter = max(0, self._c("jitter_seconds", sid)) if jitter_on else 0
         # 用户 m05427 / m05583：抖动是「固定 S 秒；这 S 秒里又攒够一次触发，就再叠 S 秒」（7 → 14 → 21 …）。
@@ -6820,7 +7392,7 @@ class DecisionEngine:
             # 不是把 jitter 硬叠成 2 倍。总等待仍以 first + jitter * rounds 封顶，避免一直有人说话时无限拖。
             st.debounce_deadline = min(now + jitter, st.debounce_first + jitter * rounds)
             st.debounce_jitter = max(0.0, st.debounce_deadline - st.debounce_first)
-        jitter_text = f"{int(jitter)}s" if jitter_on else ("必回不等" if must_go else "关")
+        jitter_text = f"{int(jitter)}s" if jitter_on else ("必回不等" if (must_go and not _is_dm_sid(sid)) else "关")
 
         task = st.debounce_task
         if task is None or task.done():
@@ -7674,6 +8246,30 @@ class DecisionEngine:
                                                  deferred=deferred_trim or bool(eid and signal), **signal)
                 except Exception:
                     logger.exception("[multi-decision] 收束裁切失败（继续释放隔离）")
+        elif flow.subagent_active and completed_reply:
+            # Bot echoes from a subagent reply must not stay in pending and arm silence
+            # when no real unconsumed user messages are waiting.
+            _pend_items = []
+            if self.window is not None:
+                try:
+                    _pend_items = self.window.pending_of(sid) or []
+                except Exception:
+                    _pend_items = []
+            _has_user_pending = any(
+                isinstance(it, dict) and it.get("mark") not in ("reference", "blacklist", "bot")
+                for it in _pend_items
+            )
+            if not _has_user_pending and not flow.ready:
+                if self.window is not None and _pend_items:
+                    try:
+                        self.window.fold_pending(sid)
+                    except Exception:
+                        logger.exception("[multi-decision] 子代理回复后折叠机器人回执失败（已忽略）")
+                if st is not None:
+                    st.counter = 0
+                    st.silent_armed_ts = 0.0
+                    st.silent_hold_ts = 0.0
+                    st.last_trigger_ts = max(float(getattr(st, "last_trigger_ts", 0.0) or 0.0), time.time())
         self._settle_trim_snapshots(sid, flow.trim_snapshots, cut)
         # 用户 m05550：重试轮摘下的待发在这里放回，顺序不丢，等它自己的轮次。
         self._release_held_pending(sid, flow)
@@ -8071,8 +8667,12 @@ class DecisionEngine:
         # v3.97（用户 m09615 图9）：快照要分两段存——② 用窗口本体（历史），③ 只留
         # 这一轮新来的那批待发。以前 ③ 直接拿整段 transcript（历史＋待发），页面上
         # 就是「本轮消息把历史又叠了一遍」。
+        _prep = getattr(self.window, "prepare_messages", None)
         try:
-            hist = self.window.snapshot(sid)
+            # v9：历史先取原样（prepare=False）——下面要跟 ③ 待发拼起来，按这一轮
+            # 实际决策请求同一套参数做编号投影；投影失败再退回旧的 snapshot(sid)。
+            hist = (self.window.snapshot(sid, prepare=False) if callable(_prep)
+                    else self.window.snapshot(sid))
         except Exception:
             logger.exception("[multi-decision] 决策取窗口历史失败（② 会空着）")
             hist = []
@@ -8081,6 +8681,78 @@ class DecisionEngine:
         except Exception:
             logger.exception("[multi-decision] 决策取待发失败（③ 会空着）")
             incoming = []
+        # v9（用户 2026-12-21「有的决策快照带标号、有的没带」）：② 历史 / ③ 本轮
+        # 之前直接用未编号的窗口出口（snapshot() 默认 dedup_identical=False，
+        # decision_incoming 也写死 False），而回复记录和这一轮实际发给决策模型的
+        # transcript 都是 dedup_identical=True 的编号口径——同一条表情在一个页面是
+        # [表情 #1]，在另一个页面只剩 [表情]。这里只给「记录展示」补一份编号投影：
+        # 把原样历史与 ③ 待发拼起来，按 decision_snapshot 同一套参数再走一遍
+        # prepare_messages(dedup_identical=True)，于是 ② 就是请求里历史那一截、
+        # ③ 接着历史的编号往后排、同图同号。窗口本体、待发与已经发出去的请求
+        # 都不动；投影失败就退回旧 snapshot(sid) 的未编号历史（旧记录也不回填）。
+        _hist_numbered = False
+        try:
+            _inc_rows = []
+            for _m in (incoming or []):
+                if isinstance(_m, dict):
+                    _inc_rows.append({"role": str(_m.get("role") or "user"),
+                                      "content": _m.get("content")})
+                else:
+                    _inc_rows.append(_m)
+            if callable(_prep) and isinstance(hist, list):
+                _hint_tools = False
+                _hint_quote = False
+                _hint_images = False
+                try:
+                    _hint_tools = bool(self.window._decision_hint_tools(sid))
+                    _hint_quote = bool(self.window._decision_hint_quote_tools(sid))
+                    _hint_images = bool(self.window._decision_hint_images_tools(sid))
+                except Exception:
+                    pass
+                _all = _prep(sid, list(hist) + _inc_rows,
+                             hint_tools=_hint_tools, hint_quote=_hint_quote,
+                             dedup_identical=True, burst_ids=ids_of(_inc_rows),
+                             hint_images=_hint_images)
+                if (isinstance(_all, list)
+                        and len(_all) == len(hist) + len(_inc_rows)):
+                    _num_hist = list(_all[:len(hist)])
+                    _tail = list(_all[len(hist):])
+                    _num_inc = []
+                    for _i, _m in enumerate(incoming or []):
+                        _row = _tail[_i]
+                        _body = (_row.get("content") if isinstance(_row, dict)
+                                 else getattr(_row, "content", None))
+                        if isinstance(_m, dict) and _body is not None:
+                            _num_inc.append(dict(_m, content=_body))
+                        else:
+                            _num_inc.append(_m)
+                    hist = _num_hist
+                    incoming = _num_inc
+                    _hist_numbered = True
+        except Exception:
+            logger.exception("[multi-decision] 决策记录编号投影失败（照旧记未编号的两份）")
+        if not _hist_numbered:
+            try:
+                hist = self.window.snapshot(sid)
+            except Exception:
+                logger.exception("[multi-decision] 决策取窗口历史失败（② 会空着）")
+        # 连发图片合并（2026-12-19，任务 m47425）：记录 ②③ 跟这一轮实际发给模型的请求
+        # 走同一套合并，页面上历史/本轮的条数才对得上（只动记录行，窗口本体与实时窗
+        # 仍是真实的两条）。跟着「连发图片」开关走，关掉就保持原样。
+        window_raw = None
+        try:
+            if self.window is not None and self.window.burst_merge_enabled(sid):
+                from ..window.burst_images import merge_image_bursts as _merge_bursts
+                from ..state.request_log import _to_dict as _row_dict
+                _before_hist, _before_inc = list(hist or []), list(incoming or [])
+                if hist:
+                    hist = _merge_bursts([_row_dict(m) for m in hist])[0]
+                if incoming:
+                    incoming = _merge_bursts([_row_dict(m) for m in incoming])[0]
+                window_raw = {"messages": _before_hist, "incoming": _before_inc}
+        except Exception:
+            logger.exception("[multi-decision] 决策记录连发合并失败（照旧逐条记）")
+            window_raw = None
         flow = self._input_flows.get(sid)
         epoch = flow.epoch if flow is not None and flow.phase == "active" else None
         started = time.time()
@@ -8117,13 +8789,15 @@ class DecisionEngine:
             }
             flow.pending_decision = pending_decision
         try:
-            if mode == "jev":
-                # 转交用的普通决策配置由上面预先取好；allow_transfer 只在「不确定 + 设置里选
-                # 交给决策模型」时才真的会用到，其余分支根本不调它。
-                got = await phase.decide(
-                    sid, msgs, opt, normal_opt=normal_opt, images=dec_imgs, allow_transfer=True)
-            else:
-                got = await phase.decide(sid, msgs, opt, images=dec_imgs, raw_sid=raw_sid)
+            with decision_tool_calls() as calls:
+                if pending_decision is not None:
+                    pending_decision["tool_definition_calls"] = calls
+                if mode == "jev":
+                    # Include the optional handoff in the same ordered call history.
+                    got = await phase.decide(
+                        sid, msgs, opt, normal_opt=normal_opt, images=dec_imgs, allow_transfer=True)
+                else:
+                    got = await phase.decide(sid, msgs, opt, images=dec_imgs, raw_sid=raw_sid)
         finally:
             # 旧协程即使无视取消，也不能清掉下一轮正在用的记录。
             if pending_decision is not None and flow.pending_decision is pending_decision:
@@ -8157,6 +8831,8 @@ class DecisionEngine:
             "elapsed": float(got.get("elapsed") or 0.0),
             "request_elapsed": got.get("request_elapsed", got.get("elapsed")),
             "tools_used": list(got.get("tools_used") or []),
+            # Forward per-step decision trace data from the decision phase.
+            "steps": list(got.get("steps") or []),
             "system_parts": list(got.get("system_parts") or []),
             "transcript": str(got.get("transcript") or ""),
             "chat_comparison": dict(got.get("chat_comparison") or {}),
@@ -8204,6 +8880,9 @@ class DecisionEngine:
             "trim_requested": got.get("trim_requested") is True,
             "trim_signal": got.get("trim_signal") if got.get("trim_requested") is True else None,
         }
+        # 连发合并前的真实行：窗口统计仍按它数（窗口本体没合并，柱子不能跟着掉）
+        if window_raw:
+            rec["window_raw"] = window_raw
         # JEV owns its probability output, not the delegated decision JSON. Prefer
         # the phase classification (before truncation) and the accepted sticker vote.
         if not rec["trim_requested"]:
@@ -8274,7 +8953,8 @@ class DecisionEngine:
                 _timing = decision_timing_fields(rec)
                 if _timing:
                     rec["decision_timing"] = _timing
-                saved = self.request_log.write_decision_snapshot(sid, rec)
+                # Complete schemas belong to the request detail, not the window or trace.
+                saved = self.request_log.write_decision_snapshot(sid, {**rec, "tool_definition_calls": calls})
                 if saved and rec["trim_status"] == "pending":
                     trim_snapshots.append(("decision", decision_id, saved))
             except Exception:
@@ -8676,10 +9356,19 @@ class DecisionEngine:
             try:
                 sender = sender_id_of(message)
                 name = self._dm_name_cached(sid, sender, sender_name_of(message))
-                text = extract_text(message)
-                self.window.push_pending(sid, sender, name, text, media_kind(message), arrived,
-                    raw_line_of(message, text, sender, name, arrived),
-                    files=file_refs_of(message))
+                _self_ids, _self_name = self._self_at_view(sid, message)
+                text = extract_text(message, self_ids=_self_ids, self_name=_self_name)
+                media = media_kind(message)
+                if (getattr(event, "_mdp_video_card_skip", False)
+                        or (bool(self._c("link_card_skip_context", sid))
+                            and _is_pure_video_card(message, text, media))):
+                    continue
+                self.window.push_pending(sid, sender, name, text, media, arrived,
+                    raw_line_of(message, text, sender, name, arrived,
+                                self_ids=_self_ids, self_name=_self_name),
+                    files=file_refs_of(message),
+                    self_ids=_self_ids,
+                    at_self_names=self_at_names_of_message(message, _self_ids, _self_name))
                 self.window.fold_pending(sid)
             except Exception:
                 logger.exception("[multi-decision] 关闭时保存隔离输入失败")

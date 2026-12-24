@@ -134,7 +134,8 @@ def _line_of(msg) -> str:
 #: 「[图片]」四个字，卡片上就只剩占位。这里在补内容的时候顺手把图也存进插件缓存，
 #: 前端按占位顺序认领（web 的 forwardHtml 早就会分图，只差一份 media）。
 _PLUGIN_ID = "kira-ai-plugin-multi-decision"
-_IMG_MAX = 8 * 1024 * 1024
+# Allow high-res original images inside forwards; model requests still compress >1 MiB / >6 MP.
+_IMG_MAX = 32 * 1024 * 1024
 _MID_MEDIA: dict = {}
 _MID_MEDIA_ORDER: list = []
 _MID_MEDIA_MAX = 64
@@ -392,17 +393,43 @@ def media_db_stats(sid: str = "") -> dict:
             "imgs": imgs, "img_bytes": img_bytes, "sids": by_sid}
 
 
-def media_db_clear(cutoff=None) -> int:
+def media_db_clear(cutoff=None, sid: str = "") -> int:
     """清转发缓存（图片和正文一起），返回删掉的条数（用户 m21482 / m10466）。
 
     cutoff 为 None 清全部；给了 cutoff 就只删写入时间早于它的条目。
     没有时间戳的条目在按天清理时保留，不拿「不知道」当「太旧」。
+    sid 非空时只清这个会话的条目：归属判断跟 media_db_stats 同一套
+    （raw_sid，老数据先按原图凭证反查；已知归属只有这一个会话时，
+    仍无归属的旧条目也算它的），其他会话的条目一条不动。
     """
     records = _forward_cache_read()
     if not records:
         return 0
+    target = _norm_sid(str(sid or "").strip())
+    owners = {}
+    only = ""
+    if target:
+        legacy = _legacy_media_owners()
+        for key, rec in records.items():
+            mid = str((rec or {}).get("outer_mid") or "")
+            owner = _norm_sid(str((rec or {}).get("raw_sid") or ""))
+            if not owner:
+                owner = legacy.get(mid) or ""
+                if not owner:
+                    for item in ((rec or {}).get("media") or []):
+                        if isinstance(item, dict):
+                            owner = legacy.get(str(item.get("path") or "").strip()) or ""
+                            if owner:
+                                break
+            owners[key] = owner
+        known = {owner for owner in owners.values() if owner}
+        only = next(iter(known)) if len(known) == 1 else ""
     gone = {}
     for key in list(records.keys()):
+        if target:
+            owner = owners.get(key) or ""
+            if not (owner == target or (not owner and only == target)):
+                continue
         if cutoff is not None:
             ts = (records.get(key) or {}).get("saved_at")
             if not isinstance(ts, (int, float)):
@@ -576,7 +603,10 @@ def _save_local_image(u: str, folder) -> dict:
             logger.info("[multi-decision] 转发配图本地路径读不到，跳过 %s", raw[:80])
             return {}
         size = src.stat().st_size
-        if size <= 0 or size > _IMG_MAX:
+        if size <= 0:
+            return {}
+        if size > _IMG_MAX:
+            logger.info("[multi-decision] 转发配图本地文件过大（%.1f MB），跳过 %s", size / (1024 * 1024), raw[:80])
             return {}
         blob = src.read_bytes()
     except Exception as exc:
@@ -626,7 +656,10 @@ def _save_image(url: str) -> dict:
         with _ur.urlopen(req, timeout=6) as resp:
             blob = resp.read(_IMG_MAX + 1)
             ctype = str(resp.headers.get("Content-Type") or "").lower()
-        if not blob or len(blob) > _IMG_MAX:
+        if not blob:
+            return {}
+        if len(blob) > _IMG_MAX:
+            logger.info("[multi-decision] 转发配图过大（> %.0f MB），跳过 %s", _IMG_MAX / (1024 * 1024), u[:80])
             return {}
         ext = _sniff_image_ext(blob)
         if not ext:
@@ -1532,7 +1565,8 @@ def _display_proof_from_raw(raw_sid, mid, res_id, raw_nodes, refs):
                 if not isinstance(url, str) or not url.startswith(("http://", "https://")):
                     return None
                 count += 1
-            elif kind not in ("text", "at", "face", "mface", "marketface", "video"):
+            elif kind not in ("text", "at", "face", "mface", "marketface", "video", "json", "xml"):
+                # json and xml render as [卡片] with zero direct image slots.
                 # Known video renders [视频] with zero image slots; never traverse its data/cover.
                 # Reply/nested/unknown media cannot prove direct image ownership.
                 return None

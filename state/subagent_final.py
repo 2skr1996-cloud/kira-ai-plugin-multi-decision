@@ -8,6 +8,23 @@ from pathlib import Path
 
 from . import compat
 
+#: 用户本轮（图2）：子代理末轮禁用工具时，同步在本次请求的 messages 末尾临时追加一条
+#: 收尾提醒（不写回历史），避免模型在无工具 schema 下仍尝试输出 DSML 等工具调用文本。
+_SUBAGENT_FINAL_HINT = (
+    "<system_reminder>"
+    "这是本轮最后一次模型调用，工具已禁用，不能再调用任何工具（也不要输出工具调用标记）。"
+    "请直接基于前面已收集到的信息给出最终结论与来源；未查到的部分请如实说明。"
+    "</system_reminder>"
+)
+
+
+def _make_hint_message():
+    try:
+        from core.agent.message import OpenAIMessage
+        return OpenAIMessage(role="user", content=_SUBAGENT_FINAL_HINT)
+    except Exception:
+        return {"role": "user", "content": _SUBAGENT_FINAL_HINT}
+
 
 class FinalPresets:
     """Independent of prompt layout, page exclusions and the native preset store."""
@@ -55,6 +72,7 @@ def _guard_turn(executor, state, limit):
     hooks = executor.hooks
     request_hook = hooks.on_llm_request
     execute = executor._execute_tools
+    injected = []  # [(messages_list, hint_msg), ...] 退出时按对象身份摘掉
 
     @wraps(request_hook)
     async def request(ctx, request):
@@ -67,6 +85,11 @@ def _guard_turn(executor, state, limit):
             request.tool_choice = "none"
             if hasattr(request, "tool_funcs"):
                 request.tool_funcs = None
+            messages = getattr(request, "messages", None)
+            if isinstance(messages, list) and not any(m is h for _, h in injected for m in messages):
+                hint_msg = _make_hint_message()
+                messages.append(hint_msg)
+                injected.append((messages, hint_msg))
         return result
 
     @wraps(execute)
@@ -86,6 +109,10 @@ def _guard_turn(executor, state, limit):
             yield
         finally:
             restore_request()
+            for messages, hint_msg in injected:
+                for idx in range(len(messages) - 1, -1, -1):
+                    if messages[idx] is hint_msg:
+                        messages.pop(idx)
     finally:
         restore_execute()
 

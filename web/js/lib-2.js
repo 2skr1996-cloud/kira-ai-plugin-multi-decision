@@ -586,6 +586,12 @@
     // 本轮图2/图3：文字和图片同条时，美化字数里的「〔图 #3〕」「〔同图 #3〕」
     // 是系统补的图片引用标记，不是用户写的字；显示文字仍保留它们。
     s = s.replace(/〔同?图\s*#\d+〕/g, "").replace(/\[(?:同表情|表情) #\d+\]/g, "");
+    // Model-only operation hints are never part of the visible text either (inlined for standalone visLen tests).
+    s = s.replace(/（这条转发还有 \d+ 张图没发(?:，需要看就调用 view_forward)?）/g, "")
+         .replace(/（这组连发图片还有 \d+ 张没发(?:，需要看就调用 view_images)?）/g, "")
+         .replace(/（另有 \d+ 张动图按设置没有发给模型）/g, "")
+         .replace(/（引用的那条已经不在窗口里(?:，需要看就调用 view_quote)?）/g, "")
+         .replace(/（引用的那条是转发(?:，需要看就调用 view_forward)?）/g, "");
     // 引用与框架元数据可以嵌套，不用扁平正则误算引用正文。
     var out = "";
     for(var i = 0; i < s.length; i++){
@@ -650,6 +656,32 @@
       .replace(/（这张是动图，按设置没有发给模型）/g, "")
       .replace(/（另有 \d+ 张动图按设置没有发给模型）/g, "")
       .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, "");
+  }
+  // Strip model-only operation hints in beautified mode (kept intact in raw/compare modes).
+  function stripModelHints(t){
+    return String(t == null ? "" : t)
+      .replace(/（这条转发还有 \d+ 张图没发(?:，需要看就调用 view_forward)?）/g, "")
+      .replace(/（这组连发图片还有 \d+ 张没发(?:，需要看就调用 view_images)?）/g, "")
+      .replace(/（另有 \d+ 张动图按设置没有发给模型）/g, "")
+      .replace(/（引用的那条已经不在窗口里(?:，需要看就调用 view_quote)?）/g, "")
+      .replace(/（引用的那条是转发(?:，需要看就调用 view_forward)?）/g, "")
+      .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, "");
+  }
+  // Strip internal image/sticker index labels in beautified mode so merged or unowned rows stay clean.
+  function stripImgLabels(t){
+    return String(t == null ? "" : t)
+      .replace(/〔(?:同)?图\s*#\d+〕/g, "")
+      .replace(/\[(?:同)?表情 #\d+\]/g, "")
+      .replace(/〔图片(?:超出上限，本轮未附图|本轮未附上)〕/g, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, "");
+  }
+  // 引用卡已经画出缩略图时，编号只是模型侧索引，不该再漏在原话下面。
+  // 只清编号标签，不动「图片本轮未附上」这类真正的缺图说明。
+  function stripShownMediaLabels(t){
+    return String(t == null ? "" : t)
+      .replace(/[〔\[]\s*(?:同)?(?:图|表情)\s*#\d+\s*[〕\]]/g, " ")
+      .replace(/[ \t]{2,}/g, " ");
   }
   function mediaOnlyBody(t){
     return /^(?:\s*\[(?:Image attached|Sticker(?::[^\]\r\n]*)?|image|图片|表情|语音|视频|文件)\]\s*)+$/i.test(String(t || ""));
@@ -1152,6 +1184,8 @@
     var idx = {};
     function take(m, isPend){
       if(!m) return;
+      // 连发合并行只是多条的展示投影，不是一条真实原消息；不能把整行当成员原话/原图。
+      if(Array.isArray(m.burst_members) && m.burst_members.length > 1) return;
       var role = String(m.role || (isPend ? "user" : "assistant")).toLowerCase();
       var src = displayTextOf(m);
       if(role !== "user"){
@@ -1242,8 +1276,12 @@
     if(qown && qown.length) body = stripDeriveNote(body);
     var qm = qIsFwd ? "" : thumbsHtml(qsrc);
     // known [] 是确定无图；图文并存时不因没有 Image 占位而清掉图或文字。
-    if(qm || (d.known && !qsrc.length)) body = tidyBody(body)
-      .replace(/\[(?:Image attached|Image(?:\s*\d+)?|图片|表情|image)\]/gi, " ").replace(/^[\s\u00a0]+|[\s\u00a0]+$/g, "");
+    if(qm || (d.known && !qsrc.length)){
+      body = tidyBody(body);
+      if(qm) body = stripShownMediaLabels(body);
+      body = body.replace(/\[(?:Image attached|Image(?:\s*\d+)?|图片|表情|image)\]/gi, " ")
+        .replace(/^[\s\u00a0]+|[\s\u00a0]+$/g, "");
+    }
     var mark = (!d.known && id && !qsrc.length) ? " data-qpic='" + esc(id) + "'" : "";
     var qh = "<span class='qwho'>" + (who ? whoHtml : "引用") +
       (when ? "<span class='dim'> · " + esc(when) + "</span>" : "") + "</span>";
@@ -1365,16 +1403,42 @@
   // 一条转发条目里有几个媒体占位：可能是「[图片]」「[图片] ×3」，贴纸被洗成「[表情]」。
   // 图片槽位先按顺序认领（跟 QQ 的图文顺序一致），剩下的图再补给 [表情] 条目；
   // 语音 / 视频 / 文件没有对应的图，不参与认领。
-  var FWD_PIC_N = /\[图片\](?:\s*×\s*(\d+))?/g;
-  var FWD_EMO_N = /\[表情\](?:\s*×\s*(\d+))?/g;
+  // 后端正文里的图片占位一共就这 4 种写法：「〔图 #N〕」「〔同图 #N〕」「〔图片本轮未附上〕」
+  // 「〔图片超出上限，本轮未附图〕」，加上我们自己的 [图片]。以前这套槽位正则在这里散落 5 份、
+  // 互不一致，抄漏了后两种「本轮没附图」的括号占位：条目里的槽位总数就跟媒体池对不上
+  // （3 !== 4），整张槽位表被弃用，最后那条既画成「🖼」、又多出来的图掉进「其他图片」。
+  // 现在只在下面写这一份源码，5 处全部复用它（别再手抄第 2 份）。
+  var FWD_PIC_NOTE_SRC = "〔图片(?:超出上限，本轮未附图|本轮未附上)〕";
+  var FWD_PIC_TOKEN_SRC = "(?:\\[图片\\]|〔(?:同)?图 #\\d+〕|" + FWD_PIC_NOTE_SRC + ")";
+  var FWD_EMO_TOKEN_SRC = "(?:\\[表情\\]|\\[(?:同)?表情 #\\d+\\])";
+  var FWD_PIC_N = new RegExp(FWD_PIC_TOKEN_SRC + "(?:\\s*×\\s*(\\d+))?", "g");
+  var FWD_EMO_N = new RegExp(FWD_EMO_TOKEN_SRC + "(?:\\s*×\\s*(\\d+))?", "g");
+  // 数宿主槽位用：未洗过的英文标记 + 中文占位（图片/表情/语音/视频）各算一个媒体槽。
+  var FWD_HOST_EN_RE = /\[(?:image|sticker|kira_image_ref)(?:\s+attached|:[^\]\r\n]*)?\]/gi;
+  var FWD_HOST_SLOT_RE = new RegExp("(?:" + FWD_PIC_TOKEN_SRC + "|" + FWD_EMO_TOKEN_SRC +
+    "|\\[(?:语音|视频)\\])(?:\\s*×\\s*(\\d+))?", "g");
   function fwdCount(re, text){
     var n = 0, m;
     re.lastIndex = 0;
     while((m = re.exec(String(text || "")))) n += (m[1] ? (parseInt(m[1], 10) || 1) : 1);
     return n;
   }
-  function fwdPicN(text){ return fwdCount(FWD_PIC_N, text); }
-  function fwdEmoN(text){ return fwdCount(FWD_EMO_N, text); }
+  // A numbered image/sticker label paired with a placeholder is one slot, not two.
+  // 宿主写的「〔图片本轮未附上〕」「〔图片超出上限，本轮未附图〕」也是同一个槽位的记号，
+  // 跟旁边的 [图片] / [image…] / [kira_image_ref] 成对出现时同样只算一个槽位。
+  var FWD_HOST_PIC_SRC = "\\[(?:图片|(?:image|kira_image_ref)(?:\\s+attached|:[^\\]\\r\\n]*)?)\\]";
+  var FWD_LABEL_SRC = "(?:〔(?:同)?图 #\\d+〕|" + FWD_PIC_NOTE_SRC + ")";
+  var FWD_DEDUP_A = new RegExp(FWD_LABEL_SRC + "(?=\\s*" + FWD_HOST_PIC_SRC + ")", "gi");
+  var FWD_DEDUP_B = new RegExp("(" + FWD_HOST_PIC_SRC + ")\\s*" + FWD_LABEL_SRC, "gi");
+  function dedupFwdLabels(s){
+    return String(s || "")
+      .replace(FWD_DEDUP_A, "")
+      .replace(FWD_DEDUP_B, "$1")
+      .replace(/\[(?:同)?表情 #\d+\](?=\s*(?:\[表情\]|\[图片\]|\[(?:sticker|image|kira_image_ref)(?:\s+attached|:[^\]\r\n]*)?\]))/gi, "")
+      .replace(/(\[表情\]|\[(?:sticker)(?:\s+attached|:[^\]\r\n]*)?\])\s*\[(?:同)?表情 #\d+\]/gi, "$1");
+  }
+  function fwdPicN(text){ return fwdCount(FWD_PIC_N, dedupFwdLabels(text)); }
+  function fwdEmoN(text){ return fwdCount(FWD_EMO_N, dedupFwdLabels(text)); }
   // 嵌套转发：后端把子转发压成一行「[合并转发 4 条：昵称: 摘要 / …]」；
   // 框架历史里被剔掉的嵌套条目只剩空正文。两种都画成小卡，不当成图片。
   var FWD_SUB_RE = /^\[合并转发(?:\s*(\d+)\s*条)?(?:\s*[：:]\s*([\s\S]*?))?\]$/;
@@ -1439,9 +1503,9 @@
         // 会让槽位总数对不上媒体池，整张表被弃用，贴纸的图就落到后面的图片条目上。
         // 还有一层：正文进到这里之前已经过 tidyBody，[Image attached] / [Sticker attached]
         // 早被洗成 [图片] / [表情] 了，只认英文标记的话总数恒为 0，槽位表永远用不上。
-        var s = String(raw || ""), n = 0;
-        s.replace(/\[(?:image|sticker)(?:\s+attached|:[^\]\r\n]*)?\]/gi, function(){ n++; return ""; })
-         .replace(/\[(?:图片|表情|语音|视频)\](?:\s*×\s*(\d+))?/g, function(_m, k){ n += (k ? (parseInt(k, 10) || 1) : 1); return ""; });
+        var s = dedupFwdLabels(raw), n = 0;
+        s.replace(FWD_HOST_EN_RE, function(){ n++; return ""; })
+         .replace(FWD_HOST_SLOT_RE, function(_m, k){ n += (k ? (parseInt(k, 10) || 1) : 1); return ""; });
         return n;
       });
       var hostTotal = hostSlots.reduce(function(a, b){ return a + b; }, 0);
@@ -1461,6 +1525,7 @@
       // 用户第 2 条：转发条目里的 [Image attached] 以前原样露英文标记，
       // 现在跟正文一样洗成 [图片]，连续多张压成「[图片] ×8」免得一行糊满
       tx = tidyBody(tx);
+      tx = dedupFwdLabels(tx);
       // 转发条目里带的 [Reply 672919715] / [Reply ID: …] 是框架的内部引用标记，
       // 卡片里既画不出引用块，留着就是一串数字噪声（m24522 ④ 一类）。
       tx = tx.replace(/\[Reply(?:\s+ID)?[:：]?\s*\d+[^\]]*\]/g, "").replace(/\s{2,}/g, " ").trim();
@@ -1551,8 +1616,14 @@
       return { pic: r.slotN >= 0 ? (r.slotN | 0) : fwdPicN(t) * n, emo: fwdEmoN(t) * n };
     }
     function stripFwdKind(t, kind){
-      return String(t || "").replace(new RegExp("\\[" + kind + "\\](?:\\s*×\\s*\\d+)?", "g"), "")
-        .replace(/[ \t]{2,}/g, " ").trim();
+      var s = String(t || "").replace(new RegExp("\\[" + kind + "\\](?:\\s*×\\s*\\d+)?", "g"), "");
+      // 跟认领/计数同一份槽位源码：〔图 #N〕〔同图 #N〕〔图片本轮未附上〕〔图片超出上限，本轮未附图〕
+      if(kind === "图片"){
+        s = s.replace(new RegExp(FWD_PIC_TOKEN_SRC + "(?:\\s*×\\s*\\d+)?", "g"), "");
+      } else if(kind === "表情"){
+        s = s.replace(new RegExp(FWD_EMO_TOKEN_SRC + "(?:\\s*×\\s*\\d+)?", "g"), "");
+      }
+      return s.replace(/[ \t]{2,}/g, " ").trim();
     }
     // 2026-11-01（用户 m06138 图1）：条目已经有真图时，预览行不再把同一个 [图片]
     // 画成小方块；只有还有图没认领到（被清理/没下发）才保留占位 chip。
@@ -1577,9 +1648,17 @@
       if(video !== null) return video;
       var ico = { "图片": "🖼", "表情": "🙂", "语音": "🎙" };
       // 用户 m27528 图1：转发条目的表情也要转，跟正文同一套（以前这里只 esc）
-      return emojiFaces(esc(t)).replace(/\[(图片|表情|语音)\](?:\s*×\s*(\d+))?/g, function(all, k, n){
-        return "<span class='fw-pic'>" + (ico[k] || k) + (n ? "×" + n : "") + "</span>";
-      });
+      // Also collapse internal image/sticker label tokens so they never leak in beautified forward cards.
+      return emojiFaces(esc(t))
+        .replace(new RegExp(FWD_PIC_TOKEN_SRC + "(?:\\s*×\\s*(\\d+))?", "g"), function(all, n){
+          return "<span class='fw-pic'>🖼" + (n ? "×" + n : "") + "</span>";
+        })
+        .replace(new RegExp(FWD_EMO_TOKEN_SRC + "(?:\\s*×\\s*(\\d+))?", "g"), function(all, n){
+          return "<span class='fw-pic'>🙂" + (n ? "×" + n : "") + "</span>";
+        })
+        .replace(/\[(语音)\](?:\s*×\s*(\d+))?/g, function(all, k, n){
+          return "<span class='fw-pic'>" + (ico[k] || k) + (n ? "×" + n : "") + "</span>";
+        });
     }
     // 用户 m28299 图1：合并行里的视频卡要按条数重复。以前弹层只画一张卡再补「×N」，
     // 那是图片占位的写法，3 条视频看着像 1 条；缩略图分支（用户 m07484）也走这里。
@@ -1599,9 +1678,11 @@
       // 那串字和旁边的图重复，还让人以为只发了 3 张。条目里除图片以外的文字照留，
       // 还差几张在缩略图后面补一句「还有 N 张」。
       var _mini = fwdMini(got);
-      // 用户 m07645 第 1 条：超出预览上限的那几张也要算进「还有 N 张」，
+      // 用户 m07645 第 1 条：超出预览上限的那几张也要有说明，
       // 否则 5 张图只画 5 张里的前几张、后面一句说明都没有。
-      var _left = Math.max(0, _need - Math.min(_shown, _need)) + Math.max(0, _shown - FWD_MINI_MAX);
+      // 两件事分开算：_miss 是还没到手/未附图的张数，_over 是超出缩略图预览上限被收起的张数。
+      var _miss = Math.max(0, _need - Math.min(_shown, _need));
+      var _over = Math.max(0, _shown - FWD_MINI_MAX);
       var _zh = /^(?:\[视频\]\s*)+$/.test(String(r.text || "").trim());
       var body, tail = "";
       if(r.card){
@@ -1611,7 +1692,8 @@
       } else if(_mini){
         var _rest = stripFwdKind(pre, "图片");
         body = _rest ? fwdPicChip(_rest, true, _zh) : "";
-        tail = _left > 0 ? "<span class='fw-sent'>还有 " + _left + " 张</span>" : "";
+        tail = (_miss > 0 ? "<span class='fw-sent'>仍有 " + _miss + " 张未附图</span>" : "") +
+               (_over > 0 ? "<span class='fw-sent'>另 " + _over + " 张已收起，点开查看</span>" : "");
       } else {
         body = fwdPicChip(pre, true, _zh) + (r.n > 1 && pre ? " ×" + r.n : "");
       }
@@ -1642,7 +1724,7 @@
           txt = _restF ? fwdRestHtml(_restF, r.n) : "";
         }
         body = (txt ? "<div class='fp-tx'>" + txt + (_thumbs ? "" : (_leftF > 0 && _shownF > 0 ? "<span class='fw-sent'>（已发 " + _shownF + "）</span>" : "")) + "</div>" : "") + _thumbs +
-               (_thumbs && _leftF > 0 ? "<span class='fw-sent'>还有 " + _leftF + " 张</span>" : "");
+               (_thumbs && _leftF > 0 ? "<span class='fw-sent'>仍有 " + _leftF + " 张未附图</span>" : "");
       }
       return "<div class='fp-it'><div class='fp-meta'><span class='fw-w'>" + esc(r.who || "某人") + "</span>" +
              (r.when ? "<span class='fw-t'>" + esc(r.when) + "</span>" : "") + "</div>" + body + "</div>";

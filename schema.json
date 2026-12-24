@@ -1,1 +1,10 @@
-{}
+{
+  "webui_notice": {
+    "type": "info",
+    "name": "请使用webui设置",
+    "level": "info",
+    "locales": {
+      "en": {"name": "Please use the WebUI to configure this plugin."}
+    }
+  }
+}

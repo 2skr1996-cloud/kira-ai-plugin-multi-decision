@@ -19,6 +19,7 @@ from .format_plugins import (PLUGIN_SUFFIX, ROOT_TAG_HEAD, decision_sticker_read
 from .plugin_seg_cards import PluginSegCards
 from .plugin_segs import PluginSegs
 from .sids import bot_name, normalize_sid
+from .tracer import tool_definition_usage_from_tools, _tool_definition_tokens_est
 from .summary_module import summary_task_kind
 from .subagent_reply_modules import PRESET_LIST_MODULE, RETIRED_SYSTEM_MODULES, excluded_preset_ids
 
@@ -39,7 +40,7 @@ KINDS = {"decision", "reply", "jev"}
 # custom = 引用「自定义模板库」里的一条；realtime_marker / dynamic_marker 只标位置、不注入 system。
 # JEV 页的判断规则跟决策页一样是「自写文本」块，正文就在布局里，不另设引用型。
 TYPES = {"text", "custom", "identity", "framework", "decision_prompt",
-         "decision_format", "persona", "tools", "realtime_marker", "dynamic_marker",
+         "decision_format", "persona", "tools", "tools_advice", "realtime_marker", "dynamic_marker",
          "dynamic", "system_dynamic", "system_memory", "system_time",
          # 用户 m21698：默认记忆插件追加的两段也进布局，跟别的段一样能看见、能挪。
          # 用户 m02800：提示词模块注册口——黑话 / 样式学习 / 模拟日程这类功能注册一个模块，
@@ -64,7 +65,7 @@ NATIVE_TOOL_NAMES = ("spawn_agent", "list_agents", "send_message",
 # 文件、实时窗口只是位置说明，都不是能往正文里抄的变量。
 PLACEHOLDER_SPECS = (
     ("identity", "你的身份", ("accounts",), "平台、账号、群 / 私聊信息"),
-    ("tools", "工具说明", ("tools_note",), "勾选注入的工具清单"),
+    ("tools", "工具说明", ("tools_note",), "工具调用规则和本轮所需的特殊说明"),
     ("memory", "记忆段", (), "记忆插件这一轮注入的内容"),
     ("time", "时间段", (), "当前时间与时段"),
     ("bot", "bot 昵称", ("name", "self"), "这个会话里 bot 自己的昵称"),
@@ -82,7 +83,7 @@ LABELS = {"role": "角色设定", "persona": "角色扮演", "chat_rules": "注�
 TYPE_LABELS = {"text": "自写文本", "custom": "自定义模板",
                "decision_prompt": "决策提示词", "decision_format": "输出规则",
                "identity": "你的身份", "persona": "角色扮演",
-               "tools": "工具说明", "realtime_marker": "实时窗口",
+               "tools": "工具调用", "tools_advice": "工具说明", "realtime_marker": "实时窗口",
                "dynamic_marker": "动态尾段", "dynamic": "动态段",
                "system_dynamic": "系统动态段", "system_memory": "记忆段",
                "system_time": "时间段",
@@ -270,6 +271,11 @@ _RE_CALL_TOKEN = re.compile(r"\s*\{\{\s*max_tool_calls_per_turn\s*\}\}\s*")
 # 只认插件自己写死的那两句，不去扫工具描述正文，免得把别人工具里恰好的「最多 N 个」也换掉。
 _RE_TOOL_CALLS_LIMIT = re.compile(r"(同时调多个，最多)\s*\d+\s*(个)")
 _RE_TOOL_LOOP_LIMIT = re.compile(r"(工具最多执行)\s*\d+\s*(轮)")
+# Only the old generated header and its rows, never arbitrary bullets or user modules.
+_LEGACY_TOOL_LIST = re.compile(
+    r"^(?:下面是你可以使用的工具。)?需要用到工具才能办的事[^\n]*\n"
+    r"调工具时 name 原样写下面的工具名，[^\n]*\n工具结果会贴回给你，[^\n]*\n"
+    r"如果到最后一轮仍没有合适的结果，就直接回复告知。\n- [^\n]*(?:\n─{20}\n- [^\n]*)*")
 
 
 def _space_agent_limit_placeholders(text):
@@ -296,12 +302,11 @@ def _agent_limit_display(text):
 def _tool_limit_display(text):
     """用户 m5472：工具说明块在设置页显示占位符，真实请求仍填插件当前数字。
 
-    只改抬头那几行（第一条工具清单「- 」之前），工具描述正文一个字符都不碰——
-    别人工具的说明里恰好写着「最多 3 个」也照原样留着。
+    Only format the rules, not appended advice or older tool rows.
     """
     body = str(text or "")
-    cut = body.find("\n- ")
-    head, rest = (body, "") if cut < 0 else (body[:cut], body[cut:])
+    cut = re.search(r"\n(?:\n|- )", body)
+    head, rest = (body[:cut.start()], body[cut.start():]) if cut else (body, "")
     head = _RE_TOOL_LOOP_LIMIT.sub(
         lambda m: "%s {{ max_tool_loop }} %s" % (m.group(1), m.group(2)), head)
     head = _RE_TOOL_CALLS_LIMIT.sub(
@@ -753,6 +758,9 @@ def normalize_layout(raw, kind):
         # 用户 m06706：JEV 页没有框架原段、不发原生工具、也不吐文本，这几类块一律不收。
         if kind == "jev" and typ in ("framework", "tools", "decision_prompt", "decision_format"):
             raise ValueError("模块不适用于这一类提示词")
+        # v17：决策页与回复页都可带只读工具说明；JEV 没有工具，仍拒绝。
+        if typ == "tools_advice" and kind not in ("reply", "decision"):
+            raise ValueError("模块不适用于这一类提示词")
         if typ == "decision_format" and kind == "decision":
             # 用户 m04343 第 4 条：输出规则不再是「只读引用」，而是决策插件自带的一份默认模板
             # 正文——旧文档读进来直接换成文本块，正文没存过就补上默认那份。
@@ -846,6 +854,31 @@ def normalize_layout(raw, kind):
             if excluded:
                 row["excluded_presets"] = excluded
         clean.append(row)
+    # R54（G2）：把旧稿拆开的 tools / tools_advice 合并回单个 tools 卡。
+    # 新稿不再生成 tools_advice；这里只读旧稿并迁移，保证历史 JSON 永远能读：
+    #   * 同时有 tools 与 tools_advice：保留 tools，移除 tools_advice，enabled 取或；
+    #   * 只有 tools_advice：就地转成 tools（保留位置与 enabled）。
+    # 读 / 存走同一条归一化，因此新保存稿永远不会再出现 tools_advice。
+    if kind in ("reply", "decision"):
+        advice_rows = [row for row in clean if row["type"] == "tools_advice"]
+        if advice_rows:
+            tool_rows = [row for row in clean
+                         if row["type"] == "tools"
+                         or (row["type"] == "framework" and seg_key(row.get("key")) == "tools")]
+            if tool_rows:
+                tool_rows[0]["enabled"] = bool(tool_rows[0].get("enabled", True)
+                                                or any(row.get("enabled", True) for row in advice_rows))
+                dropped = {id(row) for row in advice_rows}
+                clean = [row for row in clean if id(row) not in dropped]
+            else:
+                first = advice_rows[0]
+                first["type"] = "tools"
+                first["label"] = TYPE_LABELS["tools"]
+                first["key"] = ""
+                first["content"] = ""
+                first["enabled"] = bool(any(row.get("enabled", True) for row in advice_rows))
+                dropped = {id(row) for row in advice_rows[1:]}
+                clean = [row for row in clean if id(row) not in dropped]
     # 用户 m25796：保存 / 读取时不再按类型强制归位——记忆段、时间段、插件段的位置由提示词页
     # 自己决定，一保存就复原等于白挪。默认顺序仍由 default_layout 给。
     out = {"version": 1, "mode": raw.get("mode", "modules"), "text": text, "modules": clean}
@@ -1027,37 +1060,57 @@ class PromptLayouts:
 
     # ---------- 提示词页工具勾选：决策链一份、回复链一份（用户 m11103） ----------
 
-    def selected_tools(self):
-        """决策链勾选的工具；没存过就是 None（跟着设置页那份走）。"""
-        got = (self._tools or {}).get("names")
-        if not isinstance(got, list):
-            return None
-        return [str(x) for x in got if str(x).strip()]
+    def _tool_doc_own(self, scope):
+        """该作用域自己保存的工具文档；没有保存过返回 None。
 
-    def reply_selected_tools(self):
-        """回复链勾选的工具；还没在提示词页勾过就是 None（这时回复链仍挂框架全量）。"""
-        got = (self._tools or {}).get("reply_names")
-        if not isinstance(got, list):
-            return None
-        return [str(x) for x in got if str(x).strip()]
-
-    def reply_known_tools(self):
-        """回复链见过的工具名（用户 m11533：回复链新工具自动勾上、决策链手动勾）。
-
-        记这一份是为了分清两件事：名字在 known 里却不在勾选里＝用户自己取消的，不再自动加回；
-        名字连 known 都没有＝后来新装的插件带的工具，下次出现就自动勾上。
+        旧文件只有顶层字段，它们就是群聊全局（"*"）；新作用域单独放在 scopes 下，
+        缺字段时沿布局同一继承链回退（单私聊→pm:*→*，群聊→*）。
         """
-        got = (self._tools or {}).get("reply_known")
-        if not isinstance(got, list):
-            return None
-        return [str(x) for x in got if str(x).strip()]
+        if scope == "*":
+            return self._tools if isinstance(self._tools, dict) else None
+        scopes = (self._tools or {}).get("scopes")
+        if isinstance(scopes, dict):
+            got = scopes.get(scope)
+            if isinstance(got, dict):
+                return got
+        return None
 
-    def reply_locked_tools(self):
+    def _tool_field(self, scope, key):
+        """沿作用域继承链取一个工具字段（list）；都没有返回 None。"""
+        for at in (scope,) + self._scope_chain(scope):
+            doc = self._tool_doc_own(at)
+            if doc is not None and isinstance(doc.get(key), list):
+                return [str(x) for x in doc.get(key) if str(x).strip()]
+        return None
+
+    def _tool_owner(self, scope, key):
+        """实际持有这个字段的作用域（写回自动补勾/锁定状态时用它，别给每个会话复制覆盖）。"""
+        for at in (scope,) + self._scope_chain(scope):
+            doc = self._tool_doc_own(at)
+            if doc is not None and isinstance(doc.get(key), list):
+                return at
+        return None
+
+    @staticmethod
+    def _reply_root_scope(scope):
+        """新回复勾选第一次落盘写哪：私聊写私聊全局，群聊写群聊全局。"""
+        return "pm:*" if str(scope).startswith("dm:") or scope == "pm:*" else "*"
+
+    def selected_tools(self, sid=""):
+        """决策链勾选的工具；该作用域没存过就沿继承链上找，全没有才是 None。"""
+        return self._tool_field(self._scope(sid), "names")
+
+    def reply_selected_tools(self, sid=""):
+        """回复链勾选的工具；该作用域与继承链都没存过就是 None（仍挂框架全量）。"""
+        return self._tool_field(self._scope(sid), "reply_names")
+
+    def reply_known_tools(self, sid=""):
+        """回复链见过的工具名（自动补新工具、判断用户主动取消都靠它），按作用域继承。"""
+        return self._tool_field(self._scope(sid), "reply_known")
+
+    def reply_locked_tools(self, sid=""):
         """上次页面渲染时仍被子代理锁住的工具名；缺字段返回 None（老文件按未记录处理）。"""
-        got = (self._tools or {}).get("reply_locked")
-        if not isinstance(got, list):
-            return None
-        return [str(x) for x in got if str(x).strip()]
+        return self._tool_field(self._scope(sid), "reply_locked")
 
     @staticmethod
     def _clean_tool_names(names, cap):
@@ -1069,9 +1122,10 @@ class PromptLayouts:
         return clean[:cap]
 
     def _write_selection(self, path, new, *, migrating=False):
-        """Do not migrate on reads. Keep the exact old bytes before the first split write."""
+        """Do not migrate on reads. Keep the exact old bytes before the first structure write."""
         try:
             if migrating and path.is_file():
+                # 保留既有备份命名，旧测试/旧工具按 .before-split-*.bak 查找。
                 backup = path.with_name(path.name + ".before-split-" + str(time.time_ns()) + ".bak")
                 with backup.open("xb") as out:
                     out.write(path.read_bytes())
@@ -1080,42 +1134,35 @@ class PromptLayouts:
             logger.warning("[multi-decision] 勾选保存失败，保留原文件：%s", path, exc_info=True)
             raise
 
-    def _save_tools(self, names, reply_names, reply_known=None, reply_locked=None,
-                    native_off=None, *, kind="decision"):
-        """Ordinary tools and explicit native switches belong to their own page."""
-        new = dict(self._tools or {}, names=names)
-        new["version"] = max(3, new.get("version", 1))
-        if reply_names is not None:
-            new["reply_names"] = reply_names
-            known = reply_known
-            if known is None:
-                known = self.reply_known_tools()
-            if known is not None:
-                new["reply_known"] = known
-            locked = reply_locked
-            if locked is None:
-                locked = self.reply_locked_tools()
-            if locked is not None:
-                new["reply_locked"] = locked
-        split = native_off is not None and "reply_native_off" not in new
-        if native_off is not None:
-            # Old files stored both pages in decision_native_off. Snapshot it BEFORE changing either side.
-            if split:
-                new["reply_native_off"] = self.native_off("reply")
-            new[kind + "_native_off"] = self._clean_tool_names(
-                [n for n in native_off if n in NATIVE_TOOL_NAMES], 8)
-            new["version"] = 4
-        self._write_selection(self.tools_path, new, migrating=split)
+    def _save_tool_fields(self, scope, updates, *, migrating=False):
+        """只改给定作用域的字段；旧顶层字段继续当群聊全局，别的 scopes 原样保留。"""
+        old = self._tools if isinstance(self._tools, dict) else {}
+        new = copy.deepcopy(old)
+        try:
+            migrating = migrating or int(old.get("version") or 1) < 5
+        except (TypeError, ValueError):
+            migrating = True
+        if scope == "*":
+            new.update(updates)
+        else:
+            scopes = new.get("scopes")
+            if not isinstance(scopes, dict):
+                scopes = {}
+                migrating = True
+            target = scopes.get(scope)
+            target = dict(target) if isinstance(target, dict) else {}
+            target.update(updates)
+            scopes[scope] = target
+            new["scopes"] = scopes
+        new["version"] = max(5, int(new.get("version") or 1))
+        self._write_selection(self.tools_path, new, migrating=migrating)
         self._tools = new
 
-    def _save_reply_locked(self, locked):
-        """只更新锁定记录，保留名单和见过表（重新勾上子代理时用）。"""
-        doc = dict(self._tools or {})
-        doc.setdefault("version", 3)
-        doc.setdefault("names", [])
-        doc["reply_locked"] = sorted(set(locked))
-        self._write(self.tools_path, doc)
-        self._tools = doc
+    def _save_reply_locked(self, locked, sid=""):
+        """只更新锁定记录，保留名单和见过表；写回该作用域名单实际所在的那一层。"""
+        scope = self._scope(sid)
+        target = self._tool_owner(scope, "reply_names") or self._reply_root_scope(scope)
+        self._save_tool_fields(target, {"reply_locked": sorted(set(locked))})
 
     def subagent_excluded(self, kind):
         """An explicit empty list is a choice, not a reason to fall back to the legacy list."""
@@ -1140,39 +1187,62 @@ class PromptLayouts:
         self._subagents = new
         return clean
 
-    def set_tools(self, names, native_off=None):
+    def _native_off_updates(self, scope, sid, kind, native_off):
+        """旧文件只有 decision_native_off，回复页沿用它的值。
+
+        改任一侧原生开关前，若继承链里还没有独立 reply_native_off，就先把当前生效的
+        回复开关快照进同一层；否则覆盖 decision_native_off 会把回复页的旧值一起带走。
+        """
+        updates = {}
+        if native_off is None:
+            return updates, False
+        had_reply = self._tool_field(scope, "reply_native_off") is not None
+        if not had_reply:
+            updates["reply_native_off"] = list(self.native_off("reply", sid))
+        updates[kind + "_native_off"] = self._clean_tool_names(
+            [n for n in native_off if n in NATIVE_TOOL_NAMES], 8)
+        return updates, not had_reply
+
+    def set_tools(self, names, native_off=None, *, sid=""):
+        """保存决策链勾选（只写当前提示词作用域："" 群聊全局 / pm:* 私聊全局 / 单会话）。"""
+        scope = self._scope(sid)
         clean = self._clean_tool_names(names, 50)
-        self._save_tools(clean, self.reply_selected_tools(), native_off=native_off)
+        updates = {"names": clean}
+        off_updates, snapshot_reply = self._native_off_updates(scope, sid, "decision", native_off)
+        updates.update(off_updates)
+        self._save_tool_fields(scope, updates, migrating=snapshot_reply)
         return clean
 
-    def set_reply_tools(self, names, *, available=(), native_off=None):
+    def set_reply_tools(self, names, *, available=(), native_off=None, sid=""):
+        """保存回复链勾选；known 记全见过的名字，取消过的不再被当成新工具自动加回。"""
+        scope = self._scope(sid)
         clean = self._clean_tool_names(names, 80)
-        # known 要把「以前勾过的」也算进去：v2 老文件没有 known，用户取消一个工具时
-        # 若只记当前勾着的，那个被取消的下一轮就会被当成新工具自动加回来。
         known = self._clean_tool_names(
-            list(self.reply_known_tools() or []) + list(self.reply_selected_tools() or []) + clean
+            list(self.reply_known_tools(scope) or []) + list(self.reply_selected_tools(scope) or []) + clean
             + self._clean_tool_names(available, 80), 80)
-        self._save_tools(list(self.selected_tools() or []), clean, known,
-                         native_off=native_off, kind="reply")
+        updates = {"reply_names": clean, "reply_known": known}
+        off_updates, snapshot_reply = self._native_off_updates(scope, sid, "reply", native_off)
+        updates.update(off_updates)
+        self._save_tool_fields(scope, updates, migrating=snapshot_reply)
         return clean
 
-    def reply_tools_for(self, available=None, *, remember=True):
+    def reply_tools_for(self, available=None, *, remember=True, sid=""):
         """回复链真正要挂的工具名；None＝还没初始化（保持框架全量，不过滤）。
 
         用户 m11533 定的口径：回复链新工具自动勾上，决策链要手动勾。
-        - 从没初始化过：把当时框架里的全部工具名写进去（默认全选，升级后行为不变）。
-        - 已经勾过：框架里新冒出来的名字（不在 reply_known 里）自动补进勾选；
-          用户自己取消过的名字在 reply_known 里，不会被自动加回来。
+        新冒出来的名字补进「当前名单实际所在的那层」（群聊全局 / 私聊全局 / 单会话覆盖），
+        不给每个会话复制一份覆盖。
         """
-        got = self.reply_selected_tools()
+        scope = self._scope(sid)
+        got = self.reply_selected_tools(scope)
         avail = self._clean_tool_names(available, 80)
         if got is None:
             if not avail:
                 return None
-            return self.set_reply_tools(avail) if remember else avail
+            return self.set_reply_tools(avail, sid=self._reply_root_scope(scope)) if remember else avail
         if not avail:
             return got
-        known = self.reply_known_tools()
+        known = self.reply_known_tools(scope)
         if not known:
             # 没有 known（v2 老文件）或 known 是空表：当时勾着的都算见过；
             # 空表＝用户主动全取消，也按「都见过」处理，别把刚取消的全加回来。
@@ -1184,25 +1254,28 @@ class PromptLayouts:
         known = self._clean_tool_names(list(known) + fresh, 80)
         if not remember:
             return merged
-        self._save_tools(list(self.selected_tools() or []), merged, known)
+        target = self._tool_owner(scope, "reply_names") or self._reply_root_scope(scope)
+        self._save_tool_fields(target, {"reply_names": merged, "reply_known": known})
         logger.info("[multi-decision] 回复工具清单自动补上 %d 个新工具：%s",
                     len(fresh), ",".join(fresh))
         return merged
 
     def reply_tools_after_unlock(self, available=None, now_locked=(), host_locked=(), *,
-                                 remember=False, persist_new=False):
+                                 remember=False, persist_new=False, sid=""):
         """回复链勾选，外加一次性的“解锁即自动勾上”。
 
         名字上一次还被锁住、这一次不再锁，就补进勾选（用户之后手动取消不会被反复加回）；
         重新勾上子代理时把锁定状态记下来，下一轮请求会把工具从主模型移除。
         persist_new 只为真实请求路径打开：把自动补勾的新工具写回名单，页面预览保持只读。
+        名单/锁定状态按提示词作用域（群聊全局、私聊全局、单会话覆盖）各自读写。
         """
+        scope = self._scope(sid)
         avail = self._clean_tool_names(available, 80)
-        before_picked = self.reply_selected_tools()
-        before_known = self.reply_known_tools()
-        picked = self.reply_tools_for(avail, remember=False)
+        before_picked = self.reply_selected_tools(scope)
+        before_known = self.reply_known_tools(scope)
+        picked = self.reply_tools_for(avail, remember=False, sid=scope)
         now = set(now_locked or ())
-        prev = self.reply_locked_tools()
+        prev = self.reply_locked_tools(scope)
         if prev is None:
             # 老文件没有这份记录：按宿主当前排除表还原上一次的锁定状态，
             # 只在内存里用，首次打开页面不落盘（保持“没勾过就是空”的旧行为）。
@@ -1213,6 +1286,7 @@ class PromptLayouts:
         if unlocked and picked is not None:
             merged = self._clean_tool_names(list(picked) + unlocked, 80)
         if remember:
+            target = self._tool_owner(scope, "reply_names") or self._reply_root_scope(scope)
             changed_selection = (persist_new and merged is not None
                                  and before_picked is not None
                                  and list(merged) != list(before_picked))
@@ -1220,8 +1294,8 @@ class PromptLayouts:
                 if merged is not None:
                     known = self._clean_tool_names(
                         list(before_known or ()) + list(picked or ()) + avail + unlocked, 80)
-                    self._save_tools(list(self.selected_tools() or []), merged,
-                                     known, reply_locked=sorted(now))
+                    self._save_tool_fields(target, {"reply_names": merged, "reply_known": known,
+                                                    "reply_locked": sorted(now)})
                     fresh = [n for n in avail
                              if before_picked is not None
                              and (before_known is None or n not in before_known)]
@@ -1232,7 +1306,7 @@ class PromptLayouts:
                         logger.info("[multi-decision] 子代理解锁后回复工具自动补上：%s",
                                     ",".join(unlocked))
                 else:
-                    self._save_reply_locked(now)
+                    self._save_tool_fields(target, {"reply_locked": sorted(now)})
         return merged
 
     @staticmethod
@@ -1687,7 +1761,124 @@ class PromptLayouts:
 
     @staticmethod
     def _scope(sid):
-        return normalize_sid(str(sid or "")) if sid else "*"
+        """提示词作用域键。
+
+        群聊全局固定 "*"（"" / "*" / "gm:*" 都归到这里）；私聊全局是独立的
+        "pm:*"（旧写法 "dm:*" 也归一到这里）；私聊单会话沿用现网的 "dm:<id>"，
+        前端若传 "pm:<id>" 也在这里归一到 dm:<id>。
+        注意：只改提示词作用域键，不动运行时 sid——/overrides、窗口、prompt_sources
+        仍然用 dm:<id>，两边不会分裂。
+        """
+        text = normalize_sid(str(sid or "").strip())
+        if not text or text in ("*", "gm:*"):
+            return "*"
+        if text in ("pm:*", "dm:*"):
+            return "pm:*"
+        if text.startswith("pm:"):
+            return "dm:" + text[3:]
+        return text
+
+    @staticmethod
+    def _runtime_sid(sid):
+        """把提示词层的 pm:<id> 翻回运行时/缓存用的 dm:<id>；其它写法原样返回。"""
+        text = str(sid or "").strip()
+        norm = normalize_sid(text)
+        if norm.startswith("pm:") and norm != "pm:*":
+            return "dm:" + norm[3:]
+        return text
+
+    @staticmethod
+    def _scope_kind(scope):
+        if scope == "*":
+            return "group_global"
+        if scope == "pm:*":
+            return "private_global"
+        if str(scope).startswith("dm:"):
+            return "private"
+        if str(scope).startswith("gm:"):
+            return "group"
+        return "other"
+
+    @staticmethod
+    def _scope_chain(scope):
+        """读布局的继承链（不含自己）：单私聊 dm:<id> → pm:* → *；群聊/群全局 → *。"""
+        if scope == "*":
+            return ()
+        if scope == "pm:*":
+            return ("*",)
+        if str(scope).startswith("dm:"):
+            return ("pm:*", "*")
+        return ("*",)
+
+    def _resolve_layout(self, kind, scope):
+        """返回 (存盘稿或 None, 来源, 持有它的作用域)。
+
+        来源：saved = 本作用域自己存过；inherited = 从继承链上拿到；default = 内置默认稿。
+        单私聊的继承链是 dm:<id> → pm:* → *；群聊单会话仍是 gm:<id> → *；
+        私聊全局 pm:* → *（没单独保存过就继续沿用群聊全局，提示词先不改）。
+        """
+        scopes = self._data.get("layouts", {})
+        if isinstance(scopes, dict):
+            own = scopes.get(scope)
+            if isinstance(own, dict) and own.get(kind) is not None:
+                return own.get(kind), "saved", scope
+            for key in self._scope_chain(scope):
+                group = scopes.get(key)
+                if isinstance(group, dict) and group.get(kind) is not None:
+                    return group.get(kind), "inherited", key
+        return None, "default", ""
+
+    def _private_context_sid(self):
+        """私聊全局（pm:*）预览时挑一个私聊会话当样本上下文；没有就用 dm: 样例。"""
+        try:
+            states = getattr(getattr(self.plugin, "window", None), "_states", None) or {}
+            private = []
+            for key, st in list(states.items()):
+                if normalize_sid(str(key)).startswith("dm:"):
+                    private.append((len(getattr(st, "messages", None) or []), str(key)))
+            if private:
+                return normalize_sid(max(private)[1])
+        except Exception:
+            logger.debug("[multi-decision] 选私聊预览会话失败", exc_info=True)
+        try:
+            sources = self._sources or {}
+            cands = [k for k in sources if normalize_sid(str(k)).startswith("dm:")]
+            if cands:
+                return normalize_sid(max(cands, key=lambda k: (sources.get(k) or {}).get("at") or 0))
+        except Exception:
+            logger.debug("[multi-decision] 选私聊预览来源失败", exc_info=True)
+        return "dm:sample"
+
+    def preview_context_sid(self, sid=""):
+        """接口层拿到的 sid → 只用于预览/会话线索的运行时 sid（不改变作用域键）。"""
+        text = str(sid or "").strip()
+        if not text:
+            try:
+                return str(self.plugin._decision_pick_sid() or "")
+            except Exception:
+                return ""
+        scope = self._scope(text)
+        if scope == "*":
+            try:
+                return str(self.plugin._decision_pick_sid() or "")
+            except Exception:
+                return ""
+        if scope == "pm:*":
+            return self._private_context_sid()
+        return self._runtime_sid(text)
+
+    def _scope_report(self, kind, sid=""):
+        """给页面显示「当前这份到底存哪、继承谁」的元数据；不改既有 inherited 布尔语义。"""
+        scope = self._scope(sid)
+        stored, layer, owner = self._resolve_layout(kind, scope)
+        return {
+            "scope": scope,
+            "scope_kind": self._scope_kind(scope),
+            "saved": layer == "saved",
+            "layout_source": layer,
+            "inherited_from": owner if layer == "inherited" else "",
+            "effective_owner": owner,
+        }
 
     def _config(self, key, default=""):
         return self.plugin._decision_get(key, default)
@@ -2353,7 +2544,27 @@ class PromptLayouts:
     # 用户 m10789：原来这里放「出厂样例」的来源角标，现在预览一律取请求这一刻的框架模板，
     # 只有现取失败才退回插件自带文案，所以不再需要这个常量。
 
-    def _sample_identity(self, sid):
+    IDENTITY_TITLE = "## 你的身份（Identity）"
+    ENV_TITLE = "## 环境信息（Environment）"
+    # 图 6：决策 / JEV 只给「环境信息」，这三行（账号 ID / 昵称 / 外号）不注入。
+    ENV_DROP_PREFIXES = ("- 你的账号 ID：", "- 你在")
+
+    def _as_env_text(self, text):
+        """图 6：把「你的身份」正文改写成「环境信息」正文（换标题 + 去掉那 3 行）。"""
+        out = []
+        for line in str(text or "").splitlines():
+            s = line.strip()
+            if s.startswith("## 你的身份") or s.startswith("## 你的身份（Identity）"):
+                out.append(self.ENV_TITLE)
+                continue
+            if s.startswith(self.ENV_DROP_PREFIXES[0]):
+                continue
+            if s.startswith("- 你在") and ("的昵称：" in s or "的外号：" in s):
+                continue
+            out.append(line)
+        return chr(10).join(out) + chr(10) if out else ""
+
+    def _sample_identity(self, sid, *, env_only=False):
         sid = normalize_sid(sid)
         group = sid.startswith("gm:")
         plugin = self.plugin
@@ -2394,14 +2605,15 @@ class PromptLayouts:
                 admin_id = raw_list
         admin_id = admin_id or "（未设置）"
         where = "群里" if group else "好友里"
-        lines = ["## 你的身份（Identity）",
+        lines = [self.ENV_TITLE if env_only else self.IDENTITY_TITLE,
                  "- 当前平台：`QQ`",
-                 "- 当前聊天类型：`%s`" % ("GroupMessage" if group else "FriendMessage"),
-                 "- 你的账号 ID：`%s`" % qq,
-                 "- 你在%s的昵称：%s" % (where, name or "（未设置）"),
-                 "- 你在%s的外号：%s" % (where, nick),
-                 "- 管理员名字：%s" % admin_name,
-                 "- 管理员 QQ 号：%s" % admin_id]
+                 "- 当前聊天类型：`%s`" % ("GroupMessage" if group else "FriendMessage")]
+        if not env_only:
+            lines.extend(["- 你的账号 ID：`%s`" % qq,
+                          "- 你在%s的昵称：%s" % (where, name or "（未设置）"),
+                          "- 你在%s的外号：%s" % (where, nick)])
+        lines.extend(["- 管理员名字：%s" % admin_name,
+                      "- 管理员 QQ 号：%s" % admin_id])
         return chr(10).join(lines) + chr(10)
 
     def _now_text(self):
@@ -2545,7 +2757,7 @@ class PromptLayouts:
                 rows.append({"name": name, "text": text, "location": "system"})
         rows.append({"name": "persona", "text": "", "location": "system"})
         rows.append({"name": "accounts", "text": self._sample_identity(sid), "location": "system"})
-        rows.append({"name": "tools", "text": TOOLS_TITLE + chr(10) + chr(10), "location": "system"})
+        rows.append({"name": "tools", "text": "", "location": "system"})
         rows.append({"name": "memory", "text": "## 核心记忆（Core Memory）" + chr(10) + self._core_memory_text(),
                      "location": "dynamic"})
         rows.append({"name": "time", "text": self._live_time_text(), "location": "dynamic"})
@@ -2671,11 +2883,12 @@ class PromptLayouts:
             return str(ctx.get("persona") or next(
                 (r["text"] for r in by_name.values() if seg_key(r["name"]) == "persona"), ""))
         if k in ("identity", "accounts"):
-            return str(ctx.get("identity") or self.identity_text(sid))
+            return str(ctx.get("identity") or self.identity_text(sid, kind=kind))
         if k in ("tools", "tools_note"):
+            # 图 7：工具为空时不把孤零零的「## Tools 说明」标题填进占位符。
             if kind == "reply" and ctx.get("reply_tool_policy") is not None:
-                return str(ctx.get("tools") or "")
-            return str(ctx.get("tools") or next(
+                return self._tools_text_or_empty(ctx.get("tools"))
+            return self._tools_text_or_empty(ctx.get("tools") or next(
                 (r["text"] for r in by_name.values() if seg_key(r["name"]) == "tools"), ""))
         if k == "realtime":
             return REALTIME_NOTE
@@ -2716,7 +2929,21 @@ class PromptLayouts:
         try:
             sm = getattr(ctx, "session_mgr", None)
             if sm is not None:
-                sess = await sm.get_session(sid, ensure_session=False)
+                raw_sid = ""
+                try:
+                    # 宿主按 adapter:type:peer 精确查会话；预览只有归一化 sid，先回查原始 sid。
+                    from .request_tool_catalog import resolve_scope
+                    raw_sid = await resolve_scope(ctx, sid)
+                except Exception:
+                    raw_sid = ""
+                sess = None
+                for target in dict.fromkeys(t for t in (raw_sid, sid) if t):
+                    try:
+                        sess = await sm.get_session(target, ensure_session=False)
+                    except Exception:
+                        sess = None
+                    if sess is not None:
+                        break
                 env["session_title"] = (str(getattr(sess, "session_title", "") or "") or sid)
                 env["session_description"] = str(getattr(sess, "session_description", "") or "")
         except Exception:
@@ -2887,6 +3114,7 @@ class PromptLayouts:
             modules.append(module("decision-identity", "identity", TYPE_LABELS["identity"], "", "", False))
             # 用户 m02159 图3：工具不单独占一条模板，勾在「工具说明」这一段下面；没勾整段不注入。
             modules.append(module("decision-tools", "tools", TYPE_LABELS["tools"], ""))
+            # R54（G2）：工具调用规则与工具说明合并在同一个 tools 段，不再拆第二块。
         elif kind == "jev":
             # 用户 m06706：JEV 页默认四块——人设先定调子，判断规则紧接着（正文就在布局里，
             # 提示词页直接改），再是「你是谁」和聊天记录的落点。JEV 不发工具、不吐文本，
@@ -2979,14 +3207,14 @@ class PromptLayouts:
     def layout(self, kind, sid="", *, sample=False, format_template=None):
         if kind not in KINDS:
             raise ValueError("kind 必须是 decision、reply 或 jev")
-        all_scopes, scope = self._data.get("layouts", {}), self._scope(sid)
-        stored = all_scopes.get(scope, {}).get(kind)
-        inherited = stored is None and scope != "*"
-        if inherited:
-            stored = all_scopes.get("*", {}).get(kind)
+        scope = self._scope(sid)
+        stored, layer, _owner = self._resolve_layout(kind, scope)
+        # 语义与旧版一致：不是「自己单独存过」的会话作用域都是 inherited（哪怕最后落到默认稿）。
+        inherited = layer != "saved" and scope != "*"
+        runtime_sid = self._runtime_sid(sid)
         doc = (normalize_layout(stored, kind) if stored is not None else
-               self.default_layout(kind, sid, sample=sample))
-        return self._prepared(kind, doc, sid, sample=sample, format_template=format_template), inherited
+               self.default_layout(kind, runtime_sid, sample=sample))
+        return self._prepared(kind, doc, runtime_sid, sample=sample, format_template=format_template), inherited
 
     def _saved(self, kind, sid=""):
         """这一作用域到底有没有存过布局——自己的，或从全局继承下来的。
@@ -2994,19 +3222,16 @@ class PromptLayouts:
         2026-11-08（J）：layout() 第三分支把「回落全局默认」也报成 inherited，
         拿它当「存过旧稿」会让没存过布局的会话也弹「默认稿更新了」。
         """
-        all_scopes, scope = self._data.get("layouts", {}), self._scope(sid)
-        if all_scopes.get(scope, {}).get(kind) is not None:
-            return True
-        return scope != "*" and all_scopes.get("*", {}).get(kind) is not None
+        scope = self._scope(sid)
+        _stored, layer, _owner = self._resolve_layout(kind, scope)
+        # 自己存过，或能从继承链上（pm:* → *）拿到都算「有旧稿」。
+        return layer != "default"
 
     def _validate_format_changes(self, kind, sid, doc):
         """Protect references at the editor boundary; never reinterpret legacy custom text on load."""
         if kind not in ("decision", "reply") or doc["mode"] != "modules":
             return
-        scopes = self._data.get("layouts", {})
-        saved = scopes.get(self._scope(sid), {}).get(kind)
-        if saved is None:
-            saved = scopes.get("*", {}).get(kind) or {}
+        saved = self._resolve_layout(kind, self._scope(sid))[0] or {}
         visible = self._visible_format_slots.get((kind, sid), {})
         locked = {mid: key for mid, (key, _) in visible.items()}
         for m in saved.get("modules", ()):
@@ -3167,6 +3392,52 @@ class PromptLayouts:
             migration = self._addition_migration()
         return self._commit_layouts(new, migration)
 
+    def rename_module(self, kind, sid, module_id, label, expected_revision):
+        """只改一个已保存模块的名称：不跑 _relabel、不动其它字段、不动提示记录。"""
+        if not isinstance(expected_revision, str) or expected_revision != self.revision():
+            return {"ok": False, "code": "REVISION_CONFLICT",
+                    "error": "提示词已变更，请重新读取后再保存"}
+        if kind not in KINDS:
+            raise ValueError("kind 必须是 decision、reply 或 jev")
+        mid = str(module_id or "").strip()
+        if not mid:
+            raise ValueError("缺少模块 id")
+        clean_label = str(label or "").strip()[:120]
+        if not clean_label:
+            return {"ok": False, "code": "INVALID_LABEL", "error": "模块名称不能为空"}
+        scope = self._scope(sid)
+        # 只认这一作用域自己存过的布局，绝不回退到 "*" / "pm:*" 或别的作用域去改。
+        own = self._data.get("layouts", {}).get(scope)
+        if not isinstance(own, dict) or own.get(kind) is None:
+            return {"ok": False, "code": "NOT_SAVED", "error": "当前布局尚未单独保存"}
+        saved = own.get(kind)
+        if not isinstance(saved, dict) or saved.get("mode", "modules") != "modules":
+            return {"ok": False, "code": "NOT_SAVED", "error": "当前布局尚未单独保存"}
+        new = copy.deepcopy(self._data)
+        doc = new.get("layouts", {}).get(scope, {}).get(kind)
+        if not isinstance(doc, dict):
+            return {"ok": False, "code": "NOT_SAVED", "error": "当前布局尚未单独保存"}
+        target = None
+        for m in (doc.get("modules") or []):
+            if isinstance(m, dict) and str(m.get("id") or "") == mid:
+                target = m
+                break
+        if target is None:
+            return {"ok": False, "code": "MODULE_NOT_FOUND", "error": "未找到该模块，可能尚未保存"}
+        typ = str(target.get("type") or "")
+        if typ == "custom":
+            return {"ok": False, "code": "LABEL_LOCKED",
+                    "error": "自定义模板名称请在「自定义」页修改"}
+        if typ not in ("text", "dynamic", "module"):
+            return {"ok": False, "code": "LABEL_LOCKED", "error": "该模块名称不可修改"}
+        new_label = LEGACY_LABELS.get(clean_label, clean_label)[:120]
+        if str(target.get("label") or "") == new_label:
+            return {"ok": True, "revision": self.revision(), "label": new_label, "unchanged": True}
+        target["label"] = new_label
+        res = self._commit_layouts(new, "")
+        res["label"] = new_label
+        return res
+
     def _commit_layouts(self, new, migration):
         try:
             if migration and self.path.is_file():
@@ -3221,9 +3492,12 @@ class PromptLayouts:
         2026-11-18（J）：会话卡片没有自己的布局、继承全局时，提示跟着全局那条走——
         全局点一次 ✕，所有继承全局的卡片一起安静；自己存过布局的会话仍各记各的。
         """
-        if scope != "*" and self._data.get("layouts", {}).get(scope, {}).get(kind) is None:
-            return "*"
-        return scope
+        stored, layer, owner = self._resolve_layout(kind, scope)
+        if layer == "saved":
+            return scope
+        if layer == "inherited":
+            return owner
+        return "*"
 
     @staticmethod
     def _previous_defaults(kind):
@@ -3339,8 +3613,36 @@ class PromptLayouts:
         self._data = new
         return {"ok": True, "revision": self.revision()}
 
-    def identity_text(self, sid, sample=False):
-        """只取本会话的回复身份；不拼时间/会话数、不向其它会话兜底。"""
+    def identity_text(self, sid, sample=False, kind="reply"):
+        """只取本会话的回复身份；不拼时间/会话数、不向其它会话兜底。
+
+        用户图 6：决策 / JEV 改成「环境信息（Environment）」——只留平台、聊天类型、
+        管理员名字和 QQ 号，账号 ID / 昵称 / 外号三行不注入；回复侧保持原样。
+        """
+        env_only = str(kind or "") in ("decision", "jev")
+        if env_only:
+            rows = self._base_rows(sid, sample)
+            raw = next((r["text"] for r in rows
+                        if seg_key(r["name"]) == "accounts" and "你的身份" in r["text"]), "")
+            if not raw:
+                raw = self._sample_identity(sid, env_only=True)
+            layout, _ = self.layout("reply", sid)
+            if layout["mode"] == "text":
+                match = re.search(r"(?m)^## 你的身份（Identity）[^\n]*\n[\s\S]*?(?=^## |\Z)", layout["text"])
+                return self._as_env_text(match.group(0)) if match else self._sample_identity(sid, env_only=True)
+            for m in layout["modules"]:
+                if m["enabled"] and m["type"] == "text" and not m["key"]:
+                    match = re.search(r"(?m)^## 你的身份（Identity）[^\n]*\n[\s\S]*?(?=^## |\Z)", m["content"])
+                    if match:
+                        return self._as_env_text(match.group(0))
+                if m["enabled"] and m["key"] == "accounts":
+                    if m["type"] == "text":
+                        return self._as_env_text(m["content"])
+                    if m["type"] == "framework":
+                        return self._as_env_text(raw)
+                if m["enabled"] and m["type"] == "identity":
+                    return self._as_env_text(raw)
+            return self._sample_identity(sid, env_only=True)
         rows = self._base_rows(sid, sample)
         raw = next((r["text"] for r in rows if seg_key(r["name"]) == "accounts" and "你的身份" in r["text"]), "")
         if not raw:
@@ -3389,13 +3691,16 @@ class PromptLayouts:
         tools = self._tools_text(opt) if hasattr(opt, "tools") else ""
         return {"persona": persona, "personas": personas, "tools": tools, "opt": opt}
 
-    def _tools_text(self, opt=None, sid="", names=None, head=None, rounds=None, calls=None, native=(), actual=None):
-        """用户 m02159 图3：勾了哪个工具就写哪个。
+    @staticmethod
+    def _tools_text_or_empty(text):
+        """图 7：剥掉「## Tools 说明」标题和空白后没正文，就当这段不存在。"""
+        body = str(text or "").strip()
+        while body.startswith(TOOLS_TITLE):
+            body = body[len(TOOLS_TITLE):].strip()
+        return "" if not body else str(text or "")
 
-        用户 m11103：决策链与回复链各有一份名单——names 给了就按它写（回复链走这条），
-        没给就按 opt.tools 写（决策链走这条）。
-        用户 m13442 第 3 条：抬头与轮数由调用方给（head / rounds），回复链不再借用决策的轮数。
-        """
+    def _tools_text(self, opt=None, sid="", names=None, head=None, rounds=None, calls=None, native=(), actual=None):
+        """Emit invocation rules only; the client receives the complete schema in tools."""
         dp = self.plugin.decision_phase
         try:
             if names is None:
@@ -3409,18 +3714,6 @@ class PromptLayouts:
         if not picked:
             return ""
         try:
-            # 工具清单本身可能因为某个工具的 schema 读不到而抛（tools_help 要读参数），
-            # 这时退回只写名字的名单：名字清单是模型选对工具名的最后一道，比整段消失强。
-            try:
-                text = dp.tools_help(picked)
-            except Exception:
-                logger.exception("[multi-decision] 读工具参数失败，工具段退回只写名字")
-                rows = []
-                for _t in picked:
-                    _n = str(getattr(_t, "name", "") or "")
-                    if _n:
-                        rows.append("- " + _n)
-                text = "\n".join(rows)
             from .decision_phase import TOOL_HEAD
             if rounds is None:
                 rounds = getattr(opt, "tool_rounds", None)
@@ -3436,19 +3729,25 @@ class PromptLayouts:
                         calls = self.plugin.decision_options(sid).tool_calls_per_turn
                     except Exception:
                         calls = 5
-            # 用户 m00364：抬头前面补回框架那行标题，注入后这一段才跟身份 / 记忆 / 时间一样有标题。
-            return (TOOLS_TITLE + "\n" + (head or TOOL_HEAD) % {"rounds": max(1, int(rounds or 2)),
-                                                                "calls": max(1, int(calls or 5))}) + "\n" + text
+            return TOOLS_TITLE + "\n" + (head or TOOL_HEAD) % {
+                "rounds": max(1, int(rounds or 2)), "calls": max(1, int(calls or 5))}
         except Exception:
             logger.exception("[multi-decision] 拼工具说明失败")
             return ""
 
     def _reply_tools_text(self, sid="", *, policy=None, withheld=None):
-        """回复链只写它真正挂的那几个工具；还没勾过（None）就空着，跟以前一样。
+        """Match invocation limits and per-tool advice to the current reply policy."""
+        # Older tests and embedders call this unbound on a lightweight stand-in that
+        # only supplies the attributes the text builder needs. Use the real helper
+        # without requiring that stand-in to inherit the new parts method.
+        parts = getattr(self, "_reply_tools_parts", None)
+        if parts is None:
+            parts = lambda *a, **kw: PromptLayouts._reply_tools_parts(self, *a, **kw)
+        return parts(sid, policy=policy, withheld=withheld)["text"]
 
-        工具轮数直接取设置值。最后读结果、写回复的一步由执行器另留。
-        """
-        names = self.reply_selected_tools()
+    def _reply_tools_parts(self, sid="", *, policy=None, withheld=None):
+        """Build the two reply tool blocks from one policy: generic rules and host advice."""
+        names = self.reply_selected_tools(sid)
         native = ()
         if policy is None and names:
             try:
@@ -3469,7 +3768,7 @@ class PromptLayouts:
             available = set(policy["names"]) - policy["excluded"] - {t.name for t in native}
             names = [n for n in (policy["names"] if names is None else names) if n in available]
         if names is None:
-            return ""
+            return {"rules": "", "advice": "", "text": ""}
         from .decision_phase import REPLY_TOOL_HEAD
         rounds = 5
         calls = 5
@@ -3479,12 +3778,12 @@ class PromptLayouts:
             calls = int(limits.get("calls_per_turn") or 5)
         except Exception:
             logger.exception("[multi-decision] 读回复工具参数失败，工具说明按框架默认 5 轮写")
-        text = self._tools_text(sid=sid, names=names, head=REPLY_TOOL_HEAD,
-                                rounds=max(1, rounds), calls=max(1, calls), native=native,
-                                actual=policy.get("actual") if policy is not None else None)
+        rules = self._tools_text(sid=sid, names=names, head=REPLY_TOOL_HEAD,
+                                 rounds=max(1, rounds), calls=max(1, calls), native=native,
+                                 actual=policy.get("actual") if policy is not None else None)
         if withheld:
             from .request_tool_catalog import without_tool_references
-            text = without_tool_references(text, withheld)
+            rules = without_tool_references(rules, withheld)
         # 用户 m48037：追加说明按工具名跟本轮清单绑定——工具没启用就不写它的说明；
         # 清单里有、原段却没带说明的，再用宿主原版常量补齐。
         advice_names = list(dict.fromkeys(
@@ -3497,7 +3796,8 @@ class PromptLayouts:
         except Exception:
             logger.debug("[multi-decision] 拼会话工具说明失败，这一段按没有说明处理", exc_info=True)
         advice = PromptLayouts._merge_tool_appends(captured or "", fallback, advice_names)
-        return "\n\n".join(p for p in (text, advice) if p)
+        return {"rules": rules, "advice": advice,
+                "text": "\n\n".join(p for p in (rules, advice) if p)}
 
     def _sysseg_part(self, kind, m, source_rows, seg_name, typ):
         """系统段里按记忆 / 时间分开的一格；正文、注入、framed 的算法与旧合并段一致。"""
@@ -3791,6 +4091,9 @@ class PromptLayouts:
                     continue
                 target = disabled_parts
             typ, key, text = m["type"], m["key"], ""
+            # Old layouts could reference the host slot directly. Do not rewrite the saved layout.
+            if typ == "framework" and seg_key(key) == "tools" and context.get("tools"):
+                typ, key = "tools", ""
             sticker_provider_id = 0
             pre_text = ""
             if typ == "text":
@@ -3817,10 +4120,14 @@ class PromptLayouts:
             elif typ == "identity":
                 # 用户 m02993 图3：两边的身份段本来就是同一份文件，取同一处正文。
                 # 用户 m10789：优先插件现拼的那份（昵称 / 外号 / 管理员都在），没有才退框架原文。
-                text = self.identity_text(sid, sample)
+                text = self.identity_text(sid, sample, kind=kind)
                 if not text:
                     text = next((r["text"] for _k, r in by_name.items()
                                  if seg_key(r["name"]) == "accounts"), "")
+                    if kind in ("decision", "jev"):
+                        text = self._as_env_text(text)
+                if kind in ("decision", "jev") and (not m.get("label") or m.get("label") == "你的身份"):
+                    m = dict(m, label="环境信息")
             elif typ == "persona":
                 # 用户 m02159 图3：角色扮演段只认「人格文件」。决策不选就留空；回复不选就沿用
                 # 框架给的那一段原身（保持和以前一样，不凭空造人设）。
@@ -3837,14 +4144,22 @@ class PromptLayouts:
                 else:
                     text = next((r["text"] for _k, r in by_name.items() if seg_key(r["name"]) == "persona"), "")
             elif typ == "tools":
-                # 用户 m02159 图3：工具名单不单独成项，统一注进「工具说明」这一段下面；
-                # 勾过就按勾的写；没勾过时预览/决策沿用框架原段的抬头（后面没有正文），
-                # 真实回复请求则留一个空位给宿主工具表——别把框架的抬头抄进去跟宿主重复。
-                text = context.get("tools") or ""
-                if not text and kind == "reply" and not sample and (context or {}).get("request") is not None:
+                # R54（G2）：单个 tools 段直接输出完整合并正文（调用规则 + 工具说明），
+                # 与 {{tools}} 用同一份 context["tools"]，决策 / 回复口径一致。
+                if "tools" in context:
+                    text = str(context.get("tools") or "")
+                else:
+                    rules_source = context.get("tool_calls")
+                    text = self._tools_text_or_empty(rules_source or "")
+                    if not text and "tool_calls" not in context:
+                        text = self._tools_text_or_empty(
+                            next((r["text"] for _k, r in by_name.items() if seg_key(r["name"]) == "tools"), ""))
+                if not text.strip() and kind == "reply" and not sample and (context or {}).get("request") is not None:
                     text = "\n"  # Leave the enabled slot for the final host ToolSet.
-                if not text:
-                    text = next((r["text"] for _k, r in by_name.items() if seg_key(r["name"]) == "tools"), "")
+            elif typ == "tools_advice":
+                # 只可能来自未经 normalize_layout 的旧内存稿；已迁移的布局不会走到这里。
+                # 新代码不再生成独立工具说明段，合并后的正文在 tools 段与 {{tools}}。
+                continue
             elif typ == "framework" and kind == "decision":
                 item = plugin_formats.get(key)
                 if item is None:
@@ -3971,11 +4286,11 @@ class PromptLayouts:
                 text = self.fill_tokens(text, kind, sid, context, by_name)
             if text == "":
                 # 用户 m02159：人格留空、工具没勾都是正常状态（模块上就写着会跳过），不该刷警告。
-                if (typ not in BODY_TYPES and typ not in ("persona", "tools")
+                if (typ not in BODY_TYPES and typ not in ("persona", "tools", "tools_advice")
                         and not (typ == "framework" and format_part_suffix(key))):
                     warnings.append(m["label"] + "暂缺同会话来源，未借用其它会话或生成替身")
                 continue
-            name = by_name.get(key, {}).get("name", key) or ({"identity": "accounts", "persona": "persona", "tools": "tools"}.get(typ)) or m["id"]
+            name = by_name.get(key, {}).get("name", key) or ({"identity": "accounts", "persona": "persona", "tools": "tools", "tools_advice": "tools_advice"}.get(typ)) or m["id"]
             part = {"id": m["id"], "label": m["label"], "name": name, "type": typ, "text": text, "chars": len(text)}
             if sticker_provider_id and not sample:
                 part["_sticker_provider_id"] = sticker_provider_id
@@ -4242,7 +4557,32 @@ class PromptLayouts:
         # Tool descriptions (including preview-only native controls) are not executable.
         actual = {t.name: t for t in picked_tools}
         opt = context["opt"]
-        context["tools"] = self._tools_text(opt, sid=sid, names=list(actual), actual=actual)
+        rules = self._tools_text(opt, sid=sid, names=list(actual), actual=actual)
+        # v17：工具说明与回复同源，但必须按决策链真正外发的工具名过滤，绝不能借回复名单。
+        names = list(dict.fromkeys(
+            str(getattr(t, "name", "") or "") for t in (picked_tools or ())
+            if str(getattr(t, "name", "") or "")))
+        captured = self._tools_appends(sid)
+        fallback = ""
+        try:
+            from .request_tool_catalog import session_tool_advice
+            fallback = session_tool_advice(getattr(self.plugin, "ctx", None), names)
+        except Exception:
+            logger.debug("[multi-decision] 拼决策工具说明失败，这一段按没有说明处理", exc_info=True)
+        advice = PromptLayouts._merge_tool_appends(captured or "", fallback, names)
+        # 决策侧不显示兜不住的“无归属前言”：只有某个实际启用工具确实命中说明块时才保留。
+        active = set(names)
+        hit = False
+        if active:
+            for text in (captured or "", fallback or ""):
+                try:
+                    _, blocks = PromptLayouts._split_tool_appends(text)
+                    hit = hit or any(name in active and block for name, block in blocks)
+                except Exception:
+                    pass
+        context["tool_advice"] = advice if active and hit else ""
+        # R54（G2）：决策的 {{tools}} / tools 段与回复同口径：规则 + 说明合成一份正文。
+        context["tools"] = "\n\n".join(p for p in (rules, context["tool_advice"]) if p)
         switches = [m.get("enabled", True) for m in doc.get("modules", ()) if m.get("type") == "tools"]
         context["decision_hint_available"] = (
             getattr(opt, "tool_rounds", 0) > 0 and (not switches or any(switches))
@@ -4275,7 +4615,9 @@ class PromptLayouts:
     def preview_reply(self, sid="", layout=None):
         doc = self.layout("reply", sid)[0] if layout is None else layout
         doc = self._with_sticker_plus(normalize_layout(doc, "reply"))
-        context = {"tools": self._reply_tools_text(sid), "format_scope": sid,
+        tool_parts = self._reply_tools_parts(sid)
+        context = {"tools": tool_parts["text"], "tool_calls": tool_parts["rules"],
+                   "tool_advice": tool_parts["advice"], "format_scope": sid,
                    "disabled_providers": disabled_format_providers(getattr(self.plugin, "ctx", None))}
         try:
             from core.tag import tag_registry
@@ -4342,7 +4684,7 @@ class PromptLayouts:
             lines.pop(0)
         if lines and lines[0].lstrip().startswith("## Tools 说明"):
             lines.pop(0)
-        body = "\n".join(lines).strip()
+        body = _LEGACY_TOOL_LIST.sub("", "\n".join(lines).strip(), count=1).strip()
         if not body:
             return ""
         starts = [i for m in ("使用 memory_add", "Use memory_add") if (i := body.find(m)) >= 0]
@@ -4443,6 +4785,26 @@ class PromptLayouts:
                 continue
         return prompts
 
+    @staticmethod
+    def _own_prompt_ids(request):
+        """本插件自己在本次请求上创建的 Prompt 对象身份（用于插件注入段认主跳过）。"""
+        ids = getattr(request, "_mdp_own_prompt_ids", None)
+        if isinstance(ids, set):
+            return ids
+        ids = set()
+        try:
+            request._mdp_own_prompt_ids = ids
+        except Exception:
+            return None
+        return ids
+
+    @classmethod
+    def _remember_own_prompt(cls, request, prompt):
+        ids = cls._own_prompt_ids(request)
+        if ids is not None and prompt is not None:
+            ids.add(id(prompt))
+        return prompt
+
     def finalize_reply_tool_text(self, request, sid, final, withheld):
         """Update only managed tool text; preserve user-authored modules and position."""
         from .request_tool_catalog import without_tool_references
@@ -4452,22 +4814,46 @@ class PromptLayouts:
             return
         policy = {"names": tuple(final), "selected": tuple(final), "excluded": frozenset(),
                   "native": (), "actual": final}
-        text = self._reply_tools_text(sid, policy=policy, withheld=withheld)
+        parts = self._reply_tools_parts(sid, policy=policy, withheld=withheld)
+        rules, advice, text = parts["rules"], parts["advice"], parts["text"]
         old = str(getattr(request, "_mdp_generated_tool_text", "") or "").strip()
+        old_rules = str(getattr(request, "_mdp_generated_tool_rules", "") or "").strip()
+        old_advice = str(getattr(request, "_mdp_generated_tool_advice", "") or "").strip()
         out = []
+        wrote = False
         for prompt in prompts:
             name = str(getattr(prompt, "name", "") or "")
             body = str(getattr(prompt, "content", "") or "")
-            if seg_key(name) == "tools":
+            if name == "tools_advice":
+                # 旧版本留下的独立工具说明段：合并正文现在只放在 tools 段里，
+                # 这里一并移除，避免同一段说明出现两次。
+                continue
+            elif seg_key(name) == "tools":
                 extra = self._split_tools_extra(self._tools_extra_text(body))[0]
-                new = "\n\n".join(p for p in (text, without_tool_references(extra, withheld)) if p)
-                if not new:
-                    continue
-                prompt.content, prompt.end = _pad_seg(new), ""
+                extra = without_tool_references(extra, withheld)
+                new = "\n\n".join(p for p in (text, extra) if p)
+                if new:
+                    prompt.content, prompt.end = _pad_seg(new), ""
+                    out.append(prompt)
+                    wrote = True
+                    self._remember_own_prompt(request, prompt)
+                continue
             elif old and old in body:
                 prompt.content = body.replace(old, text)
+            elif old_rules and old_rules in body:
+                prompt.content = body.replace(old_rules, text)
+            elif old_advice and old_advice in body:
+                prompt.content = body.replace(old_advice, advice)
             out.append(prompt)
+        if not wrote and str(text or "").strip():
+            from .reply_prompt import Prompt
+            late = Prompt(_pad_seg(text), name="tools", source="system",
+                          persist=False, render_template=False, end="")
+            out.append(self._remember_own_prompt(request, late))
         request.system_prompt = out
+        request._mdp_generated_tool_text = text
+        request._mdp_generated_tool_rules = rules
+        request._mdp_generated_tool_advice = advice
 
     def finalize_reply_format(self, request, sid, tag_set):
         """末钩子：只替换自己建的原生卡片，保留其它插件追加的对象和用户顺序。"""
@@ -4511,8 +4897,9 @@ class PromptLayouts:
                     if suffix in placed:
                         at = placed[suffix] + 1 + added
                     elif m["id"] not in previous and parts.get(suffix):
-                        output.insert(at, Prompt(_pad_seg(parts[suffix]), name=m["key"], source="system",
-                                                 persist=False, render_template=False, end=""))
+                        output.insert(at, self._remember_own_prompt(request, Prompt(
+                            _pad_seg(parts[suffix]), name=m["key"], source="system",
+                            persist=False, render_template=False, end="")))
                         at += 1
                         added += 1
             request._mdp_format_tags = tags
@@ -4587,8 +4974,11 @@ class PromptLayouts:
                     # 用户 m23323 图2：真实请求里人设整段丢了，得能在日志里一眼看见是哪一段。
                     logger.warning("[multi-decision] 回复提示词：人格「%s」正文读不到，这一段没有注入", pname)
         policy = getattr(request, "_mdp_native_tool_policy", None)
-        tools_text = self._reply_tools_text(sid, policy=policy)
+        tool_parts = self._reply_tools_parts(sid, policy=policy)
+        tools_text = tool_parts["text"]
         request._mdp_generated_tool_text = tools_text
+        request._mdp_generated_tool_rules = tool_parts["rules"]
+        request._mdp_generated_tool_advice = tool_parts["advice"]
         # 用户 m20823 第 6 条：记忆插件追加的那段拆两半——固定说明留在 system 吃缓存，
         # 末尾那串每轮都变的 {"persona_id"…} 跟动态段一起拼到本轮消息末尾。
         extra_static, extra_dyn = self._split_tools_extra(self._tools_extra(original.get("tools", [])))
@@ -4599,6 +4989,7 @@ class PromptLayouts:
         owns_dyn = "plugin_memory_ctx" in mod_types
         rendered, output = self._render("reply", sid, doc,
                                         {"personas": personas, "tools": tools_text,
+                                         "tool_calls": tool_parts["rules"], "tool_advice": tool_parts["advice"],
                                          "reply_tool_policy": policy, "plugin_memory": extra_static,
                                          "plugin_memory_ctx": extra_dyn,
                                          "plugin_segs": plugin_segs,
@@ -4620,32 +5011,34 @@ class PromptLayouts:
                 continue
             m = mods.get(p["id"], {})
             key = m.get("key", "") or {"persona": "persona", "tools": "tools", "identity": "accounts"}.get(m.get("type"), "")
-            if m.get("type") == "tools":
-                # 用户 m02159 图3：勾过工具就按勾的那份重写「工具说明」这一段。
-                # 用户 m20353：框架原段里可能被记忆插件追加了使用说明和 sources 上下文，
-                # 整段替换会把它们丢掉——把追加部分接在插件清单后面。
+            if p.get("type") == "tools":
+                # Keep memory advice separate when a layout has its own memory module.
                 text = str(p["text"] or "")
                 if extra_static and not owns_static:
                     text = (text + "\n\n" + extra_static).strip()
                 if not text.strip():
                     # 没勾工具（或只留了空位）：这一段不写空 Prompt，宿主自己的工具表补进来。
                     continue
-                output.append(Prompt(_pad_seg(text), name="tools", source="system", persist=False,
-                                     render_template=False, end=""))
+                output.append(self._remember_own_prompt(request, Prompt(
+                    _pad_seg(text), name="tools", source="system", persist=False,
+                    render_template=False, end="")))
             elif m.get("type") == "persona" and m.get("key"):
                 # 用户 m02159 图3：人格段自选的文件不在框架原段里，必须按新正文重造一段 Prompt。
-                output.append(Prompt(_pad_seg(p["text"]), name="persona", source="system", persist=False,
-                                     render_template=False, end=""))
+                output.append(self._remember_own_prompt(request, Prompt(
+                    _pad_seg(p["text"]), name="persona", source="system", persist=False,
+                    render_template=False, end="")))
             elif m.get("type") == "identity" and str(p.get("text") or "").strip():
                 # 用户 m10789：身份段用插件现拼的那份，和预览同一处来源。框架那行更短的
                 # 「社交账号信息（Accounts）」顶替掉它的话，预览和真实请求就对不上了。
-                output.append(Prompt(_pad_seg(p["text"]), name="accounts", source="system", persist=False,
-                                     render_template=False, end=""))
+                output.append(self._remember_own_prompt(request, Prompt(
+                    _pad_seg(p["text"]), name="accounts", source="system", persist=False,
+                    render_template=False, end="")))
             elif m.get("type") in ("framework", "persona", "tools"):
                 if m.get("type") == "framework" and str(key).startswith(FORMAT_PART_PREFIX):
                     # _render used only same-round parts; absent adapter tags are not an error.
-                    part = Prompt(_pad_seg(p["text"]) if p["text"] else "", name=key, source="system",
-                                  persist=False, render_template=False, end="")
+                    part = self._remember_own_prompt(request, Prompt(
+                        _pad_seg(p["text"]) if p["text"] else "", name=key, source="system",
+                        persist=False, render_template=False, end=""))
                     output.append(part)
                     if late_format:
                         slots.append((part, format_part_suffix(key)))
@@ -4656,8 +5049,9 @@ class PromptLayouts:
                     self._patch_agent_limits(kept, sid)
                 output.extend(self._tight_prompts(kept))  # 用户 m26166：模块之间只留一个空行。
             elif m.get("type") == "module" and p.get("location") == "system":
-                output.append(Prompt(_pad_seg(p["text"]), name=p["name"], source="plugin",
-                                     persist=False, render_template=False, end=""))
+                output.append(self._remember_own_prompt(request, Prompt(
+                    _pad_seg(p["text"]), name=p["name"], source="plugin",
+                    persist=False, render_template=False, end="")))
             elif m.get("type") == "plugin_seg":
                 # 用户 m20722：别的插件注入的段原样放回——不重造 Prompt，
                 # 保留它自己的 render_template / persist / end。
@@ -4672,16 +5066,19 @@ class PromptLayouts:
                     if head and not (prev is not None
                                      and str(getattr(prev, "name", "") or "") == "pm-seg-head"
                                      and str(getattr(prev, "content", "") or "") == head):
-                        output.append(Prompt(head, name="pm-seg-head", source="system",
-                                             persist=False, render_template=False))
+                        output.append(self._remember_own_prompt(request, Prompt(
+                            head, name="pm-seg-head", source="system",
+                            persist=False, render_template=False)))
                     output.extend(p.get("passthrough") or [])
             else:
-                output.append(Prompt(_pad_seg(p["text"]), name=p["name"], source="system", persist=False, render_template=False, end=""))
+                output.append(self._remember_own_prompt(request, Prompt(
+                    _pad_seg(p["text"]), name=p["name"], source="system",
+                    persist=False, render_template=False, end="")))
         selected = {p["name"] for p in rendered["parts"]}
         overrides = self._reply_overrides()
         # 用户 m09215：默认记忆插件关着的时候，框架那个「## 核心记忆」空标题别每轮都发出去。
         memory_on = self._memory_plugin_on()
-        # 插件这一轮到底写没写工具清单：没写就把框架原来的工具说明留下，别整段丢掉。
+        # Keep the original host prompt if the layout did not generate the rules.
         tools_generated = any(str(p.get("name") or "") == "tools" and str(p.get("text") or "").strip()
                               for p in rendered["parts"])
         for p in base:
@@ -4691,11 +5088,11 @@ class PromptLayouts:
             if self._dynamic(name) and name not in selected:
                 # 旧自定义动态段仍交给框架迁到 user，不把历史动态快照冻结进 system。
                 if isinstance(overrides.get(name), str):
-                    p = Prompt(overrides[name], name=name, source="system", persist=False)
+                    p = self._remember_own_prompt(request, Prompt(
+                        overrides[name], name=name, source="system", persist=False))
                 output.append(p)
                 continue
             if name == "tools" and not tools_generated:
-                # 没勾工具、插件也没写清单：框架原来的工具说明原样保留（重复的也各留一次）。
                 output.extend(self._tight_prompts([p]))
                 continue
             if name in selected:
@@ -4756,8 +5153,9 @@ class PromptLayouts:
         # two dynamic runs across an intervening plug-in slot.
         tail, created, pending = [], [], []
         def emit(value, name, end):
-            piece = Prompt(value, name=name, source="system", persist=False,
-                           render_template=False, end=end)
+            piece = self._remember_own_prompt(request, Prompt(
+                value, name=name, source="system", persist=False,
+                render_template=False, end=end))
             created.append(piece)
             tail.append(piece)
 
@@ -4810,15 +5208,113 @@ class PromptLayouts:
         return [dict(copy.deepcopy(item), ignored=item["module"]["id"] in managed)
                 for item in PROMPT_ADDITIONS.get(kind, ())]
 
-    async def payload(self, kind, sid="", draft=None):
+    def _tool_definition_views(self, choices, actual, native):
+        """Project original host schemas for every candidate; never mutate or execute tools."""
+        from .decision_phase import _tool_schema
+        from .tool_schema_view import readonly_view
+
+        pool = {str(name): tool for name, tool in (actual or {}).items() if tool is not None}
+        manager = getattr(getattr(self.plugin, "ctx", None), "tool_mgr", None)
+
+        def include_registered(registry):
+            for tool in getattr(registry, "tools", ()) or ():
+                name = tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None)
+                # get_schema() is richer than a reduced session snapshot of the same tool.
+                if name and (name not in pool or callable(getattr(tool, "get_schema", None))):
+                    pool[str(name)] = tool
+
+        registry = getattr(manager, "tool_set", None)
+        include_registered(registry)
+        ordinary = {str(row.get("name") or "") for row in (choices or ())
+                    if not row.get("subagent_native")}
+        build = getattr(manager, "build_tool_set", None)
+        if callable(build) and (registry is None or not ordinary.issubset(pool)):
+            try:
+                include_registered(build())
+            except Exception:
+                logger.debug("[multi-decision] 读取已注册工具定义失败，使用会话里的原件", exc_info=True)
+        for tool in native or ():
+            name = str(getattr(tool, "name", "") or "")
+            if name:
+                pool[name] = tool
+
+        views = {}
+        for row in choices or ():
+            name = str(row.get("name") or "")
+            if not name or name in views or name not in pool:
+                continue
+            try:
+                schema = _tool_schema(pool[name])
+                if isinstance(schema, dict) and isinstance(schema.get("function"), dict):
+                    schema = schema["function"]
+                if not isinstance(schema, dict):
+                    continue
+                schema_name = str(schema.get("name") or "")
+                if schema_name and schema_name != name:
+                    continue
+                view = readonly_view(schema, name)
+                # G4：按 v17 tool_definition_usage_from_tools() 同一口径（同一条紧凑 wire JSON）
+                # 给右侧工具定义卡片补单工具字符数；纯读取，不改 schema / 工具 / 历史记录。
+                try:
+                    view["chars"] = len(json.dumps({"type": "function", "function": schema},
+                                                   ensure_ascii=False, separators=(",", ":")))
+                except (TypeError, ValueError):
+                    pass
+                views[name] = view
+            except Exception:
+                logger.debug("[multi-decision] 无法读取工具 %s 的原定义", name, exc_info=True)
+        return views
+
+    @staticmethod
+    def _preview_tool_definition_metrics(pairs, missing, recorded=True):
+        """把预览中真正选中的工具对象转成 OpenAI tools 数组并统计；缺 schema 的只报告不计入。"""
+        wire = []
+        for name, tool in (pairs or ()):
+            try:
+                from .decision_phase import _tool_schema
+                schema = _tool_schema(tool)
+                if isinstance(schema, dict) and isinstance(schema.get("function"), dict):
+                    schema = schema["function"]
+                if isinstance(schema, dict) and str(schema.get("name") or "") == str(name):
+                    wire.append({"type": "function", "function": copy.deepcopy(schema)})
+                else:
+                    missing.append(str(name))
+            except Exception:
+                logger.debug("[multi-decision] 预览工具定义转换失败：%s", name, exc_info=True)
+                missing.append(str(name))
+        base = tool_definition_usage_from_tools(wire) if recorded else {}
+        if not base:
+            return {"tool_definition_recorded": False, "tool_definition_complete": False,
+                    "tool_definition_missing": list(dict.fromkeys(missing or ()))}
+        probe = {"tool_definition_recorded": True}
+        probe.update(base)
+        return {**base,
+                "tool_definition_tokens_est": _tool_definition_tokens_est(probe),
+                "tool_definition_missing": list(dict.fromkeys(missing or ())),
+                "tool_definition_complete": not missing,
+                "tool_definition_source": "preview_selected_schema_estimate"}
+
+    async def payload(self, kind, sid="", draft=None, *, remember_unlock=True, light=False):
         if kind not in KINDS:
             raise ValueError("kind 必须是 decision、reply 或 jev")
-        context_sid = normalize_sid(sid) if sid else self.plugin._decision_pick_sid()
+        sid = str(sid or "").strip()
+        scope_key = self._scope(sid)
+        if not sid:
+            context_sid = self.plugin._decision_pick_sid()
+        elif scope_key == "pm:*":
+            # 私聊全局没有现成会话可借：挑一个真实私聊会话当预览样本，没有就用 dm: 样例。
+            context_sid = self._private_context_sid()
+        else:
+            context_sid = normalize_sid(self._runtime_sid(sid))
         from .request_tool_catalog import (decision_tools,
                                            preview_controls, reply_choices as read_reply_choices,
                                            resolve_scope)
         ctx = getattr(self.plugin, "ctx", None)
-        scope = sid or context_sid
+        if not sid or scope_key == "pm:*":
+            # 全局页（群聊群全局 / 私聊全局）预览借一个真实会话当样本上下文。
+            scope = context_sid
+        else:
+            scope = self._runtime_sid(sid)
         raw_scope = await resolve_scope(ctx, scope)
         if kind == "reply":
             elements, tags, builtins = await self._format_projection(ctx, raw_scope)
@@ -4845,6 +5341,14 @@ class PromptLayouts:
                           else self.default_layout(kind, context_sid, sample=True))
             doc = self._prepared(kind, global_doc, context_sid, sample=True)
             inherited = False
+        elif scope_key == "pm:*":
+            # 私聊全局：自己存过 pm:* 就用它；没存过继续沿用群聊全局 *（提示词先不改）。
+            stored_doc, layer, _owner = self._resolve_layout(kind, "pm:*")
+            stored = layer != "default"
+            base_doc = (normalize_layout(stored_doc, kind) if stored_doc is not None
+                        else self.default_layout(kind, context_sid, sample=True))
+            doc = self._prepared(kind, base_doc, context_sid, sample=True)
+            inherited = layer != "saved"
         if draft is not None:
             doc = self._prepared(kind, normalize_layout(draft, kind), context_sid, sample=True)
             self._validate_format_changes(kind, sid, doc)
@@ -4864,7 +5368,9 @@ class PromptLayouts:
                 except Exception:
                     logger.exception("[multi-decision] 取 JEV 人设失败，预览不加人设")
         reply_choices, reply_selected, reply_policy = [], None, None
-        decision_choices = []
+        decision_choices, actual, native_docs = [], {}, ()
+        preview_tool_pairs, preview_tool_missing = [], []
+        preview_tools_recorded = kind in ("reply", "decision", "jev")
         dp = self.plugin.decision_phase
         if kind == "reply":
             reply_choices, actual, raw_scope, blocked, host_blocked = await read_reply_choices(
@@ -4873,7 +5379,6 @@ class PromptLayouts:
             from .subagent_tools import preview_native_tools
             native_policy = await preview_native_tools(ctx, raw_scope, names, normalize_sid)
             # 用户 m17221：子代理全不勾时原生工具收起；勾上后才出现并默认勾上。
-            native_docs = ()
             if self.subagent_checked("reply", context_sid):
                 control_tools = await preview_controls(ctx, raw_scope)
                 docs = {str(getattr(t, "name", "")): t
@@ -4883,11 +5388,11 @@ class PromptLayouts:
                 native_docs = tuple(docs[n] for n in NATIVE_TOOL_NAMES if n in docs)
             native_names = [str(t.name) for t in native_docs]
             reply_selected = self.reply_tools_after_unlock(
-                names + native_names, blocked, host_blocked, remember=True)
+                names + native_names, blocked, host_blocked, remember=remember_unlock, sid=sid)
             if native_docs:
                 # 用户 m17221：勾上子代理后 5 个原生工具默认勾上；只有显式关掉的才不挂。
                 # 旧版本把 spawn_agent/list_agents 误记进 reply_known，不能靠“新工具”判断。
-                off = set(self.native_off("reply"))
+                off = set(self.native_off("reply", sid))
                 selected = [n for n in (reply_selected or ()) if n not in off]
                 for n in native_names:
                     if n not in off and n not in selected:
@@ -4899,9 +5404,50 @@ class PromptLayouts:
             reply_policy = dict(native_policy or {"native": native_docs},
                                 native=native_docs, names=names, excluded=blocked,
                                 selected=reply_selected, actual=actual)
-        context = await self._context(context_sid, jev_opt, doc, persona=(jev_persona or None))
+            # v17：按最终选中的名字序取真实对象；预览不把展示视图冒充 schema。
+            # tools_selected 保留历史旧名，页面只把 choices 里真实可用且未“子代理专用”的勾选项算作已选。
+            # 估算必须与这个有效名单一致：失效旧名直接忽略，只有有效选中却拿不到对象才算 missing。
+            lookup = {str(name): obj for name, obj in (actual or {}).items() if obj is not None}
+            for obj in native_docs:
+                lookup.setdefault(str(getattr(obj, "name", "") or ""), obj)
+            valid_selected = {str(r.get("name") or "") for r in reply_choices
+                              if r.get("name") and not r.get("subagent_excluded")}
+            valid_selected.update(native_names)
+            for name in (reply_selected or ()):
+                if str(name) not in valid_selected:
+                    continue
+                obj = lookup.get(str(name))
+                if obj is None:
+                    preview_tool_missing.append(str(name))
+                else:
+                    preview_tool_pairs.append((str(name), obj))
+        # 全局页借真实会话当样本拼预览，但工具勾选必须读页面自己的作用域（群聊全局 / 私聊全局），
+        # 否则样本会话自己保存过的勾选会串到全局页。单会话页的 context_sid 就是它自己，不用改。
+        ctx_opt = jev_opt
+        if kind in ("decision", "reply") and scope_key in ("*", "pm:*"):
+            tools_sid = "" if scope_key == "*" else scope_key
+            try:
+                ctx_opt = self.plugin.decision_options(context_sid, tools_sid=tools_sid)
+            except TypeError as exc:
+                if "tools_sid" not in str(exc):
+                    logger.exception("[multi-decision] 取页面作用域的工具勾选失败，预览改用样本会话")
+                    ctx_opt = None
+                else:
+                    # 老测试桩只接受一个参数：退回按样本会话取勾选，别让预览整块失败。
+                    try:
+                        ctx_opt = self.plugin.decision_options(context_sid)
+                    except Exception:
+                        logger.exception("[multi-decision] 取页面作用域的工具勾选失败，预览改用样本会话")
+                        ctx_opt = None
+            except Exception:
+                logger.exception("[multi-decision] 取页面作用域的工具勾选失败，预览改用样本会话")
+                ctx_opt = None
+        context = await self._context(context_sid, ctx_opt, doc, persona=(jev_persona or None))
         if kind == "reply":
-            context["tools"] = self._reply_tools_text(context_sid, policy=reply_policy)
+            tool_parts = self._reply_tools_parts(context_sid, policy=reply_policy)
+            context["tools"] = tool_parts["text"]
+            context["tool_calls"] = tool_parts["rules"]
+            context["tool_advice"] = tool_parts["advice"]
             context["reply_tool_policy"] = reply_policy
             context["preview_supported_elements"] = elements
             context["format_scope"] = raw_scope or context_sid
@@ -4918,13 +5464,13 @@ class PromptLayouts:
             # 用户 m7962：决策页和回复页用同一套按会话发现的工具，只是默认不勾选。
             _, tags, builtins = await self._format_projection(ctx, raw_scope)
             context["plugin_formats"] = getattr(tags, "formats", ())
-            decision_choices, _seen, raw_scope, blocked, _host_blocked = await read_reply_choices(
+            decision_choices, actual, raw_scope, blocked, _host_blocked = await read_reply_choices(
                 self, raw_scope, dp.tool_catalog(refresh=True), builtins, kind="decision")
             names = [r["name"] for r in decision_choices]
             control_tools = await preview_controls(ctx, raw_scope)
             self._decision_controls = control_tools
             checked = bool(self.subagent_checked("decision", context_sid))
-            native_off = set(self.native_off("decision"))
+            native_off = set(self.native_off("decision", sid))
             picked_tools = await decision_tools(dp, getattr(context["opt"], "tools", ()), scope, raw_scope)
             context["subagent_policy"] = await self.subagent_policy_for(raw_scope)
             if checked:
@@ -4942,12 +5488,19 @@ class PromptLayouts:
                 except Exception:
                     preview_event = None
                 seen = {t.name for t in picked_tools}
+                controls = await decision_native_tools(
+                    dp, picked_tools, sid=scope, raw_sid=raw_scope,
+                    event=preview_event, allow_docs=True)
+                native_docs = (*native_docs, *controls)
                 picked_tools = list(picked_tools) + [
-                    t for t in await decision_native_tools(
-                        dp, picked_tools, sid=scope, raw_sid=raw_scope,
-                        event=preview_event, allow_docs=True)
-                    if t.name not in seen and t.name not in native_off]
+                    t for t in controls if t.name not in seen and t.name not in native_off]
             self._decision_tool_context(context, context_sid, doc, picked_tools)
+            # v17：决策用实际过滤/补齐后的 picked_tools，包含预览控制工具，顺序同发送清单。
+            for obj in (picked_tools or ()):
+                name = str(getattr(obj, "name", "") or "")
+                if not name:
+                    continue
+                preview_tool_pairs.append((name, obj))
         default_layout = self._ensure_format_parts(
             kind, self.default_layout(kind, context_sid, migrate=False, sample=True), context_sid, sample=True)
         if kind == "reply":
@@ -4968,22 +5521,28 @@ class PromptLayouts:
             default_layout = self._with_plugin_formats(default_layout, formats, kind=kind)
             if draft is None:
                 self._remember_format_slots(kind, sid, doc, formats)
+        # 页面用 default_layout 算「恢复默认」还缺哪些默认块；记忆插件关着时，
+        # 默认稿也要按开关去掉记忆段，不能把本来不该存在的段当成缺失候选。
+        default_layout = self._ensure_memory_segment(kind, default_layout)
         context["summary_task_sid"] = str(sid or "")
-        preview = self._render(kind, context_sid, doc, context, sample=True,
-                               with_placeholders=True, with_inactive=True)
-        if kind == "decision":
-            preview["decision_hint_available"] = context["decision_hint_available"]
+        preview = None
+        if not light:
+            preview = self._render(kind, context_sid, doc, context, sample=True,
+                                   with_placeholders=True, with_inactive=True)
+            if kind == "decision":
+                preview["decision_hint_available"] = context["decision_hint_available"]
         reply_rows = {}
         for row in self._base_rows(context_sid, sample=True):
             reply_rows[row["name"]] = reply_rows.get(row["name"], "") + row["text"]
         # 用户 m10789：两边的身份段都取插件现拼的那一份，和右侧拼进 system 的必须是同一份。
-        identity = self.identity_text(context_sid, sample=True)
+        identity = self.identity_text(context_sid, sample=True, kind=kind)
         persona_text = (context["persona"] if kind in ("decision", "jev")
                        else reply_rows.get("persona", ""))
         # 回复侧目录要跟预览一样带框架抬头：没勾工具时 context["tools"] 是空的，
-        # 但这一段在真实请求里仍然存在，只是正文由宿主工具表补。
-        tools_text = (context.get("tools", "") if kind in ("decision", "jev")
-                      else (context.get("tools") or reply_rows.get("tools", "")))
+        # 图 7：工具为空时不注入孤零零的「## Tools 说明」标题。
+        tools_text = self._tools_text_or_empty(
+            context.get("tools", "") if kind in ("decision", "jev")
+            else (context.get("tools") or reply_rows.get("tools", "")))
         # 用户 m02159 图3：自己的模板在前、默认模板在中、框架原段一律排在最后。
         catalog = [{"type": "text", "key": "", "label": TYPE_LABELS["text"], "text": "",
                     "source": "自己写", "available": True, "group": "custom", "suffix": "自定义"}]
@@ -5054,7 +5613,7 @@ class PromptLayouts:
         if kind != "jev":
             # 用户 m06706：JEV 不发原生工具，工具段在它那儿没有意义，下拉里也不列。
             catalog.append({"type": "tools", "key": "", "label": TYPE_LABELS["tools"], "text": tools_text,
-                            "source": "勾选注入：清单写在这一段下面",
+                            "source": "调用规则与特殊说明；工具定义随请求单独发送",
                             "available": True, "group": "default", "tag": "工具", "suffix": "工具"})
         catalog.append({"type": "identity", "key": "", "label": TYPE_LABELS["identity"], "text": identity,
                         "source": ("框架自动填写，只读" if kind in ("decision", "jev")
@@ -5094,7 +5653,7 @@ class PromptLayouts:
                 choices = decision_choices if kind == "decision" else dp.tool_catalog(refresh=True)
                 picked = list(getattr(context["opt"], "tools", None) or [])
                 if kind == "decision":
-                    off = set(self.native_off("decision"))
+                    off = set(self.native_off("decision", sid))
                     # The saved ordinary list may still contain stale control names.
                     picked = [n for n in picked if n not in NATIVE_TOOL_NAMES]
                     for row in choices:
@@ -5104,6 +5663,12 @@ class PromptLayouts:
                             picked.append(n)
         except Exception:
             logger.exception("[multi-decision] 列工具失败")
+        try:
+            definition_views = (self._tool_definition_views(choices, actual, native_docs)
+                                if kind in ("decision", "reply") and not light else {})
+        except Exception:
+            logger.exception("[multi-decision] 生成只读工具定义视图失败")
+            definition_views = {}
         hidden_modules = self.hidden_modules(kind, str(sid or ""))
         active = {f.key for f in context.get("plugin_formats", ())}
         if kind == "reply" and has_plus:
@@ -5119,7 +5684,24 @@ class PromptLayouts:
             summary_on = bool(self.plugin.window.smart_trim_enabled(str(sid or "")))
         except Exception:
             summary_on = True
+        scope_meta = self._scope_report(kind, sid)
+        if light:
+            # 首屏轻量读数只要布局骨架，工具定义统计随后由 /prompt-preview 带回。
+            tool_definition_metrics = self._preview_tool_definition_metrics(
+                [], [], recorded=False)
+        else:
+            tool_definition_metrics = self._preview_tool_definition_metrics(
+                preview_tool_pairs, preview_tool_missing, recorded=preview_tools_recorded)
+        # 前端 state 只保存 response.preview；指标同时随预览对象下发，GET /prompt-layout
+        # 与 POST /prompt-preview 的公共 payload 都走这里，外层同名字段仍保留给其它调用方。
+        if isinstance(preview, dict):
+            preview.update(tool_definition_metrics)
         return {"ok": True, "kind": kind, "sid": sid, "context_sid": context_sid, "layout": doc,
+                **tool_definition_metrics,
+                "scope": scope_meta["scope"], "scope_kind": scope_meta["scope_kind"],
+                "saved": scope_meta["saved"], "layout_source": scope_meta["layout_source"],
+                "inherited_from": scope_meta["inherited_from"],
+                "effective_owner": scope_meta["effective_owner"],
                 "hidden_modules": hidden_modules,
                 "disabled_providers": context.get("disabled_providers", {}),
                 "plugin_formats": [f.public() for f in context.get("plugin_formats", ())],
@@ -5128,9 +5710,10 @@ class PromptLayouts:
                 "recommendations": self._recommendations(kind, doc),
                 "catalog": catalog,
                 "revision": self.revision(), "inherited": inherited, "preview": preview,
-                "native_templates": self._native_templates(raw_scope or context_sid, self._ensure_source(context_sid)),
-                "official_reference": copy.deepcopy(self._official),
+                "native_templates": (None if light else self._native_templates(raw_scope or context_sid, self._ensure_source(context_sid))),
+                "official_reference": (None if light else copy.deepcopy(self._official)),
                 "tool_choices": choices, "tools_selected": picked,
+                "tool_definition_views": definition_views,
                 "subagent_choices": self._subagent_rows(kind, context_sid),
                 "subagent_excluded": self._subagent_excluded_now(kind, doc),
                 "subagent_page_excluded": self.subagent_excluded(kind) if kind in ("decision", "reply") else [],
@@ -5173,14 +5756,17 @@ class PromptLayouts:
                 if isinstance(r, dict) and r.get("available") is not False
                 and str(r.get("id") or "") not in excluded]
 
-    def native_off(self, kind):
+    def native_off(self, kind, sid=""):
         if kind not in ("decision", "reply"):
             raise ValueError("请选择决策或回复页")
-        tools = self._tools or {}
-        raw = tools.get(kind + "_native_off", tools.get("decision_native_off"))
+        scope = self._scope(sid)
+        raw = self._tool_field(scope, kind + "_native_off")
+        if raw is None and kind == "reply":
+            # 旧文件把两页的原生开关都存在 decision_native_off；新作用域没写自己的键时按老规则回退。
+            raw = self._tool_field(scope, "decision_native_off")
         if not isinstance(raw, list):
             return []
-        return [str(x) for x in raw if isinstance(x, str) and x in NATIVE_TOOL_NAMES]
+        return [x for x in raw if x in NATIVE_TOOL_NAMES]
 
     def _subagent_rows(self, kind, sid=""):
         """用户 m11792：设置页的子代理勾选清单——按当前作用域列启用的预设。"""

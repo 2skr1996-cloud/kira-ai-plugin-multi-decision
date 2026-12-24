@@ -86,6 +86,13 @@ def _groups(record, items, start, incoming):
                         "at": at, "parts": [], "owner": owner, "occurrence": occurrence,
                         "after": bool(boundary or not incoming)})
         out[-1]["parts"].append({"kind": kind, "name": name, "source": source, "text": text})
+    # A late record may already embed this round's incoming rows, so the arithmetic
+    # position can be stale. Re-anchor only in that shape, never onto older duplicates.
+    if (out and not record.get("decision_only") and isinstance(record.get("messages"), list)
+            and record["messages"]):
+        prior = record.get("history_messages")
+        if not isinstance(prior, list) or len(record["messages"]) > len(prior):
+            out = align(out, record["messages"])
     return out
 
 
@@ -223,6 +230,12 @@ def _positions(rows):
         key = _key(row)
         if key:
             slots.setdefault(key, []).append(index)
+        # A merged image burst row hides its members; anchor them on the row that holds them.
+        if isinstance(row, dict) and isinstance(row.get("burst_members"), list):
+            for mid in row["burst_members"]:
+                mkey = "m:" + str(mid or "").strip()
+                if mkey != "m:" and mkey != key:
+                    slots.setdefault(mkey, []).append(index)
     return slots
 
 
@@ -246,6 +259,26 @@ def visible(entries, rows, *, before=None):
         at = indices[ordinal] + int(bool(item.get("after")))
         out.append(dict(item, at=at, occurrence=ordinal))
     return sorted(out, key=lambda row: row["at"])
+
+
+def align(entries, rows):
+    """Re-anchor snapshot observations against the rendered row list without dropping unmatched entries."""
+    if not entries or not rows:
+        return list(entries or [])
+    slots = _positions(rows)
+    out = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        key = item.get("owner")
+        indices = slots.get(key, ()) if key else ()
+        ordinal = item.get("occurrence", 0)
+        if indices and isinstance(ordinal, int) and 0 <= ordinal < len(indices):
+            at = indices[ordinal] + int(bool(item.get("after")))
+            out.append(dict(item, at=at))
+        else:
+            out.append(dict(item))
+    return sorted(out, key=lambda row: (row.get("at", 0) if isinstance(row.get("at"), int) else 0))
 
 
 def live(window, sid, rows, log=None):

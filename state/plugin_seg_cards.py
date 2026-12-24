@@ -9,9 +9,14 @@
 和 request.system_prompt，属于布局装配本身。
 """
 
+import copy
+import os
+import time
+
 from core.logging_manager import get_logger
 
-from .plugin_segs import FRAMEWORK_NAMES
+from .plugin_segs import FRAMEWORK_NAMES, MAX_SEGS, STALE_DAYS
+from .plugin_seg_owners import PluginSegOwners
 from .sids import normalize_sid
 from .subagent_reply_modules import PRESET_LIST_MODULE, RETIRED_SYSTEM_MODULES
 
@@ -23,6 +28,7 @@ class PluginSegCards:
 
     def __init__(self, layouts):
         self.layouts = layouts
+        self.owners = PluginSegOwners(self)
 
     # ---------- 判据 ----------
 
@@ -48,6 +54,10 @@ class PluginSegCards:
 
     def owns_system(self, name):
         name = str(name or "").strip()
+        # R54（G1）：工具说明并回 tools 段后，旧稿里的 tools_advice 也是本插件自己的
+        # 内部段——既不算插件注入，也不该由别人的布局接回 system。
+        if name == "tools_advice":
+            return True
         if name == PRESET_LIST_MODULE or name in RETIRED_SYSTEM_MODULES:
             return True
         reg = getattr(self.layouts.plugin, "prompt_modules", None)
@@ -56,17 +66,31 @@ class PluginSegCards:
 
     # ---------- 发现 ----------
 
+    @staticmethod
+    def _own_ids(request):
+        """本插件在 apply_reply / finalize 里自己建的 Prompt 对象身份（R54 · G1）。"""
+        ids = getattr(request, "_mdp_own_prompt_ids", None)
+        return ids if isinstance(ids, (set, frozenset)) else ()
+
     def note(self, request):
         """用户 m20722：把这一轮不认识的段名记进清单，布局侧据此补卡。
 
         用户 m23037：system_prompt 与 user_prompt 都扫——Alife 的记忆块塞在 user_prompt
         里，以前只认 system，所以页面上一直看不见它。位置分开记，卡片才知道去哪儿找正文。
+
+        用户 2026-12-17：先给已经在清单里的段续上 last_seen，再处理新段；满 64 个且
+        有超过 30 天没出现的旧段时，最旧的旧段连同已保存布局里的旧卡一起清掉。
         """
         reg = self.registry()
         if reg is None:
             return
+        entries = []
+        own = self._own_ids(request)
         for attr, loc in (("system_prompt", "system"), ("user_prompt", "user")):
             for p in getattr(request, attr, []) or []:
+                # 自家造的 tools / persona / module Prompt 不是别的插件注入段。
+                if id(p) in own:
+                    continue
                 name = str(getattr(p, "name", "") or "")
                 if self.owns_system(name) or not reg.is_plugin_name(name):
                     continue
@@ -75,7 +99,238 @@ class PluginSegCards:
                 except Exception:
                     body = ""
                 # 用户 m09215：正文样本一起记下来，预览换会话时才有东西顶位。
+                entries.append((name, loc, body))
+        if not entries:
+            self.sweep_disabled()
+            return
+        try:
+            known = set(reg.names())
+        except Exception:
+            logger.exception("[multi-decision] 读插件注入段清单失败，本轮按首次见到处理")
+            known = set()
+        # 已经在清单里的段先续期：同一轮里仍出现的旧段不能被当成「超过 30 天没出现」清掉。
+        for name, loc, body in entries:
+            if name in known:
                 reg.note(name, len(body), loc, body)
+        seen = {name for name, _, _ in entries}
+        for name, loc, body in entries:
+            if name in known:
+                continue
+            self._note_new(reg, seen, name, loc, body)
+        self.sweep_disabled(protect=seen)
+
+    def _note_new(self, reg, seen, name, loc, body):
+        """登记新段；满额且有足够旧段可清时，先清最旧旧段和旧卡再登记。"""
+        try:
+            if name in set(reg.names()):
+                reg.note(name, len(body), loc, body)
+                return
+            active = len(reg.names())
+        except Exception:
+            logger.exception("[multi-decision] 读插件注入段清单失败，按首次见到处理")
+            reg.note(name, len(body), loc, body)
+            return
+        if active < MAX_SEGS:
+            reg.note(name, len(body), loc, body)
+            return
+        try:
+            stale = reg.stale_names(protect=seen | {name})
+        except Exception:
+            logger.exception("[multi-decision] 查找可清理旧插件注入段失败，按原逻辑保留")
+            stale = []
+        need = active - MAX_SEGS + 1
+        if len(stale) >= need:
+            if self._cleanup_and_add(reg, stale[:need], (name, loc, body)):
+                return
+        # 没有足量旧段可清，或清理失败：保持原有兜底——只警告、不建卡。
+        reg.note(name, len(body), loc, body)
+
+    def sweep_disabled(self, protect=()):
+        """来源插件停用或卸载后，清掉它的登记与所有布局里的同名旧卡。
+
+        下一轮回复（note）和打开提示词页/装配布局（ensure_cards）都会顺手检查；
+        认主失败、插件管理器拿不到或清理失败时一律保持原样。
+        """
+        reg = self.registry()
+        if reg is None:
+            return []
+        # R54（G1）：历史上被误登记成插件注入的内部保留名（例如 tools_advice）也要
+        # 走同一套双备份清理；它们不是用户模块，不能被 protect 挡住。
+        invalid = self._invalid_registry_names(reg)
+        evict = []
+        try:
+            self.owners.resolve(reg)
+            evict = list(self.owners.disabled_names(reg, protect=protect))
+        except Exception:
+            logger.exception("[multi-decision] 检查插件注入段来源失败，保持原样")
+        for name in invalid:
+            if name not in evict:
+                evict.append(name)
+        if not evict:
+            return []
+        if not self._cleanup(reg, evict):
+            return []
+        return evict
+
+    @staticmethod
+    def _invalid_registry_names(reg):
+        """plugin_segs.json 里不再属于合法插件段的已落盘条目（含旧 tools_advice）。"""
+        try:
+            data = getattr(reg, "_data", None)
+            segs = data.get("segs") if isinstance(data, dict) else None
+            if not isinstance(segs, dict):
+                return []
+            out = []
+            for key, value in segs.items():
+                stored = value.get("name") if isinstance(value, dict) else key
+                if not reg.is_plugin_name(key) or not reg.is_plugin_name(stored):
+                    out.append(str(key))
+            return list(dict.fromkeys(out))
+        except Exception:
+            logger.debug("[multi-decision] 检查插件注入段旧登记失败", exc_info=True)
+            return []
+
+    def _cleanup_and_add(self, reg, evict_names, entry):
+        """满额清理：先双备份，再删旧登记/旧卡并登记新段，写盘失败回滚。"""
+        return self._cleanup(reg, evict_names, add_entry=entry)
+
+    def _cleanup(self, reg, evict_names, add_entry=None):
+        """清理旧登记与所有布局里的同名旧卡；先双备份校验，写盘失败回滚。"""
+        layouts = self.layouts
+        paths = [p for p in (getattr(reg, "path", None), getattr(layouts, "path", None))
+                 if p is not None]
+        snap_reg = copy.deepcopy(reg._data)
+        owner_ids = sorted({str((reg.info(n) or {}).get("owner") or "") for n in evict_names} - {""})
+        existed, originals, backups = {}, {}, []
+        try:
+            for path in paths:
+                existed[path] = path.is_file()
+                if existed[path]:
+                    originals[path] = path.read_bytes()
+            backups = self._backup_cleanup_files(paths, originals)
+            if reg.drop_names(evict_names) != list(evict_names):
+                raise OSError("要清理的旧段已变化")
+            if add_entry is not None:
+                name, loc, body = add_entry
+                if not reg.note(name, len(body), loc, body, save=False):
+                    raise OSError("清理后新段仍未登记")
+            new_layouts, removed_cards = self._without_plugin_seg_cards(layouts._data, evict_names)
+            if not reg.save():
+                raise OSError("插件注入段清单写入失败")
+            if removed_cards:
+                layouts._write(layouts.path, new_layouts)
+        except Exception as exc:
+            reg._data = snap_reg
+            self._restore_cleanup_files(paths, existed, originals)
+            logger.warning("[multi-decision] 插件注入段自动清理失败，保留原登记和旧卡：%s",
+                           exc, exc_info=True)
+            return False
+        if removed_cards:
+            layouts._data = new_layouts
+        if add_entry is not None:
+            logger.info("[multi-decision] 插件注入段已满 %d 个，自动清理 %d 个超过 %d 天没出现的旧段（%s）；%s 已登记；备份：%s",
+                        MAX_SEGS, len(evict_names), STALE_DAYS, "、".join(evict_names), add_entry[0],
+                        "、".join(str(b) for b in backups))
+        else:
+            logger.info("[multi-decision] 来源插件（%s）已停用或卸载，自动清理 %d 个插件注入段（%s）；备份：%s",
+                        "、".join(owner_ids) or "未知", len(evict_names), "、".join(evict_names),
+                        "、".join(str(b) for b in backups))
+        return True
+
+    @staticmethod
+    def _backup_cleanup_files(paths, originals):
+        """清理前备份 plugin_segs.json 与 prompt_layouts.json；校验不过就中止。"""
+        stamp = str(time.time_ns())
+        made = []
+        try:
+            for path in paths:
+                if path not in originals:
+                    continue
+                original = originals[path]
+                backup = path.with_name(f"{path.name}.before-cleanup-{stamp}.bak")
+                with backup.open("xb") as fp:
+                    made.append(backup)
+                    fp.write(original)
+                if backup.read_bytes() != original:
+                    raise OSError("备份校验失败：%s" % backup)
+            for path, original in originals.items():
+                if not path.is_file() or path.read_bytes() != original:
+                    raise OSError("清理前原文件已变化：%s" % path)
+            return made
+        except Exception:
+            for backup in made:
+                try:
+                    backup.unlink()
+                except OSError:
+                    pass
+            raise
+
+    @staticmethod
+    def _without_plugin_seg_cards(data, names):
+        """返回删掉指定旧段卡片后的布局数据；不动其它模块与其它段。"""
+        target = {str(n) for n in (names or ()) if str(n)}
+        layouts = data.get("layouts") if isinstance(data, dict) else None
+        if not target or not isinstance(layouts, dict):
+            return data, 0
+        removed, changed = 0, False
+        new_layouts = {}
+        for scope, per_kind in layouts.items():
+            if not isinstance(per_kind, dict):
+                new_layouts[scope] = per_kind
+                continue
+            new_kinds = {}
+            for kind, doc in per_kind.items():
+                if isinstance(doc, dict) and isinstance(doc.get("modules"), list):
+                    mods = doc["modules"]
+                    kept = [m for m in mods if not (
+                        isinstance(m, dict)
+                        and str(m.get("type") or "") == "plugin_seg"
+                        and str(m.get("key") or "") in target)]
+                    if len(kept) != len(mods):
+                        doc = dict(doc)
+                        doc["modules"] = kept
+                        removed += len(mods) - len(kept)
+                        changed = True
+                new_kinds[kind] = doc
+            new_layouts[scope] = new_kinds
+        if not changed:
+            return data, 0
+        out = dict(data)
+        out["layouts"] = new_layouts
+        return out, removed
+
+    @staticmethod
+    def _restore_cleanup_files(paths, existed, originals):
+        for path in paths:
+            if not existed.get(path):
+                if path.exists():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        logger.exception("[multi-decision] 回滚新建文件失败：%s", path)
+                continue
+            original = originals.get(path)
+            if original is None:
+                continue
+            try:
+                if not path.is_file() or path.read_bytes() != original:
+                    PluginSegCards._write_bytes_atomic(path, original)
+            except Exception:
+                logger.exception("[multi-decision] 回滚插件注入段清理文件失败：%s", path)
+
+    @staticmethod
+    def _write_bytes_atomic(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".restore-{os.getpid()}-{time.time_ns()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def note_late(self, sid):
         """用户 m09537：响应时再扫一遍段名。
@@ -87,6 +342,8 @@ class PluginSegCards:
         if not got:
             return
         try:
+            # note() 内部按 request._mdp_own_prompt_ids 跳过自家 Prompt；这里仍然
+            # 走同一入口，避免响应时把本插件刚造的 tools 段当成插件注入。
             self.note(got[0])
         except Exception:
             logger.debug("[multi-decision] 响应时补扫插件注入段失败", exc_info=True)
@@ -102,6 +359,12 @@ class PluginSegCards:
         用户 m23037：注入在 user_prompt 里的段（Alife 的记忆块）也建卡，但位置不一样——
         它们跟动态段一样拼在本轮消息里，所以排在动态段前面，不跟 system 那批挤在一起。
         """
+        # 打开提示词页/每次装配前，先把来源插件已停用或卸载的旧段和旧卡清掉。
+        gone = self.sweep_disabled()
+        if gone:
+            wrapped = {"layouts": {"_": {"_": doc}}}
+            pruned, _removed = self._without_plugin_seg_cards(wrapped, gone)
+            doc = pruned["layouts"]["_"]["_"]
         # 延迟导入：prompt_layout 在模块级 import 本文件，这里再在模块级反向 import 会成环。
         from .prompt_layout import module, type_label
 

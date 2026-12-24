@@ -92,7 +92,8 @@
     // 标题与这一行同处一个 .sub（v4.09 的 sect 合并），不会多出两层虚线内边距。
     { p: "trigger", t: "进阶模式", col: "normal", split: 3, sect: 1,
       // 用户 m06705：这句说明改成高亮气泡，点一下跳到「提示词」页（noteGo 由 app.js 画成可点）。
-      note: "开启产生额外调用，去「模型提示词」设置", noteGo: "prompt" },
+      // 提示词页拆成「群聊提示词 / 私聊提示词」后，noteGo 仍跳到群聊提示词页（id 保持 prompt）。
+      note: "开启产生额外调用，去「群聊提示词」设置", noteGo: "prompt" },
     // v3.92（用户 m06951 第 4 条）：进阶模式改名「决策模式」，开关从提示词页搬回设置页，
     // 跟节奏模式一样「标题 + 开关」一行——这两行说的都是「这一轮怎么决定回不回」。
     // 提示词页只留人格 / 判断提示词 / 模型 / 工具那些设置（见那页顶上的两个子页签）。
@@ -219,16 +220,24 @@
     // 渲染器只把「相邻且同 col」的组并进同一张卡，所以同栏的组必须连着写：
     // 用户 m26550：窗口显示与图片压缩互换位置——左栏 win = 实时窗口 / 窗口实验 / 窗口显示，
     // 右栏 media = 图片压缩 / 动图设置 / 转发消息 / 摘要。
+    // 用户 m38046：智能裁切 / 智能缓冲挪到裁切缓冲下面；去噪和保护项另起「裁切去噪」栏目。
     { p: "window", t: "窗口裁切", split: 2, col: "win",
       keys: ["window_keep", "window_trim_threshold", "window_buffer",
-             "history_images", "protect_tool_groups", "smart_trim_enabled", "smart_trim_buffer"] },
+             "smart_trim_enabled", "smart_trim_buffer", "history_images"] },
+    // 用户 m38046：去噪与保护的开关都归入「裁切去噪」；每个开关左侧有独立示例。
+    // v36（用户 m39593 图4）：裁切优化开关也放在这一栏，默认开、配自己的示例。
+    { p: "window", t: "裁切去噪", split: 2, col: "win", cndTotal: true,
+      keys: ["protect_tool_groups", "protect_turn_messages",
+             "keep_assistant_enabled", "keep_assistant_groups",
+             "trim_link_cards", "trim_forward_messages", "trim_image_messages",
+             "trim_image_keep_groups", "trim_sticker_messages", "trim_optimizations"] },
     // 用户 m24812：这两项都会让模型少看到东西——省 token 是真的，丢信息也是真的，
     // 所以单独成组并挂「双刃剑」，别混在「实时窗口」里当成普通参数。
     // 用户 m25921：两个「看图」开关也挪进来——它们同样是「让模型少看到东西」的取舍，
     // 跟丢弃工具结果 / 丢弃文件视频摆在一起才好比较。
     { p: "window", t: "窗口实验", warn: ["双刃剑"], split: 2, col: "win",
-      keys: ["decision_see_images", "reply_see_images",
-             "window_drop_tools", "file_skip_context"] },
+      keys: ["decision_see_images", "reply_see_images", "merge_burst_images",
+             "window_drop_tools", "file_skip_context", "link_card_skip_context"] },
     // 用户 m05550：基础设置页那组「窗口显示」挪到这一页——它管的就是窗口列多少条。
     // 用户 m17752：它管的是页面上列多少条，跟磁盘上留多少份不是一回事，别和「窗口快照上限」混着看。
     // 用户 m26550：它跟「图片压缩」互换位置，现在排在左栏第三组。
@@ -238,7 +247,8 @@
              "window_show", "window_show_dm"] },
     // 用户 m25921：图片组改名「图片压缩」。
     // 用户 m26550：跟「窗口显示」互换位置，现在排在右栏第一组。
-    { p: "window", t: "图片压缩", custom: "img", split: 2, col: "media", keys: ["image_dedup", "burst_images"] },
+    // 用户本轮：连发图片的张数（burst_images_keep）由 imgBlockHtml 并进开关那一行，这里只标已用。
+    { p: "window", t: "图片压缩", custom: "img", split: 2, col: "media", keys: ["image_dedup", "burst_images", "burst_images_keep"] },
     // v4.45（用户 m22611）：历史里的动图怎么发给模型，三档互斥、默认九帧拼图。
     // 用户 m27095：三档改成跟「转发消息处理」一样的分段按钮，一次只能选一个——
     // 三个开关互斥那套（gifMutex）随之撤掉，全关＝跳过也不再从界面走。
@@ -288,7 +298,9 @@
     // v3.92（用户 m06951 第 5~7 条）：这一页重排成「顶上一半一半两个子页签 + 左边设置右边预览」。
     // 四块原来的位置也变了：聊天规则搬去「回复提示词」（它只在开口那一轮发出去），
     // 预览改成右栏自动刷新、只留一个「测试」按钮。整页由一块 custom 接管，不再拆成四组。
-    { p: "prompt", t: "模型提示词", custom: "promptpage", solo: 1, bare: 1 }
+    // 用户本轮：提示词拆成群聊 / 私聊两页；两页共用下面这同一块 promptpage DOM，
+    // 私聊提示词页（prompt_dm）靠 data-page-alt 认领，不复制第二份编辑器（杜绝重复 id）。
+    { p: "prompt", t: "群聊提示词", custom: "promptpage", solo: 1, bare: 1 }
   ];
   // 设置页按页签分栏（用户 m33573：一页全堆着太乱，照 MaiBot 那样多分几页）
   var PAGES = [
@@ -299,7 +311,10 @@
     // URL 上残留 page=private 时 renderTabs 的兜底会把 curPage 拨回第一个页签。
     { id: "window",  t: "窗口设置" },
     // v3.91（用户 m05749）：进阶决策的开关、人格、提示词、模型、工具、预览全在这一页。
-    { id: "prompt",  t: "模型提示词" },
+    // 用户本轮：原「模型提示词」改名「群聊提示词」并保留 id=prompt（旧 noteGo/旧链接兼容）；
+    // 紧随其后新增「私聊提示词」(prompt_dm)，与群聊页共用同一份 DOM，只按作用域换提示词数据。
+    { id: "prompt",  t: "群聊提示词" },
+    { id: "prompt_dm", t: "私聊提示词" },
     // v3.56（用户本轮第 7 条）：「缓存设置」页改名「缓存记录」（这一页现在主要是各类缓存的账本 + 上限）；
     // 「其他」页签撤掉——它只是兜 schema 里没分组的键，一直是空的。
     { id: "log",     t: "缓存记录" },
@@ -315,6 +330,32 @@
   // 用 sessionStorage + 导航类型判断：reload / 前进后退才恢复，正常进入一律回第一页。
   function rememberPage(){
     try{ sessionStorage.setItem("mdp_cur_page", curPage); }catch(e){}
+  }
+  // 提示词两页的作用域规则（唯一来源，别在页面里散落硬编码）：
+  //   · 群聊提示词(prompt)：全局卡代表群聊全局 sid=""，只列群聊会话（gm:...）；
+  //   · 私聊提示词(prompt_dm)：全局卡代表私聊全局 sid="pm:*"，只列私聊会话（dm:... / pm:...）；
+  //   · 其它页不过滤、不矫正。
+  // scopeSid 始终保留运行时真实会话 id（/overrides、/config 等通用接口照旧用它）；
+  // 只有提示词接口与草稿缓存键走 ppEffectiveSid()。
+  function ppIsPromptPage(page){ return page === "prompt" || page === "prompt_dm"; }
+  function ppIsPrivateSid(sid){ return /(?:^|:)(?:dm|pm):/.test(String(sid || "")); }
+  function ppIsGroupSid(sid){ return /(?:^|:)gm:/.test(String(sid || "")); }
+  function ppScopeAllowedOnPage(sid, page){
+    sid = String(sid || "");
+    if(!sid) return true;
+    if(page === "prompt") return ppIsGroupSid(sid);
+    if(page === "prompt_dm") return ppIsPrivateSid(sid);
+    return true;
+  }
+  // 切到提示词页时把不匹配的 scopeSid 拨回该页「全局」（""）；返回是否发生了改动。
+  function ppNormalizeScopeForPage(page){
+    var before = String(scopeSid || "");
+    if(!ppScopeAllowedOnPage(before, page)) scopeSid = "";
+    return String(scopeSid || "") !== before;
+  }
+  function ppEffectiveSid(){
+    if(scopeSid) return String(scopeSid);
+    return (typeof curPage === "string" && curPage === "prompt_dm") ? "pm:*" : "";
   }
   var SET_SUB_KEY = "mdp_set_sub_text";
   function setSub(text){
@@ -333,7 +374,11 @@
 // v3.70（用户 m21533 第 2 条）：私聊的特例默认值（触发概率 100%），来自 /overrides 的 dm_defaults。
 // 私聊作用范围下这一栏直接显示默认值、不显示「跟随全局」，但没手动改就不写进覆盖。
 var dmDefaultsCache = {};
-var DM_SPECIAL = { trigger_probability: 1 };
+// 用户 m19146：私聊「回复模式」三选一后，决策模式 / JEV 决策也带私聊默认（都关），
+// 角标和颜色按私聊默认算；全局与群聊仍照旧看全局值。
+var DM_SPECIAL = { trigger_probability: 1, advanced_enabled: 1, jev_enabled: 1, jitter_enabled: 1, jitter_seconds: 1 };
+// 用户 m31323：消息防抖的默认值只属于私聊，群聊没有专属默认，配色上仍按全局默认判断。
+var DM_PRIVATE_ONLY_DEFAULTS = { jitter_enabled: 1, jitter_seconds: 1 };
   var globalCache = {};    // 单群：全局值，用作输入框占位提示
   var aliasCache = {};
   var sessCache = [];
@@ -369,8 +414,63 @@ var DM_SPECIAL = { trigger_probability: 1 };
       return "<span class='warnpill' title='" + esc(WARN_TIPS[t] || t) + "'>" + esc(t) + "</span>";
     }).join("");
   }
-  function get(url){ return fetch(url, {credentials:"same-origin"}).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }); }
-  function post(url){ return fetch(url, {method:"POST", credentials:"same-origin"}).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }); }
+  // ===== G1：设置页在途请求统一 AbortController 管理 =====
+  // 以前所有 fetch 都没有 signal：切走提示词子页签、关掉设置 iframe 之后，旧请求仍在
+  // 后端排队，连续切页越切越卡。这里给每个请求挂一个 AbortController，并按 scope 记账：
+  //   • 切提示词子页签 → mdAbortScope("pane") 立刻中止上一页签的读请求；
+  //   • pagehide / beforeunload → mdAbortAll() 全部 abort（app.js 里同时清掉延迟 timer）；
+  //   • 被 abort 的 rejection 用 mdAbortIsAbort(err) 静默忽略，不写错误、不弹提示。
+  var __mdAbortList = [];
+  function mdAbortNew(scope){
+    if(typeof AbortController !== "function") return null;
+    var ctl = new AbortController();
+    __mdAbortList.push({ctl: ctl, scope: String(scope || "page")});
+    return ctl;
+  }
+  function mdAbortRelease(ctl){
+    if(!ctl) return;
+    for(var i = __mdAbortList.length - 1; i >= 0; i--){
+      if(__mdAbortList[i].ctl === ctl) __mdAbortList.splice(i, 1);
+    }
+  }
+  function mdAbortScope(scope){
+    scope = String(scope || "page");
+    for(var i = __mdAbortList.length - 1; i >= 0; i--){
+      if(__mdAbortList[i].scope !== scope) continue;
+      var entry = __mdAbortList[i];
+      __mdAbortList.splice(i, 1);
+      try{ entry.ctl.abort(); }catch(e){}
+    }
+  }
+  function mdAbortAll(){
+    var all = __mdAbortList.slice();
+    __mdAbortList.length = 0;
+    for(var i = 0; i < all.length; i++){
+      try{ all[i].ctl.abort(); }catch(e){}
+    }
+  }
+  function mdAbortIsAbort(err){
+    if(!err) return false;
+    var n = String(err.name || "");
+    if(n === "AbortError") return true;
+    return !!(err.code && (String(err.code) === "ABORT_ERR" || String(err.code) === "20"));
+  }
+  // 统一入口：没自己给 signal 就分配一个控制器；settled 后立刻从账上摘掉。
+  function mdFetch(url, opts, scope){
+    var o = {}, ctl = null;
+    if(opts) for(var k in opts) o[k] = opts[k];
+    if(!o.signal){
+      ctl = mdAbortNew(scope);
+      if(ctl) o.signal = ctl.signal;
+    }
+    var p = fetch(url, o);
+    if(ctl){
+      p.then(function(){ mdAbortRelease(ctl); }, function(){ mdAbortRelease(ctl); });
+    }
+    return p;
+  }
+  function get(url){ return mdFetch(url, {credentials:"same-origin"}, "page").then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }); }
+  function post(url){ return mdFetch(url, {method:"POST", credentials:"same-origin"}, "page").then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }); }
 
   // 用户 m01874：模型没配的红点。后端 /model-check 只报「真的会用到、现在又没有」的那几项，
   // 备用模型留空不算。三级：首页「设置」按钮 → 设置页签 → 具体那一行。
@@ -498,14 +598,12 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var h = Math.floor(mi / 60), m = mi % 60;
     return (h < 10 ? "0" : "") + h + ":" + (m ? "30" : "00");
   }
-  // v3.37（用户本轮）：半小时一档的时间下拉；单群模式下第一项是「跟随全局」。
-  // 继承时不再同时选中实际时间项（老代码两个 selected，浏览器取后者，看着像没跟随全局）。
-  function timeOptions(v, inherit, gv){
-    // v3.68（用户 m20632 第 5 条）：同样只写「跟随全局」，不把全局值拼进选项文字
-    var h = inherit ? "<option value='' selected>跟随全局</option>" : "";
+  // v4.xx（用户 m22098）：单群页也直接显示实际生效时间，不再写「跟随全局」。
+  function timeOptions(v){
+    var h = "";
     for(var mi = 0; mi < 1440; mi += 30){
       var tv = minTime(mi);
-      h += "<option value='" + tv + "'" + (!inherit && String(v || "") === tv ? " selected" : "") + ">" + tv + "</option>";
+      h += "<option value='" + tv + "'" + (String(v || "") === tv ? " selected" : "") + ">" + tv + "</option>";
     }
     return h;
   }
@@ -561,9 +659,12 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // v3.70（用户 m21533 第 2 条）：私聊 scope 里带「私聊默认」的键，角标写私聊的默认值——
     // 框里显示 100 时别拿全局默认（20%）去标，两处对不上。
     if(scopeSid && DM_SPECIAL[k] && dmDefaultsCache[k] != null && cacheSidIsDM(scopeSid)){
-      var dt = String(dmDefaultsCache[k]);
-      if(PCT_KEYS[String(k || "")]) dt = dt + "%";
-      return "<i class='dfv' title='私聊默认值'>私聊默认 " + esc(dt) + "</i>";
+      // 布尔默认走 defaultText，显示「开启 / 关闭」而不是 true / false。
+      var dmf = {};
+      for(var dk in f) dmf[dk] = f[dk];
+      dmf.default = dmDefaultsCache[k];
+      var dt = defaultText(dmf, k);
+      return "<i class='dfv dm-dfv' title='私聊默认值'>私聊默认 " + esc(dt) + "</i>";
     }
     var t = defaultText(f, k);
     if(t === "无" || t === "-") return "";
@@ -628,17 +729,20 @@ var DM_SPECIAL = { trigger_probability: 1 };
       if(LOCKED_ON[k]) return swLockedHtml();
       return swPill(k, v, "开启", "关闭");
     }
-    // 单群模式：只显示本群写过的值，没写过就空着 + 占位提示全局值，
-    // 这样「留空 = 跟随全局」在界面上看得见，不用去记白名单。
-    // v3.70（用户 m21533 第 2 条）：私聊的「触发概率」是特例——默认 100%，不跟随全局，
-    // 所以这一栏当成本群自己的值显示（而不是空着写「跟随全局」）；没手动改就不提交覆盖。
+    // 单会话模式：跟随全局时直接显示全局实际生效值，不再留空写「跟随全局」。
+    // 私聊的专用默认项（含决策模式 / JEV 决策）仍按私聊默认值显示；没手动改就不提交覆盖。
     var dmv = (scopeSid && DM_SPECIAL[k] && dmDefaultsCache[k] != null && cacheSidIsDM(scopeSid))
       ? dmDefaultsCache[k] : null;
-    var inherit = !!scopeSid && dmv === null && !Object.prototype.hasOwnProperty.call(overrideCache, k);
+    var ownKey = !!scopeSid && Object.prototype.hasOwnProperty.call(overrideCache, k);
+    if(scopeSid && dmv === null && !ownKey){
+      var gvNow = (globalCache && Object.prototype.hasOwnProperty.call(globalCache, k)) ? globalCache[k] : undefined;
+      if(gvNow === undefined && typeof cacheDefCfg !== "undefined" && cacheDefCfg &&
+         Object.prototype.hasOwnProperty.call(cacheDefCfg, k)) gvNow = cacheDefCfg[k];
+      if(gvNow !== undefined) v = gvNow;
+    } else if((v === null || v === undefined) && dmv !== null){
+      v = dmv;
+    }
     var dmAttr = (dmv === null) ? "" : " data-dmdef='1'";
-    var gv = globalCache[k];
-    // v3.68（用户 m20632 第 5 条）：占位只写「跟随全局」，不再把全局值拼在后面（「跟随全局：3」看着像已设了 3）
-    var ph = inherit ? " placeholder='跟随全局'" : "";
     if(t === "integer" || t === "float" || t === "number"){
       // 上下限跟后端 _BOUNDS 对齐：不然填个 0 或负数，后端 _coerce 悄悄夹回去，
       // 用户还以为自己设生效了（审查 bug）
@@ -652,7 +756,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
       // 窄列里会被折到下一行、还跟着 gap 飘。这里只加一个 has-unit 变体类，单位仍是 <b>。
       var u = unit ? String(unit) : "";
       return "<span class='ipt" + (PCT_KEYS[k] ? " has-pct" : "") + (u ? (" has-unit" + (u.length > 1 ? " uw2" : "")) : "") + "'>" +
-        "<input type='number' data-k='" + esc(k) + "' value='" + esc(inherit ? "" : (v == null ? (dmv == null ? "" : dmv) : v)) + "'" + ph + lim + stp + dmAttr + ">" +
+        "<input type='number' data-k='" + esc(k) + "' value='" + esc(v == null ? (dmv == null ? "" : dmv) : v) + "'" + lim + stp + dmAttr + ">" +
         (PCT_KEYS[k] ? "<b class='pct'>%</b>" : "") +
         (u ? "<b class='unit'>" + esc(u) + "</b>" : "") + "</span>";
     }
@@ -662,7 +766,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // v3.72：曲线休息时段（band_rest_start / band_rest_end）也走半小时一档下拉——
     // /config 会把 schema 里的 time30 标记丢掉，所以同样按名字兜底识别。
     if(f.time30 || k === "rest_start" || k === "rest_end" || k === "band_rest_start" || k === "band_rest_end"){
-      return "<select data-k='" + esc(k) + "'>" + timeOptions(v, inherit, gv) + "</select>";
+      return "<select data-k='" + esc(k) + "'>" + timeOptions(v) + "</select>";
     }
     if(t === "enum"){
       var opts = f.options || f.enum || [];
@@ -683,13 +787,13 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }
     // 用户 m00697 第 1 条：机器人昵称的框跟着内容走、文字右对齐（跟左边名字一样宽）。
     if(k === "bot_name"){
-      var bs = String(inherit ? "" : (v == null ? "" : v));
+      var bs = String(v == null ? "" : v);
       var bw = 0;
       for(var bi = 0; bi < bs.length; bi++) bw += (bs.charCodeAt(bi) > 255 ? 14 : 7.6);
       bw = Math.max(72, Math.min(200, Math.round(bw) + 26));
-      return "<input type='text' data-k='bot_name' value='" + esc(bs) + "'" + ph + " style='width:" + bw + "px;text-align:right'>";
+      return "<input type='text' data-k='bot_name' value='" + esc(bs) + "' style='width:" + bw + "px;text-align:right'>";
     }
-    return "<input type='text' data-k='" + esc(k) + "' value='" + esc(inherit ? "" : (v == null ? "" : v)) + "'" + ph + ">";
+    return "<input type='text' data-k='" + esc(k) + "' value='" + esc(v == null ? "" : v) + "'>";
   }
 
   // v3.49（用户 m06348 第 7 条）：设置页想显示成什么名字就在这一层改——schema 里的 name 归后端
@@ -1575,7 +1679,9 @@ var DM_SPECIAL = { trigger_probability: 1 };
   function ppState(kind, sid){
     // 用户 m06706：JEV 是第三块提示词，跟决策 / 回复各存各的布局。
     kind = (kind === "reply" || kind === "jev") ? kind : "decision";
-    sid = sid === undefined ? String(scopeSid || "") : String(sid || "");
+    // 草稿缓存键统一走 ppEffectiveSid()：群聊全局 "" / 私聊全局 "pm:*" / 单会话 scopeSid，
+    // 两页切来切去也不会把群聊草稿和私聊草稿混进同一份状态。
+    sid = sid === undefined ? ppEffectiveSid() : String(sid || "");
     var key = JSON.stringify([sid, kind]);
     if(!PP_STATES[key]) PP_STATES[key] = {
       kind:kind, sid:sid, loaded:false, loading:null, layout:null, defaultLayout:null,
@@ -1589,9 +1695,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
     };
     return PP_STATES[key];
   }
-  function ppCurrent(s){ return s.sid === String(scopeSid || ""); }
+  function ppCurrent(s){ return !!s && s.sid === ppEffectiveSid(); }
   function ppHasDrafts(){
-    return Object.keys(PP_STATES).some(function(k){ return PP_STATES[k].dirty || PP_STATES[k].saving; });
+    return ppToolWrites.size > 0 ||
+      Object.keys(PP_STATES).some(function(k){ return PP_STATES[k].dirty || PP_STATES[k].saving; });
   }
   function ppPrefix(kind){ return kind === "reply" ? "rep" : (kind === "jev" ? "jev" : "dec"); }
   function ppRequest(path, body){
@@ -1602,7 +1709,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
       opts.body = JSON.stringify(body);
     }
     opts.cache = "no-store";
-    return fetch(API + path, opts).then(function(r){
+    // G1：读请求跟着当前提示词子页签走（切走就中止）；写请求留在 "page" 作用域，
+    // 不能被切页签误杀，否则刚点的保存还没回来就被扔掉。
+    var readOnly = body === undefined || path === "/prompt-preview";
+    return mdFetch(API + path, opts, readOnly ? "pane" : "page").then(function(r){
       return r.json().catch(function(){ return {}; }).then(function(d){
         if(!r.ok || !d || d.ok !== true){
           var err = new Error(String((d && (d.error || d.detail)) || ("HTTP " + r.status)));
@@ -1620,6 +1730,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
         type === "realtime_marker" || type === "dynamic_marker" || type === "dynamic" ||
         type === "system_dynamic" || type === "system_memory" || type === "system_time";
     }
+    // G2：工具调用规则与工具说明已并回单个 type=tools 模块；决策 / 回复都不再允许独立 tools_advice。
     return type === "text" || type === "identity" || type === "persona" || type === "tools" ||
       type === "realtime_marker" || type === "dynamic_marker" || type === "dynamic" ||
       type === "system_dynamic" || type === "system_memory" || type === "system_time" ||
@@ -1800,13 +1911,103 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var suffix = ppFormatPart(module && module.key);
     return suffix === "struct" || suffix === "text" || suffix === "examples" || suffix === "input";
   }
+  // 用户 m7468：自动复制生成的模板名固定带「·复制（自写）」后缀；界面上统一只显示
+  // 「原名·复制」（自写类型由来源后缀「（自定义）」说明）。只清理这个自动后缀，
+  // 不动用户自己起的名字和任何正文。
+  function ppPrettyLabel(name){
+    return String(name == null ? "" : name).replace(/·复制（自写）$/, "·复制");
+  }
   function ppAvailableRecommendations(s, forAdd){
-    if(!s.layout || s.layout.mode === "text" || (!forAdd && s.inherited)) return [];
+    if(!s.layout || s.layout.mode === "text") return [];
     var used = new Set((s.layout.modules || []).map(function(m){ return m.id; }));
     var managed = s.layout.managed_additions || [];
-    return (s.recommendations || []).filter(function(r){
+    var normal = (!forAdd && s.inherited) ? [] : (s.recommendations || []).filter(function(r){
       return !used.has(r.module.id) && (forAdd || (!r.ignored && managed.indexOf(r.module.id) < 0));
     });
+    if(forAdd) return normal;
+    // 用户 m7468：点「全部恢复默认」后，之前删掉的默认模块先进 restoreCandidates，
+    // 跟新增模块推荐卡一样高亮列出；即使这一页本来没有保存过（inherited），也要显示。
+    var out = normal.slice();
+    var seen = new Set(normal.map(function(r){ return String((r.module && r.module.id) || ""); }));
+    (s.restoreCandidates || []).forEach(function(r){
+      var id = String((r && r.module && r.module.id) || "");
+      if(!r || r.ignored || !id || used.has(id) || seen.has(id)) return;
+      seen.add(id); out.push(r);
+    });
+    return out;
+  }
+  // 用户 m7468：全部恢复默认只恢复默认模板的数量、顺序和启用状态，全部在内存草稿里完成，
+  // 不立即保存：
+  //  - 仍在布局里的默认模块（id 对得上、且没被转成自定义模板）按默认顺序回填到原槽位，
+  //    启用状态回到默认；用户改过的正文/名字不覆盖；
+  //  - type=custom 的自写模板和 id 不在默认布局里的自定义段原样保留；
+  //  - 已被删掉的默认模块放进 restoreCandidates，点推荐卡的「添加并启用」才回到布局。
+  function ppRestoreDefaultsDraft(s){
+    var out = {changed: false, missing: 0};
+    if(!s || !s.layout || s.layout.mode === "text") return out;
+    var defs = (s.defaultLayout && s.defaultLayout.modules) || [];
+    var list = s.layout.modules || [];
+    if(!defs.length) return out;
+    var defMap = Object.create(null);
+    defs.forEach(function(m, i){ if(m && m.id) defMap[String(m.id)] = {module: m, order: i}; });
+    var occupied = Object.create(null);
+    list.forEach(function(m){ if(m && m.id) occupied[String(m.id)] = true; });
+    var slots = [];
+    list.forEach(function(m, i){
+      if(!m || !m.id) return;
+      var d = defMap[String(m.id)];
+      if(d && String(m.type || "") !== "custom") slots.push(i);
+    });
+    var ordered = slots.map(function(i){ return list[i]; });
+    ordered.sort(function(a, b){ return defMap[String(a.id)].order - defMap[String(b.id)].order; });
+    for(var k = 0; k < slots.length; k++){
+      var at = slots[k];
+      if(list[at] !== ordered[k]){ list[at] = ordered[k]; out.changed = true; }
+    }
+    slots.forEach(function(i){
+      var m = list[i], d = defMap[String(m.id)] || {};
+      var want = d.module ? d.module.enabled !== false : (m.enabled !== false);
+      if((m.enabled !== false) !== want){ m.enabled = want; out.changed = true; }
+    });
+    // 用户反馈（r137）：时间段等系统段的旧 id 可能和默认 id 不同；
+    // 被改成自定义的默认段也还占着原 id。所以判断「默认段还在不在」不能只看 id：
+    //  - 同类型的时间段/记忆段算还在（不重复给候选）；
+    //  - 换了 id 的 format:xxx 框架段算还在；
+    //  - 上次恢复时用过 -restored 后缀的副本算还在。
+    function restoredId(mid, did){
+      mid = String(mid || ""); did = String(did || "");
+      if(!did) return false;
+      var base = did + "-restored";
+      if(mid === base) return true;
+      return mid.indexOf(base + "-") === 0 && /^[1-9][0-9]*$/.test(mid.slice(base.length + 1));
+    }
+    function defaultPresent(m, d){
+      if(!m || !d || !d.id || String(m.type || "") === "custom") return false;
+      if(String(m.id || "") === String(d.id)) return true;
+      if(String(m.type || "") === String(d.type || "") && restoredId(m.id, d.id)) return true;
+      if((d.type === "system_time" || d.type === "system_memory") && String(m.type || "") === d.type) return true;
+      if(d.type === "framework" && d.key && String(m.type || "") === "framework" && String(m.key || "") === String(d.key)) return true;
+      return false;
+    }
+    var candidates = [];
+    defs.forEach(function(d, i){
+      if(!d || !d.id) return;
+      for(var j = 0; j < list.length; j++){
+        if(defaultPresent(list[j], d)) return;
+      }
+      var mod = JSON.parse(JSON.stringify(d));
+      if(occupied[String(mod.id)]){
+        var base = String(mod.id) + "-restored", n = 2;
+        while(occupied[base]){ base = String(mod.id) + "-restored-" + n; n++; }
+        mod.id = base;
+        occupied[base] = true;
+      }
+      candidates.push({module: mod, restore: true, restoreOrder: i,
+        region: "system", description: "恢复默认：之前删掉的默认模块，点「添加并启用」才会回到布局。"});
+    });
+    s.restoreCandidates = candidates;
+    out.missing = candidates.length;
+    return out;
   }
   function ppTypeOptions(s, module, forAdd){
     if(ppInjected(s, module)) return "";
@@ -1937,6 +2138,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
       // 自己拆的小模块各自标清是什么，下拉一眼能分。
       // 用户 m18321 第 4 条：只在下拉里标「作者推荐」，左栏行名保持原样。
       if(label === "强化格式遵守") label += "（作者推荐）";
+      label = ppPrettyLabel(label);
       var sfxTxt = ppSuffixOf(c);
       var suffix = sfxTxt ? "（" + sfxTxt + "）" : "";
       return "<option value='" + esc(value) + "'" + (selected === value ? " selected" : "") + ">" +
@@ -1952,7 +2154,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var additions = ppAvailableRecommendations(s, true).map(function(r){
       var value = JSON.stringify(["recommendation", r.module.id]);
       return "<option value='" + esc(value) + "' data-pm-region='" + esc(r.region) + "'>" +
-        esc(r.module.label || r.module.id) + "</option>";
+        esc(ppPrettyLabel(r.module.label || r.module.id)) + "</option>";
     });
     if(additions.length) addGroups.push(["新增模块", additions]);
     return addGroups.map(function(g){
@@ -1968,7 +2170,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(st && st.loaded && st.layout && st.layout.modules){
       st.layout.modules.forEach(function(m, i){
         if(!ppModIsCustom(st, m)) return;
-        var nm = String(m.label || "自写文本"), body = String(m.content || "");
+        var nm = ppPrettyLabel(String(m.label || "自写文本")), body = String(m.content || "");
         var sig = nm + "|" + body;
         if(seen[sig]) return;
         seen[sig] = true;
@@ -2029,66 +2231,103 @@ var DM_SPECIAL = { trigger_probability: 1 };
     }
     return out;
   }
-  // 用户 m02159 图3：工具不再占一条模板，而是勾在「工具说明」段下面，注入和可调用同源。
-  // 用户 m20823：「已选 N / M」的 N 只数当前清单里存在的；名单里残留的旧名字另外算。
-  function ppToolPicked(s){
-    var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
-    var avail = {};
-    // 用户 m11792：子代理专用工具不参与「已选」计数，也不允许勾。
-    list.forEach(function(t){ if(!t.subagent_excluded) avail[String(t.name || "")] = 1; });
-    return (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String).filter(function(n){ return avail[n]; });
+  // A row combines two independent catalogs by name; permissions stay on each side.
+  function ppToolGroups(page){
+    var rows = new Map(), groups = new Map();
+    [page.decision, page.reply].forEach(function(s){
+      var defs = (s.toolDefinitions && typeof s.toolDefinitions === "object") ? s.toolDefinitions : {};
+      s.toolChoices.forEach(function(t){
+        var name = String(t.name || "");
+        if(!name) return;
+        if(!rows.has(name)) rows.set(name, {name:name, key:JSON.stringify([page.sid, name]), schema:defs[name] || null});
+        else if(!rows.get(name).schema && defs[name]) rows.get(name).schema = defs[name];
+        rows.get(name)[s.kind] = t;
+      });
+    });
+    rows.forEach(function(row){
+      var choices = [row.decision, row.reply].filter(Boolean);
+      var provider = choices.find(function(t){ return t.plugin_name || t.plugin_id; });
+      var name = String(provider && (provider.plugin_name || provider.plugin_id) || "未归属");
+      var rank = name === "未归属" ? 2 : (name === "Kira 内置" ? 1 : 0);
+      var nativeSub = choices.some(function(t){ return !!t.subagent_native; });
+      row.subagentNative = nativeSub;
+      if(nativeSub){ name = "Kira 原生"; rank = 3; }
+      if(choices.every(function(t){ return t.subagent_excluded; })){ name = "子代理专用"; rank = 4; }
+      row.description = choices[0].description || "";
+      var key = rank + ":" + name;
+      if(!groups.has(key)) groups.set(key, {name:name, rank:rank, rows:[]});
+      groups.get(key).rows.push(row);
+    });
+    page.rows = rows;
+    return Array.from(groups.values()).sort(function(a,b){
+      return a.rank - b.rank || a.name.localeCompare(b.name, "zh-CN");
+    });
   }
-  function ppToolStale(s){
-    var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
-    var avail = {};
-    list.forEach(function(t){ avail[String(t.name || "")] = 1; });
-    return (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String).filter(function(n){ return !avail[n]; });
+  function ppToolCheck(row, side, label){
+    var name = row.name, t = row[side.kind];
+    var reason = !t ? (row.subagentNative ? "未启用子代理" : "不可用") : (t.subagent_excluded ? "子代理专用" : (ppToolManaged(t) ? "托管" : ""));
+    var checked = t && !t.subagent_excluded && side.toolsSelected.indexOf(name) >= 0;
+    return "<label class='ptd-check" + (reason ? " locked" : "") + "'>" +
+      "<input type='checkbox' data-pm-tool='" + esc(name) + "' data-tool-kind='" + side.kind + "'" +
+      " aria-label='" + esc(label + " · " + name + (reason ? " · " + reason : "")) + "'" +
+      (checked ? " checked" : "") + (reason || side.saving ? " disabled" : "") + ">" +
+      (reason ? "<span>" + reason + "</span>" : "") + "</label>";
   }
-  function ppToolBox(s, module, index){
-    var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
-    var picked = (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String);
-    // 用户 m17221：按来源分三组——插件注入、Kira 原生、子代理专用；
-    // 插件注入单独成组精简，不跟同名工具或原生工具混在一起。
-    var normal = list.filter(function(t){ return !t.subagent_excluded && !t.subagent_native; });
-    var native = list.filter(function(t){ return !!t.subagent_native && !t.subagent_excluded; });
-    var locked = list.filter(function(t){ return !!t.subagent_excluded; });
-    if(!list.length) return "<div class='pm-tools-panel' hidden><div class='pm-hint'>这个会话没有可用工具，这一段会注入空清单。</div></div>";
-    function row(t, isLocked){
-      var name = String(t.name || "");
-      var on = picked.indexOf(name) >= 0;
-      var desc = String(t.description || "");
-      if(isLocked){
-        return "<div class='pm-tool pm-tool-locked pm-tool-compact' title='" + esc(desc) + "'>" +
-          "<span class='pm-tool-name'>" + esc(name) + "</span>" +
-          "<span class='pm-tool-desc'>" + esc(desc) + "</span></div>";
-      }
-      return "<label class='pm-tool pm-tool-compact" + (on ? " on" : "") + "' title='" + esc(desc) + "'>" +
-        "<input type='checkbox' data-pm-tool='" + esc(name) + "'" + (on ? " checked" : "") + ">" +
-        "<span class='pm-tool-name'>" + esc(name) + "</span>" +
-        "<span class='pm-tool-desc'>" + esc(desc) + "</span></label>";
-    }
-    function group(cls, label, tip, rows){
-      if(!rows.length) return "";
-      return "<div class='pm-tools-group " + cls + "'>" +
-        "<div class='pm-tools-group-head'><span class='pm-tools-group-name'>" + label + "</span>" +
-        "<span class='pm-tools-group-count'>" + rows.length + " 个</span>" +
-        (tip ? "<span class='pm-tools-group-tip'>" + tip + "</span>" : "") + "</div>" +
-        rows.join("") + "</div>";
-    }
-    // 用户 m9041 第 4 条：原来的 details / summary 整块撤掉——「工具清单」那行已经搬到标题，
-    // 这里只剩面板本体，默认收起；点标题由 app.js 切换 hidden。
-    return "<div class='pm-tools-panel' hidden>" +
-      "<div class='pm-tools'><div class='pm-tools-head'>" + (s.kind === "reply"
-        ? "勾哪个就把哪个写进这一段，回复链也只挂这几个工具（全不勾＝一个都不挂）。新装插件带的工具会自动勾上。"
-        : "勾哪个就把哪个写进这一段，决策链也只挂这几个工具（全不勾＝一个都不挂）。新工具要自己勾。") + "</div>" +
-      group("pm-tools-group-plugin", "插件注入", "", normal.map(function(t){ return row(t, false); })) +
-      group("pm-tools-group-native", "Kira 原生", "随子代理可用", native.map(function(t){ return row(t, false); })) +
-      group("pm-tools-group-locked", "子代理专用", "主模型拿不到，也不能勾", locked.map(function(t){ return row(t, true); })) +
-      "</div></div>";
+  function ppToolBox(page){
+    if(!page.groups || !page.groups.length) return "<div class='pm-hint'>当前范围没有可用工具。</div>";
+    return page.groups.map(function(group){
+      return "<section class='ptd-group'><h4>" + esc(group.name) + "<span>" + group.rows.length + " 个</span></h4>" +
+        group.rows.map(function(row){
+          var desc = row.description;
+          if(desc && desc.length > 180) desc = desc.slice(0, 180) + "…";
+          return "<div class='ptd-line'>" +
+            "<div class='ptd-info'><b>" + esc(row.name) + "</b>" +
+            "<span class='ptd-desc'>" + esc(desc || "暂无说明") + "</span></div>" +
+            ppToolCheck(row, page.decision, "决策") + ppToolCheck(row, page.reply, "回复") + "</div>";
+        }).join("") + "</section>";
+    }).join("");
+  }
+  function ppToolPageHtml(){
+    return "<div class='ptd-board' id='pp-tool-page'><div class='ptd-work'><section class='ptd-catalog'><div class='ptd-line ptd-labels'>" +
+      "<div class='ptd-title'><span id='ptd-scope'></span><span class='ptd-title-sep' aria-hidden='true'> · </span><span>工具名称与用途</span></div>" +
+      "<span>决策<small id='ptd-decision'></small></span><span>回复<small id='ptd-reply'></small></span>" +
+      "<button type='button' class='dmini' data-tool-action='reload'>刷新</button></div>" +
+      "<div id='ptd-notice' role='status'></div><div id='ptd-list' class='ptd-list'></div></section>" +
+      "<aside class='ptd-defs' aria-label='工具定义（只读）'><div class='ptd-defs-head'><b>工具定义</b><span>只读</span><small id='ptd-defs-count'></small></div>" +
+      "<div id='ptd-defs-list' class='ptd-defs-list'><div class='ptd-defs-empty'>正在读取工具定义…</div></div></aside></div></div>";
   }
 
-  // 用户 m9041 第 4 条：「已选 N / M」搬到标题里；勾选后 lib-2 仍按 .pm-tools-sum 和
-  // pp-toolsum-<kind> 就地更新，class 与 id 都没有变。
+  function ppToolDefsBox(page){
+    if(!page.groups || !page.groups.length) return "<div class='ptd-defs-empty'>当前范围没有工具定义。</div>";
+    return page.groups.map(function(group){
+      return "<section class='ptd-defgroup'><h4>" + esc(group.name) + "<span>" + group.rows.length + " 个</span></h4>" +
+        group.rows.map(function(row){
+          var view = row.schema, name = String(row.name || "");
+          // G4：右侧工具定义按紧凑 wire JSON 口径显示单工具字符数；旧数据没有 chars 时不显示、不乱猜。
+          var chars = view && typeof view === "object" && typeof view.chars === "number" && isFinite(view.chars) && view.chars >= 0
+            ? Math.round(view.chars) : null;
+          var head = "<summary><span class='ptd-def-name'>" + esc(name) + "</span>" +
+            (chars === null ? "" : "<span class='ptd-def-chars'>" + chars + " 字符</span>") + "</summary>";
+          if(!view || typeof view !== "object") return "<details class='ptd-def' data-ptd-def='" + esc(name) + "'>" + head +
+            "<div class='ptd-def-body'><div class='ptd-def-empty'>未取到该工具的原定义。</div></div></details>";
+          var desc = String(view.description || ""), fields = Array.isArray(view.fields) ? view.fields : [];
+          var params = fields.length ? "<div class='ptd-params'>" + fields.map(function(f){
+            var depth = Math.max(0, Math.min(8, Number(f.depth) || 0));
+            var label = String(f.path || f.name || "");
+            var meta = Array.isArray(f.constraints) ? f.constraints.map(function(x){ return esc(String(x)); }).join(" · ") : "";
+            return "<div class='ptd-param ptd-depth-" + depth + "'><div class='ptd-param-head'><code class='ptd-param-name'>" + esc(label) + "</code>" +
+              "<span class='ptd-param-type'>" + esc(String(f.type || "未标注")) + "</span>" +
+              "<span class='ptd-param-req" + (f.required ? " on" : "") + "'>" + (f.required ? "必填" : "选填") + "</span></div>" +
+              "<div class='ptd-param-desc'>" + esc(String(f.description || "未写用途")) + "</div>" +
+              (meta ? "<div class='ptd-param-meta'>" + meta + "</div>" : "") + "</div>";
+          }).join("") + "</div>" : "<div class='ptd-def-empty'>没有声明参数。</div>";
+          return "<details class='ptd-def' data-ptd-def='" + esc(name) + "'>" + head + "<div class='ptd-def-body'>" +
+            "<div class='ptd-def-section'><div class='ptd-def-label'>原说明</div><div class='ptd-def-text'>" + esc(desc || "未写说明") + "</div></div>" +
+            "<div class='ptd-def-section'><div class='ptd-def-label'>参数</div>" + params + "</div></div></details>";
+        }).join("") + "</section>";
+    }).join("");
+  }
+
   function ppToolSumText(s){
     var all = Array.isArray(s.toolChoices) ? s.toolChoices : [];
     var list = all.filter(function(t){ return !t.subagent_excluded; });
@@ -2100,11 +2339,71 @@ var DM_SPECIAL = { trigger_probability: 1 };
     return "已选 " + picked.length + " / " + list.length + (locked ? " · 子代理 " + locked : "");
   }
   function ppToolSumHtml(s){
-    // 用户 m15486（G46）：只有「已选 N / M」这一小块能点开清单，整行标题不再拦点击。
-    // 用户 m18321 第 1 条：已选与箭头合成一块按钮，整块都能点；箭头跟着转，不再只让「已选」那一小块拦点击。
     return "<button type='button' class='pm-tools-btn' data-pm-tools-toggle='1' id='pp-toolsum-" + s.kind + "'" +
-      "><span class='pm-tools-sum'>" + ppToolSumText(s) + "</span>" +
-      "<span class='pm-tools-caret' aria-hidden='true'>\u25B8</span></button>"
+      " aria-label='快捷勾选工具：" + esc(ppToolSumText(s)) + "'>" +
+      "<span class='pm-tools-sum'>" + ppToolSumText(s) + "</span>" +
+      "<span class='pm-tools-caret' aria-hidden='true'>\u25B8</span></button>";
+  }
+  // Decision/reply quick picker: each page shares its own tool list with the definitions tab.
+  // G4：快捷工具清单按插件分类，口径与工具定义页 ppToolGroups() 一致：
+  //   普通插件按中文名 → Kira 内置 → 未归属 → Kira 原生 → 子代理专用；
+  //   普通分组用稳定键 plugin_id || plugin_name || "未归属" 区分，组标题才用可读的 plugin_name。
+  function ppQuickToolGroups(list){
+    var groups = new Map();
+    (Array.isArray(list) ? list : []).forEach(function(t){
+      if(!t || typeof t !== "object") return;
+      var name = "", stable = "", rank = 0, tip = "";
+      if(t.subagent_excluded){
+        name = "子代理专用"; stable = "locked"; rank = 4; tip = "主模型拿不到，也不能勾";
+      }else if(t.subagent_native){
+        name = "Kira 原生"; stable = "native"; rank = 3; tip = "随子代理可用";
+      }else{
+        stable = String(t.plugin_id || t.plugin_name || "未归属");
+        name = String(t.plugin_name || t.plugin_id || "未归属");
+        rank = name === "未归属" ? 2 : (name === "Kira 内置" ? 1 : 0);
+      }
+      var key = String(rank) + ":" + stable;
+      if(!groups.has(key)) groups.set(key, {key:key, name:name, rank:rank, tip:tip, tools:[]});
+      groups.get(key).tools.push(t);
+    });
+    return Array.from(groups.values()).sort(function(a, b){
+      return a.rank - b.rank || String(a.name).localeCompare(String(b.name), "zh-CN") ||
+        String(a.key).localeCompare(String(b.key), "zh-CN");
+    });
+  }
+  function ppQuickToolBox(s){
+    var list = Array.isArray(s.toolChoices) ? s.toolChoices : [];
+    var picked = (Array.isArray(s.toolsSelected) ? s.toolsSelected : []).map(String);
+    if(!list.length) return "<div class='pm-tools-panel pm-reply-tools-panel' hidden><div class='pm-hint'>这个会话没有可用工具，这一段会注入空清单。</div></div>";
+    function row(t, readonly){
+      var name = String(t.name || ""), desc = String(t.description || "");
+      if(readonly){
+        return "<div class='pm-tool pm-tool-locked pm-tool-compact' title='" + esc(desc) + "'>" +
+          "<span class='pm-tool-name'>" + esc(name) + "</span>" +
+          "<span class='pm-tool-desc'>" + esc(desc) + "</span>" +
+          (t.managed ? "<span class='pm-tool-lock'>托管</span>" : "") + "</div>";
+      }
+      var on = picked.indexOf(name) >= 0;
+      return "<label class='pm-tool pm-tool-compact" + (on ? " on" : "") + "' title='" + esc(desc) + "'>" +
+        "<input type='checkbox' data-pm-tool='" + esc(name) + "'" + (on ? " checked" : "") + ">" +
+        "<span class='pm-tool-name'>" + esc(name) + "</span>" +
+        "<span class='pm-tool-desc'>" + esc(desc) + "</span></label>";
+    }
+    function group(g){
+      var rows = g.tools.map(function(t){
+        if(g.rank === 4) return row(t, true);
+        return row(t, !!t.managed);
+      });
+      if(!rows.length) return "";
+      var cls = g.rank === 4 ? "pm-tools-group-locked" : (g.rank === 3 ? "pm-tools-group-native" : "pm-tools-group-plugin");
+      return "<div class='pm-tools-group " + cls + "'>" +
+        "<div class='pm-tools-group-head'><span class='pm-tools-group-name'>" + esc(g.name) + "</span>" +
+        "<span class='pm-tools-group-count'>" + rows.length + " 个</span>" +
+        (g.tip ? "<span class='pm-tools-group-tip'>" + esc(g.tip) + "</span>" : "") + "</div>" +
+        rows.join("") + "</div>";
+    }
+    return "<div class='pm-tools-panel pm-reply-tools-panel' hidden>" +
+      "<div class='pm-tools'>" + ppQuickToolGroups(list).map(group).join("") + "</div></div>";
   }
   // 用户 m11792：子代理清单也做成勾选面板——勾上就注入，取消立即保存。
   function ppPresetExcluded(s){
@@ -2126,14 +2425,14 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(!f.ids) return "末轮设置暂不可用（只读）。" + f.error;
     if(f.error) return f.error;
     if(f.pending.size) return "正在保存末轮设置…";
-    return f.saved ? "末轮设置已保存。" : "改动立即保存。";
+    return f.saved ? "末轮设置已保存。" : "";
   }
   function ppPresetBox(s, module, index){
     var list = Array.isArray(s.subagentChoices) ? s.subagentChoices : [];
     if(!list.length) return "<div class='pm-tools-panel pm-presets-panel' hidden><div class='pm-hint'>这个会话还没有可用的子代理预设（先在子代理插件里添加并启用）。</div></div>";
     var ex = ppPresetExcluded(s);
     return "<div class='pm-tools-panel pm-presets-panel' hidden>" +
-      "<div class='pm-tools'><div class='pm-tools-head'>勾选预设即注入，取消即移除。末轮禁用工具默认关闭，开启后多轮任务的最后一轮只整理答案。所有会话的决策和回复共享此设置。" +
+      "<div class='pm-tools'><div class='pm-tools-head'>末轮禁用工具开启后，多轮任务的最后一轮会禁用工具并追加提示，要求直接整理回复。" +
       "<span class='pm-preset-final-status' role='status'>" + esc(ppPresetFinalStatus()) + "</span></div>" +
       list.map(function(p){
         var id = String(p.id || ""), on = ex.indexOf(id) < 0;
@@ -2152,26 +2451,63 @@ var DM_SPECIAL = { trigger_probability: 1 };
     if(!list.length) return "";
     var picked = ppPresetPicked(s).length;
     return "<button type='button' class='pm-tools-btn' data-pm-presets-toggle='1' id='pp-presetsum-" + s.kind + "'>" +
-      "<span class='pm-tools-sum'>已注入 " + picked + " / " + list.length + "</span>" +
+      "<span class='pm-tools-sum'>已选 " + picked + " / " + list.length + "</span>" +
       "<span class='pm-tools-caret' aria-hidden='true'>\u25B8</span></button>";
   }
 
 
   // 用户 m08755 第 6 条：实时窗改成读真正的窗口内容（只读），右边下拉选哪个群组。
   // 只是「看」和「测试用」：不写进提示词，保存的布局也不含这段正文。
+  // 试跑 / 实时窗要真实会话 sid（gm:<id> / dm:<id>），群聊提示词页优先群聊会话、
+  // 私聊提示词页优先私聊会话，免得拿错类型的样本来装配另一套全局提示词。
+  function ppSessSidList(){
+    var out = [], list = Array.isArray(sessCache) ? sessCache : [];
+    for(var i = 0; i < list.length; i++){
+      var it = list[i];
+      var sid = typeof it === "string" ? it : String((it && (it.sid || it.session_id || it.id)) || "");
+      if(sid && out.indexOf(sid) < 0) out.push(sid);
+    }
+    return out;
+  }
+  function ppPagePrefersPrivate(){
+    if(ppIsPrivateSid(scopeSid)) return true;
+    if(scopeSid) return false;
+    return curPage === "prompt_dm";
+  }
+  function ppPageFallbackSid(){
+    var list = ppSessSidList(), wantDm = ppPagePrefersPrivate();
+    for(var i = 0; i < list.length; i++){
+      if(wantDm ? ppIsPrivateSid(list[i]) : ppIsGroupSid(list[i])) return list[i];
+    }
+    // 用户 m30601 图1：找不到同类型的会话就留空，不回落到错类型的 list[0]。
+    return "";
+  }
+  function ppRealSid(sid){
+    var t = String(sid || "");
+    return /(?:^|:)(?:gm|dm):[^:]+$/.test(t) ? t : "";
+  }
   function ppRtSid(s){
-    if(s.rtSid) return String(s.rtSid);
-    return String(scopeSid || s.contextSid || dScopeSidForDecision() || "");
+    if(s && s.rtSid) return String(s.rtSid);
+    if(scopeSid) return String(scopeSid);
+    var ctx = ppRealSid(s && s.contextSid), wantDm = ppPagePrefersPrivate();
+    if(ctx && (wantDm ? ppIsPrivateSid(ctx) : ppIsGroupSid(ctx))) return ctx;
+    var fb = ppPageFallbackSid();
+    if(fb) return fb;
+    return ctx || "";
   }
   function ppRtOptions(s){
     var cur = ppRtSid(s), out = "", seen = {};
+    // 用户 m30601 图1：全局页签（群聊 / 私聊提示词）的下拉只列同类型的会话，
+    // 切页签残留的错类型 cur 不塞进下拉框；指定了具体单会话 scopeSid 时按原逻辑全列。
+    var wantDm = ppPagePrefersPrivate(), strict = !scopeSid || scopeSid === "*" || scopeSid === "pm:*";
+    function keep(sid){ return !strict || (wantDm ? ppIsPrivateSid(sid) : ppIsGroupSid(sid)); }
     (sessCache || []).forEach(function(it){
       var sid = typeof it === "string" ? it : String(it.sid || it.session_id || it.id || "");
-      if(!sid || seen[sid]) return; seen[sid] = 1;
+      if(!sid || seen[sid] || !keep(sid)) return; seen[sid] = 1;
       out += "<option value='" + esc(sid) + "'" + (sid === cur ? " selected" : "") + ">" + esc(sidLabel(sid)) + "</option>";
     });
-    if(!out) out = "<option value='" + esc(cur) + "' selected>" + esc(cur ? sidLabel(cur) : "（没有可用会话）") + "</option>";
-    else if(cur && !seen[cur]) out += "<option value='" + esc(cur) + "' selected>" + esc(sidLabel(cur)) + "</option>";
+    if(cur && !seen[cur] && keep(cur)) out += "<option value='" + esc(cur) + "' selected>" + esc(sidLabel(cur)) + "</option>";
+    if(!out) out = "<option value='' selected>（没有可用会话）</option>";
     return out;
   }
   function ppLoadWindowText(s){
@@ -2292,9 +2628,11 @@ var DM_SPECIAL = { trigger_probability: 1 };
   }
   // 用户 m16231 图2：取消勾选的几行不再受「启用」状态影响，编号照给，
   // 否则「最后一轮提醒」因为存着 enabled:false 而成了空号。
-  function ppNoCheckModule(module){
+  // 用户 m30601 图8：决策 / JEV 下本来就不注入的「角色扮演」不占连续编号。
+  function ppNoCheckModule(module, s){
     var typ = String((module && module.type) || "text");
-    if(typ === "realtime_marker" || typ === "tools" || typ === "persona" || typ === "final_hint") return true;
+    if(typ === "realtime_marker" || typ === "tools" || typ === "final_hint") return true;
+    if(typ === "persona") return !!(s && s.kind === "reply");
     if(typ === "module" && String(module.key || "") === "subagent_presets") return true;
     return false;
   }
@@ -2302,21 +2640,24 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var list = (s && s.layout && s.layout.modules) || [];
     var module = list[index];
     if(!module || String(module.type || "") === "realtime_marker" || ppModuleHidden(s, module)) return "";
-    if(!ppNoCheckModule(module) && (!ppModuleEnabled(s, module) || ppSummaryOff(s, module))) return "";
+    if(!ppNoCheckModule(module, s) && (!ppModuleEnabled(s, module) || ppSummaryOff(s, module))) return "";
     var n = 0;
     for(var i = 0; i < index; i++){
       var prev = list[i] || {};
       if(String(prev.type || "") === "realtime_marker" || ppModuleHidden(s, prev)) continue;
-      if(!ppNoCheckModule(prev) && (!ppModuleEnabled(s, prev) || ppSummaryOff(s, prev))) continue;
+      if(!ppNoCheckModule(prev, s) && (!ppModuleEnabled(s, prev) || ppSummaryOff(s, prev))) continue;
       n += 1;
     }
     return String(n + 1);
   }
-  function ppModuleHtml(s, module, index){
+  function ppModuleHtml(s, module, index, opts){
     var typ = String(module.type || "text");
     // 用户 m02993 图5：只标位置的那条「动态尾段」单行占位撤了——动态段现在是一块
     // 正经模板（能编辑、能放空）。旧布局里残留的 dynamic_marker 一律当动态段处理。
     if(typ === "dynamic_marker"){ typ = "dynamic"; }
+    // G2：独立的 tools_advice 已合并回 tools；历史脏数据残留按工具调用行安全渲染，不崩。
+    if(typ === "tools_advice"){ typ = "tools"; }
+    var inGroup = !!(opts && opts.inGroup);
     var ref = ppRef(s, module), custom = typ === "text" || typ === "custom" || typ === "dynamic";
     var isPersona = typ === "persona", isTools = typ === "tools", isIdentity = typ === "identity";
     // 用户 m11792：子代理清单是注册模块（key=subagent_presets），单独给它一个勾选面板。
@@ -2397,6 +2738,10 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 2026-11-18（J，用户 m12261）：标题后面那个橙色「自定义」小标撤掉——来源下拉已经写了「（自定义）」。
     // 用户 m03879 图3/图7：不会变的那些段标题不需要改，描述直接写在标题右边就够了。
     var editableTitle = (typ === "text" || typ === "custom");
+    // 用户 m30601 图6：决策 / JEV 的 identity 段显示成「环境信息」；回复页的「你的身份」保持不动。
+    var titleLabel = ppPrettyLabel((pluginFormat && pluginFormat.label) || module.label || "");
+    if(s && (s.kind === "decision" || s.kind === "jev") && isIdentity &&
+       (!module.label || module.label === "你的身份")) titleLabel = "环境信息";
     // 用户 m05124 图1：「你的身份」「系统动态段」标题右边的小字撤掉（右侧的位置标签已经说明清楚），
     // 实时窗那句「只标位置 · 不注入」搬进正文区右边，跟可编辑框同一行。
     var headDesc = isPersona ? (module.key ? ("人格：" + String(module.key))
@@ -2427,7 +2772,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
         ? "没选人格文件时，这一段用框架原文的人设段。"
         : "没选人格文件时这一段整段跳过，不注入任何字。";
     }else if(isTools){
-      source = "勾选注入：清单写在这一段下面";
+      source = "工具调用规则与工具说明；可用工具与说明在「工具定义」里设置";
     }else if(isPresets){
       source = "勾选注入：勾上的子代理才写进这一段";
     }else if(isRealtime){
@@ -2471,10 +2816,8 @@ var DM_SPECIAL = { trigger_probability: 1 };
     var hasSelect = !(isIdentity || isTools || isRealtime || isSystemDyn || isPlugin || isModule || isPluginSeg || isFinalHint || formatLocked);
     // 用户 m06935 图2：「原段」不再挤在标题后面，改到整行最右、字数右边。
     var descAtEnd = (headDesc === "原段" && !hasSelect && !injected);
-    // 用户 m28586 第 3 条：右边那个「编辑（存成我的模板）」按钮撤掉。规则就一句话——
-    // 直接在下面的正文框里改字，改完自动复制一份存进模板库（名字变成「原名·复制（自写）」），
-    // 默认模板一个字都不动。这里只剩「自定义模板」那块去模板库改正文的入口。
-    var convert = (typ === "custom" && module.key) ? ppButton(s,"edit_tpl","改这个模板",index,false) : "";
+    // 用户 m7468：自写模板行不再挂「改这个模板」按钮；自动复制出的名字只保留「·复制」。
+    var convert = "";
     // 用户 m20722：插件注入段这轮没抓到正文时，卡片得明说一句，不然空着像坏了。
     // 用户 m01358：两条「插件未回传正文」提示（默认模板版 / 上次抓取版）撤掉，其余提示保留。
     // 用户 m9041 第 1 条：插件段那句「这一段注入在本轮消息里…」撤掉，这一行只剩标题 / 描述 / 字数。
@@ -2513,8 +2856,20 @@ var DM_SPECIAL = { trigger_probability: 1 };
     // 拖动仍被实时窗口挡住，走不出本轮消息的动态段。
     var fixedPos = isRealtime;
     var disabledHint = providerOff || (summaryOff ? "智能裁切未开启：先在「窗口设置 → 智能裁切」里开启" : "");
+    // G1b：停用灰显走显式状态类 .pm-off（等价于原 :has(.pm-enabled input:not(:checked))），
+    // 渲染时直接按启用状态挂好；只有带启用勾选框的行才灰显，避免无勾选框的固定段被误灰。
+    var showEnable = !(isRealtime || managedSummary || isTools || isPresets || isFinalHint);
+    // G4（本轮）：无 header 文案的停用提示行用显式类挂换行样式，不再靠 :has(.pm-enabled-off)。
+    var hintClass = disabledHint ? " pm-disabled-hint" : "";
+    // G1a：可改名输入框按内容宽度展示（中文字符按两列估），配合 CSS field-sizing:content，
+    // 右侧中间空白留给 .pm-head-main 的 grab 拖动区，而不是让输入框 flex:1 铺满整行。
+    var labelShown = editableTitle ? ppPrettyLabel(module.label || "") : "";
+    var labelSize = 4;
+    for(var lci = 0; lci < labelShown.length && labelSize < 24; lci++){
+      labelSize += labelShown.charCodeAt(lci) > 0x2e7f ? 2 : 1;
+    }
     // 用户 m01358：系统段（isSysSeg）不再渲染「系统段」位置标签，改给整行挂 pm-sys 类。
-    return "<section class='pm-module" + (locked ? " pm-locked" : "") + (isPersona ? " pm-persona" : "") + (isRealtime ? " pm-realtime" : "") +
+    return "<section class='pm-module" + (locked ? " pm-locked" : "") + ((off && showEnable) ? " pm-off" : "") + hintClass + (isPersona ? " pm-persona" : "") + (isRealtime ? " pm-realtime" : "") +
       (isDynamic ? " pm-dynamic-mod" : "") + (isSystemDyn ? " pm-sysdyn" : "") +
       // 用户 m9041 第 5 条：时间段明明是动态段，别跟着系统段涂绿——单独挂 pm-dynseg 交给样式覆盖。
       // 用户 m13960 图6/图8：最后一轮提醒与智能裁切任务也按动态段的紫色标出来。
@@ -2524,8 +2879,11 @@ var DM_SPECIAL = { trigger_probability: 1 };
       (injected ? " pm-plugin" : "") +
       (isSysSeg ? " pm-sys" : "") +
       // 用户 m27871：摘要注入 / 消息层两行把说明贴到行尾，跟「插件注入」同字号、同右边界。
-      ((isModule || isFinalHint) ? " pm-tail-desc" : "") +
-      "' data-pm-module='" + index + "'>" +
+      // v17：工具说明行与子代理清单行共用同一行尾布局；之前工具说明保留空 pm-slot、
+      // 子代理清单因 pm-tail-desc 隐藏了它，两个数量下拉按钮右缘实测差 17px。
+      ((isModule || isFinalHint || isTools) ? " pm-tail-desc" : "") +
+      (inGroup ? " pm-format-item" : "") +
+      "' data-pm-module='" + index + "'" + (inGroup ? " data-pm-format-child='1'" : "") + ">" +
       "<div class='pm-module-head'><span class='pm-idx" + (fixedPos ? " pm-idx-static" : "") + "'>" + (fixedPos ? "" : "<span class='pm-grip' aria-hidden='true'>⠿</span>") + "<span class='pm-num'>" + idxNo + "</span></span>" +
         // 用户 m05290 图1/图4：行首 ⠿ + 编号是「按住可拖」的暗示，编号紧挨启用勾选框。
         // 用户 m13960 图5/图6/图7/图8：实时窗口、最后一轮提醒、工具清单、子代理清单、
@@ -2539,18 +2897,16 @@ var DM_SPECIAL = { trigger_probability: 1 };
             " aria-label='启用这一段'></label>") +
         "<div class='pm-head-main'>" +
         (isTools
-          // 用户 m9041 第 4 条：工具段直接用「工具清单」当名字，后面跟 {{tools}} 与「已选 N / M」；
-          // 点这一行就能展开 / 收起下面的勾选面板（app.js 按 data-pm-tools-toggle 处理）。
-          ? "<span class='pm-title pm-tools-title'>工具清单 " +
+          ? "<span class='pm-title pm-tools-title'>工具调用 " +
             ppTokenHtml("tools") + "</span>" +
             ppToolSumHtml(s)
           : (isPresets
             ? "<span class='pm-title pm-tools-title'>" + esc(module.label || "子代理清单") + "</span>" +
               ppPresetSumHtml(s)
           : (editableTitle
-            ? "<input class='pm-label' size='1' aria-label='模块名称' data-pm-field='label' data-pm-index='" + index + "'" +
-              " value='" + esc(module.label || "") + "'><span class='pm-pen'>🖊</span>"
-            : "<span class='pm-title'>" + esc((pluginFormat && pluginFormat.label) || module.label || "") + "</span>" +
+            ? "<input class='pm-label' size='" + labelSize + "' aria-label='模块名称' data-pm-field='label' data-pm-index='" + index + "'" +
+              " value='" + esc(labelShown) + "'><span class='pm-pen'>🖊</span>"
+            : "<span class='pm-title'>" + esc(titleLabel) + "</span>" +
               // 用户 m08763：人格行的「不可修改 · 读取自人设」挪到右侧对应块的标题栏，左栏不再重复。
               ((headDesc && !hasSelect && !injected && !descAtEnd) ? "<span class='pm-desc" + ((isModule || isFinalHint) ? " pm-desc-tail" : "") + "'>" + esc(headDesc) + "</span>" : "")))) +
         // 用户 m15486（G48）：插件注入的字数放在「插件现给」左边，整组靠右；「· 本轮消息」撤掉。
@@ -2580,9 +2936,7 @@ var DM_SPECIAL = { trigger_probability: 1 };
         "</span></div></div>" +
       modNoticeHtml +
       metaHtml +
-      // 用户 m01358（A15）：正文区整块搬去右侧预览，左栏每块只剩上面那一行。
-      // 工具段下面的勾选清单是控件、不是正文（别处没有勾工具的地方），留着。
-      (isTools ? ppToolBox(s, module, index) : (isPresets ? ppPresetBox(s, module, index) : "")) +
+      (isTools ? ppQuickToolBox(s) : (isPresets ? ppPresetBox(s, module, index) : "")) +
       foot +
 
       (!injected && !custom && !isPersona && !isTools && ref && ref.available === false && !body && ref.template ?

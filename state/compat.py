@@ -71,6 +71,20 @@ def subagent_executor_class(build):
     return None
 
 
+def main_agent_executor_class():
+    """探测主回复执行器（AgentExecutor）及 _run 异步生成器入口；不兼容时返回 None。"""
+    try:
+        mod = _module("core.agent.agent_executor")
+        cls = getattr(mod, "AgentExecutor", None)
+        if (isinstance(cls, type)
+                and inspect.isasyncgenfunction(getattr(cls, "_run", None))
+                and inspect.iscoroutinefunction(getattr(cls, "_execute_tools", None))):
+            return cls
+    except Exception:
+        return None
+    return None
+
+
 def reply_messaging_mixin(ctx):
     """Only use a standalone native mixin for an unmodified filtered flush."""
     module = _module("core.plugin.context_mixins.messaging")

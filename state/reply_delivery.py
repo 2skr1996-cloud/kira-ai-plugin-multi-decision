@@ -1,6 +1,7 @@
 """Attempt preflight with a reversible or retained service-scoped delivery barrier."""
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 from functools import wraps
 from types import SimpleNamespace
@@ -44,8 +45,11 @@ def _contains_barrier(method, barrier):
 
 
 class ReplyDeliveryGuard:
-    """Check inherited ownership before and after shared delivery.
+    """Check reply ownership before and after shared delivery.
 
+    Only the task that owns the reply attempt is checked. Background tasks
+    that merely inherit the ContextVar stay independent, unless their check
+    opts in via ``force_on_detached`` (used after plugin shutdown/reload).
     A retained barrier and its ContextVar belong to the service across reloads.
     The newest guard owns its lifecycle; retiring an older handle cannot remove
     it. Default close restores the original method. Captured callbacks remain
@@ -85,6 +89,7 @@ class ReplyDeliveryGuard:
         barrier = attributes.get(_BARRIER)
         if (barrier is not None and not getattr(barrier, "_closed", True)
                 and getattr(barrier, "filters_reference", False)
+                and getattr(barrier, "tracks_reply_actions", False)
                 and _contains_barrier(previous, barrier)):
             barrier.guard = self
             self._context = barrier.context
@@ -100,20 +105,29 @@ class ReplyDeliveryGuard:
         if barrier is not None and previous is getattr(barrier, "wrapper", None):
             previous, owned = getattr(previous, _PREVIOUS), getattr(previous, _OWN)
         barrier = SimpleNamespace(_closed=False, context=context, guard=self, wrapper=None,
-                                  filters_reference=True)
+                                  filters_reference=True, tracks_reply_actions=True)
 
         @wraps(previous)
         async def send_message_chain(*args, **kwargs):
             # Capture the service context, never a reloaded module global.
             check = context.get()
             if check is not None:
+                owner_task = getattr(check, "owner_task", None)
+                if owner_task is not None and asyncio.current_task() is not owner_task:
+                    force = getattr(check, "force_on_detached", None)
+                    if not (callable(force) and force()):
+                        check = None
+            if check is not None:
                 await check()
-                # Only workflow replies have an assistant memory message. Tool
-                # children inherit the timeout check, not a ban on their own sends.
+                # 3.5.3 removed memory_message. Match the actual parsed chain,
+                # not any tool send happening in the same task or session.
                 block = getattr(check, "blocks_reference", None)
-                if block is not None and kwargs.get("memory_message") is not None:
+                chain = kwargs.get("chain", args[1] if len(args) > 1 else None)
+                event = getattr(check, "reply_event", None)
+                is_reply = kwargs.get("memory_message") is not None or any(
+                    chain is item for item in getattr(event, "_mdp_reply_actions", ()))
+                if block is not None and is_reply:
                     session = kwargs.get("session", args[0] if args else None)
-                    chain = kwargs.get("chain", args[1] if len(args) > 1 else None)
                     if block(session, chain):
                         from core.chat.message_utils import KiraIMSentResult
                         result = KiraIMSentResult(ok=False)

@@ -69,13 +69,42 @@
   var FN_BASE_KEYS = ["decision", "jev", "reply"];
   var FN_KEYS = FN_BASE_KEYS.concat(FN_EXTRA.map(function(x){ return x.key; }));
   var FN_COLORS = { decision: "#3b82f6", jev: "#8b5cf6", reply: "#10b981" };
-  // 用户 m22998：一根柱子按 输入 / 命中 / 输出 从下往上拼三段，色相不变，靠纯度和亮度区分；
-  // 左下角图例不另加这三段（用户说不用加注释），还是只标 决策 / JEV 决策 / 回复。
+  // 柱子按 命中输入（最深）→ 未命中输入（次深）→ 输出（最浅）从下往上拼三段，色相不变。
   var FN_SEG = {
-    decision: { input: "#3b82f6", cached: "#a5c9fd", output: "#1d4ed8" },
-    jev: { input: "#8b5cf6", cached: "#cbb8fd", output: "#6d28d9" },
-    reply: { input: "#10b981", cached: "#7ce7c4", output: "#047857" }
+    decision: { cached: "#1d4ed8", input: "#3b82f6", output: "#93c5fd" },
+    jev: { cached: "#6d28d9", input: "#8b5cf6", output: "#c4b5fd" },
+    reply: { cached: "#047857", input: "#10b981", output: "#6ee7b7" }
   };
+  var BAR_MINIMAL_SEG = { cached: "#334155", input: "#64748b", output: "#cbd5e1" };
+  function _hexToRgb(hex){
+    var m = /^#([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+    if(!m) return null;
+    var n = parseInt(m[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function _rgbToHex(r, g, b){
+    var cl = function(v){ v = Math.max(0, Math.min(255, Math.round(v))); return ("0" + v.toString(16)).slice(-2); };
+    return "#" + cl(r) + cl(g) + cl(b);
+  }
+  function fnSegFromColor(hex){
+    var rgb = _hexToRgb(hex);
+    if(!rgb) return { cached: hex, input: hex, output: hex };
+    return {
+      cached: _rgbToHex(rgb[0] * 0.72, rgb[1] * 0.72, rgb[2] * 0.72),
+      input: hex,
+      output: _rgbToHex(rgb[0] + (255 - rgb[0]) * 0.46, rgb[1] + (255 - rgb[1]) * 0.46, rgb[2] + (255 - rgb[2]) * 0.46)
+    };
+  }
+  function barTopPath(x, y, w, h, r){
+    var rr = Math.max(0, Math.min(r, w / 2, h));
+    var x0 = x, x1 = x + w, y0 = y, y1 = y + h;
+    return "M" + x0.toFixed(1) + " " + y1.toFixed(1) +
+           "L" + x0.toFixed(1) + " " + (y0 + rr).toFixed(1) +
+           "Q" + x0.toFixed(1) + " " + y0.toFixed(1) + " " + (x0 + rr).toFixed(1) + " " + y0.toFixed(1) +
+           "L" + (x1 - rr).toFixed(1) + " " + y0.toFixed(1) +
+           "Q" + x1.toFixed(1) + " " + y0.toFixed(1) + " " + x1.toFixed(1) + " " + (y0 + rr).toFixed(1) +
+           "L" + x1.toFixed(1) + " " + y1.toFixed(1) + "Z";
+  }
   var FN_LABELS = { decision: "决策", jev: "JEV 决策", reply: "回复" };
   // 用户本轮第 ④ 条：额外类的名字要「先读插件名自动命名，联动的插件再单独调整」——
   // 自动命名由后端 extra_kinds 的 plugin_name / label 给，这里单独记一份「这一类属于哪个插件」，
@@ -89,32 +118,53 @@
     if(pn && lab.indexOf(pn) !== 0){ return pn + " " + lab; }
     return lab;
   }
-  // 新加进来的类只给一个主色，三段同色；FN_EXTRA 里带了 seg 就按 seg 分三段。
+  // 新加进来的类按主色自动派生「深（命中）→ 中（未命中）→ 浅（输出）」三段；FN_EXTRA 里带了 seg 就直接用。
   FN_EXTRA.forEach(function(x){
     FN_COLORS[x.key] = x.color;
     FN_LABELS[x.key] = x.label;
     FN_PLUGIN[x.key] = String(x.plugin_name || "");
-    if(x.seg){ FN_SEG[x.key] = x.seg; }
+    FN_SEG[x.key] = x.seg || fnSegFromColor(x.color);
   });
-  // 简化模式：所有柱子合成一根，颜色固定灰蓝。
+  // 极简模式：所有柱子合成一根，灰蓝系同样按 深→中→浅 堆叠三段。
   var BAR_SIMPLE_COLOR = "#64748b";
+  var BAR_MODE_KEY = "mdp_bar_mode";
   var BAR_SIMPLE_KEY = "mdp_bar_simple";
   var BAR_HIDDEN_KEY = "mdp_bar_hidden";
-  // 用户 m20864 图4：这段天数太多、分项柱挤不下了就自动简化——标记只用于卡头那枚「已自动简化」。
+  var FN_SUBAGENT = {};
+  var BAR_SIMPLE_GROUPS = [
+    { key: "__g_decision", label: "决策", color: "#3b82f6",
+      seg: { cached: "#1d4ed8", input: "#3b82f6", output: "#93c5fd" }, group: "decision" },
+    { key: "__g_reply", label: "回复", color: "#10b981",
+      seg: { cached: "#047857", input: "#10b981", output: "#6ee7b7" }, group: "reply" },
+    { key: "__g_plugin", label: "插件", color: "#ec4899",
+      seg: { cached: "#be185d", input: "#ec4899", output: "#f9a8d4" }, group: "plugin" }
+  ];
+  // 用户 m20864 图4：这段天数太多、分项柱挤不下了就自动降档——标记只用于卡头那枚「已自动简化」。
   var pricingBarAutoSimple = false;
+  var pricingBarEffMode = "simple";
   // 用户 m20864 图5：上一帧每个数据点的纵坐标，重画后按日期配对，用高度差决定曲线要不要做升降过渡。
   var pricingLineYPrev = null;
 
-
-  // 用户第 ⑦ 条：标题右边那个「简化模式」开关，状态存 localStorage，每次渲染现读。
+  // 图 1：三档互斥切换（极简模式 minimal / 简化模式 simple / 分项模式 detail），默认简化模式。
+  function barMode(){
+    try{
+      var m = localStorage.getItem(BAR_MODE_KEY);
+      if(m === "minimal" || m === "simple" || m === "detail") return m;
+    }catch(e){}
+    return "simple";
+  }
+  function barSetMode(m){
+    if(m !== "minimal" && m !== "simple" && m !== "detail") m = "simple";
+    try{ localStorage.setItem(BAR_MODE_KEY, m); }catch(e){}
+  }
   function barSimpleOn(){
-    try{ return localStorage.getItem(BAR_SIMPLE_KEY) === "1"; }catch(e){ return false; }
+    return barMode() === "minimal";
   }
   function barSetSimple(on){
-    try{ localStorage.setItem(BAR_SIMPLE_KEY, on ? "1" : "0"); }catch(e){}
+    barSetMode(on ? "minimal" : "detail");
   }
   function barToggleSimple(){
-    barSetSimple(!barSimpleOn());
+    barSetMode(barMode() === "minimal" ? "detail" : "minimal");
     paintPricingTrend();
   }
   // 用户第 ⑦ 条：图例点一下隐藏那一类柱子，状态存被隐藏的 key 数组。
@@ -135,20 +185,37 @@
     barSetHiddenKeys(cur);
     paintPricingTrend();
   }
-  // 一根柱子 = 一个 series：分项模式每类一根（图例里点掉的跳过），简化模式只有一根「合计」。
-  function barSeries(){
-    if(barSimpleOn()){
-      return [{ key: "__all", label: "合计", color: BAR_SIMPLE_COLOR, seg: null, all: true }];
+  function barSeriesForMode(mode){
+    if(mode === "minimal"){
+      return [{ key: "__all", label: "合计", color: BAR_SIMPLE_COLOR, seg: BAR_MINIMAL_SEG, group: "all", all: true }];
+    }
+    if(mode === "simple"){
+      return BAR_SIMPLE_GROUPS.slice();
     }
     var hid = barHiddenKeys();
     return FN_KEYS.filter(function(k){ return hid.indexOf(k) < 0; }).map(function(k){
-      return { key: k, label: FN_LABELS[k], color: FN_COLORS[k], seg: FN_SEG[k] || null, all: false };
+      return { key: k, label: FN_LABELS[k], color: FN_COLORS[k], seg: FN_SEG[k] || fnSegFromColor(FN_COLORS[k]), all: false };
     });
   }
-  // 用户 m22998：柱高按 输入 + 命中 + 输出 三段之和算（以前只算输入 + 输出，命中没进柱子）。
-  // 用户 m23442：kinds.input 是「含命中的总输入」，cached 只是它里面的一部分。
-  // 以前把 cached 又加了一遍，柱高多算一截、柱底命中率也跟着偏小。
-  // 这根柱子的三段、总量和钱：简化模式把各类加起来（命中率按合计的 命中 / 总输入 算）。
+  // 一根柱子 = 一个 series：极简一根合计、简化三根（决策 / 回复含子代理 / 插件）、分项每类一根。
+  function barSeries(){
+    return barSeriesForMode(barMode());
+  }
+  function barGroupKeys(group){
+    if(group === "decision") return ["decision", "jev"];
+    if(group === "reply"){
+      var out = ["reply"];
+      FN_EXTRA.forEach(function(x){ if(x && FN_SUBAGENT[x.key]) out.push(x.key); });
+      return out;
+    }
+    if(group === "plugin"){
+      var pl = [];
+      FN_EXTRA.forEach(function(x){ if(x && !FN_SUBAGENT[x.key]) pl.push(x.key); });
+      return pl;
+    }
+    return [];
+  }
+  // 用户 m22998：柱高按 输入 + 命中 + 输出 三段之和算。
   function barParts(p, s){
     var inp = 0, cac = 0, out = 0, cost = 0, priced = true, est = false;
     var add = function(b){
@@ -162,19 +229,237 @@
     };
     if(s.all){
       FN_KEYS.forEach(function(k){ add((p.kinds || {})[k]); });
+    }else if(s.group){
+      barGroupKeys(s.group).forEach(function(k){ add((p.kinds || {})[k]); });
     }else{
       add((p.kinds || {})[s.key]);
     }
     return { input: inp, cached: cac, output: out, cost: cost, tok: inp + out,
              priced: priced, estimated: est };
   }
-  // 用户第 ⑦ 条：卡头开关和图例点击都走 document 捕获阶段委托——柱图卡每次重画都是
-  // 整块 innerHTML 重建，绑在元素上的监听会跟着丢。
+  // 非分项模式下点击某根柱子，展开对应分组（决策 / 回复 / 插件 / 全部）的明细弹层。
+  var pricingDayModalState = { dayIdx: -1, dayKey: "", group: "all" };
+  function _findPricingPoint(pts, dayIdx, dayKey){
+    pts = pts || [];
+    if(dayKey){
+      for(var i = 0; i < pts.length; i++){
+        var pt = pts[i];
+        if(pt && (String(pt.key || "") === dayKey || String(pt.label || "") === dayKey)){
+          return { p: pt, idx: i };
+        }
+      }
+    }
+    if(isFinite(dayIdx) && dayIdx >= 0 && dayIdx < pts.length){
+      return { p: pts[dayIdx], idx: dayIdx };
+    }
+    return null;
+  }
+  function pricingDayGroupMeta(group){
+    if(group === "decision"){
+      return { group: "decision", label: "决策", title: "决策明细", color: "#3b82f6",
+               seg: FN_SEG.decision, keys: barGroupKeys("decision") };
+    }
+    if(group === "reply"){
+      return { group: "reply", label: "回复", title: "回复明细", color: "#10b981",
+               seg: FN_SEG.reply, keys: barGroupKeys("reply") };
+    }
+    if(group === "plugin"){
+      return { group: "plugin", label: "插件", title: "插件明细", color: "#ec4899",
+               seg: BAR_SIMPLE_GROUPS[2].seg, keys: barGroupKeys("plugin") };
+    }
+    return { group: "all", label: "全部", title: "当日明细", color: "#64748b",
+             seg: BAR_MINIMAL_SEG, keys: FN_KEYS.slice() };
+  }
+  function closePricingDayModal(){
+    var m = document.getElementById("pday-modal");
+    if(m) m.hidden = true;
+  }
+  function pricingDayModalHtml(p, group){
+    var g = (group === "decision" || group === "reply" || group === "plugin") ? group : "all";
+    var meta = pricingDayGroupMeta(g);
+    var kindsMap = (p && p.kinds) || {};
+    var sumKeys = function(keys){
+      var tok = 0, cost = 0;
+      keys.forEach(function(k){
+        var b = kindsMap[k] || {};
+        tok += (Number(b.input) || 0) + (Number(b.output) || 0);
+        cost += Number(b.cost) || 0;
+      });
+      return { tok: tok, cost: cost };
+    };
+    var dayAll = sumKeys(FN_KEYS);
+    var availGroups = ["decision", "reply", "plugin"].filter(function(gk){
+      var s = sumKeys(barGroupKeys(gk));
+      return s.tok > 0 || s.cost > 0;
+    });
+    var rows = [], tokSum = 0, hitSum = 0, inpSum = 0, uncSum = 0, outSum = 0, costSum = 0, roundsSum = 0;
+    meta.keys.forEach(function(k){
+      var b = kindsMap[k] || {};
+      var inp = Number(b.input) || 0, cac = Number(b.cached) || 0, out = Number(b.output) || 0;
+      var unc = Math.max(0, inp - cac);
+      var tok = inp + out, cost = Number(b.cost) || 0;
+      var rds = Number(b.rounds) || 0;
+      if(tok <= 0 && cost <= 0) return;
+      tokSum += tok; hitSum += cac; inpSum += inp; uncSum += unc; outSum += out; costSum += cost; roundsSum += rds;
+      rows.push({
+        key: k, label: fnFullName(k), color: FN_COLORS[k] || "#64748b",
+        subagent: !!FN_SUBAGENT[k],
+        inp: inp, unc: unc, cac: cac, out: out, tok: tok, cost: cost, rounds: rds,
+        hit: inp > 0 ? Math.min(100, cac * 100 / inp) : 0
+      });
+    });
+    rows.sort(function(a, b){ return b.tok - a.tok || b.cost - a.cost; });
+    var cur = (pricingTrend && pricingTrend.currency) ? String(pricingTrend.currency) : "";
+    var title = esc(String((p && (p.label || p.key)) || "当日"));
+    var hitAll = inpSum > 0 ? Math.min(100, hitSum * 100 / inpSum).toFixed(1) + "%" : "—";
+    var tabList = [{ g: "all", label: "全部" }];
+    availGroups.forEach(function(gk){
+      tabList.push({ g: gk, label: pricingDayGroupMeta(gk).label });
+    });
+    var tabsHtml = availGroups.length > 1
+      ? "<div class='pdm-tabs' role='tablist' aria-label='分组切换'>" + tabList.map(function(tb){
+          var active = tb.g === g;
+          return "<button type='button' class='pdm-tab" + (active ? " on" : "") + "' role='tab' aria-selected='" +
+            (active ? "true" : "false") + "' data-pdm-group='" + tb.g + "'>" + esc(tb.label) + "</button>";
+        }).join("") + "</div>"
+      : "";
+    var head = "<div class='pdm-head'>" +
+      "<span class='pdm-hdot' style='background:" + esc(meta.color) + "'></span>" +
+      "<div class='pdm-hinfo'>" +
+        "<div class='pdm-title'>" + title + " · " + esc(meta.title) + "</div>" +
+        "<div class='pdm-sub'>共 " + rows.length + " 项 · 命中率 " + hitAll + "</div>" +
+      "</div>" +
+      tabsHtml +
+      "<button type='button' class='pdm-x' data-pday-close='1' aria-label='关闭'>×</button>" +
+    "</div>";
+    var cardOpen = "<div class='pdm-card' style='--pdm-acc:" + esc(meta.color) + "' role='dialog' aria-modal='true' tabindex='-1'>";
+    if(!rows.length){
+      return cardOpen + head + "<div class='pdm-empty'>这一天「" + esc(meta.label) + "」没有可拆分的用量明细。</div></div>";
+    }
+    var tokShareTxt = (g !== "all" && dayAll.tok > 0)
+      ? ("占当日 " + (tokSum * 100 / dayAll.tok).toFixed(1) + "%")
+      : "当日合计";
+    var costShareTxt = (g !== "all" && dayAll.cost > 0)
+      ? ("占当日 " + (costSum * 100 / dayAll.cost).toFixed(1) + "%")
+      : (costSum > 0 ? "当日总价" : "未产生费用");
+    var kpis = "<div class='pdm-kpis'>" +
+      "<div class='pdm-kpi'><span class='pdm-kl'>总用量</span><b class='pdm-kv'>" + esc(fmtBig(tokSum)) + "</b><span class='pdm-ks'>" + esc(tokShareTxt) + "</span></div>" +
+      "<div class='pdm-kpi'><span class='pdm-kl'>命中率</span><b class='pdm-kv'>" + esc(hitAll) + "</b><span class='pdm-ks'>命中 " + esc(fmtBig(hitSum)) + "</span></div>" +
+      "<div class='pdm-kpi'><span class='pdm-kl'>花费</span><b class='pdm-kv'>" + esc(priceMoneyText(costSum) + (cur ? " " + cur : "")) + "</b><span class='pdm-ks'>" + esc(costShareTxt) + "</span></div>" +
+      "<div class='pdm-kpi'><span class='pdm-kl'>" + (roundsSum > 0 ? "调用轮次" : "明细项") + "</span><b class='pdm-kv'>" +
+        esc(roundsSum > 0 ? (roundsSum + " 轮") : (rows.length + " 项")) + "</b><span class='pdm-ks'>" +
+        esc(roundsSum > 0 ? (rows.length + " 个分项") : "用量分项") + "</span></div>" +
+    "</div>";
+    var ang = -Math.PI / 2, arcs = "";
+    rows.forEach(function(r){
+      var frac = tokSum > 0 ? r.tok / tokSum : 0;
+      if(frac <= 0) return;
+      if(frac >= 0.9999){
+        arcs += "<circle cx='58' cy='58' r='43' fill='none' stroke='" + esc(r.color) + "' stroke-width='18'></circle>";
+      }else{
+        arcs += "<path d='" + pieArc(58, 58, 52, 34, ang, ang + frac * Math.PI * 2) + "' fill='" + esc(r.color) + "'></path>";
+      }
+      ang += frac * Math.PI * 2;
+    });
+    var ring = "<figure class='pdm-ring'><svg viewBox='0 0 116 116' aria-hidden='true'>" + arcs + "</svg>" +
+      "<div class='pdm-ring-center'><b>" + esc(fmtBig(tokSum)) + "</b><span>token</span></div></figure>";
+    var compDen = (hitSum + uncSum + outSum) || 1;
+    var pCac = hitSum * 100 / compDen, pUnc = uncSum * 100 / compDen, pOut = outSum * 100 / compDen;
+    var segBar = "<div class='pdm-segbar'>" +
+      (hitSum > 0 ? "<i style='flex:" + hitSum + " 1 0;background:" + esc(meta.seg.cached) + "' title='命中输入 " + esc(fmtBig(hitSum)) + "'></i>" : "") +
+      (uncSum > 0 ? "<i style='flex:" + uncSum + " 1 0;background:" + esc(meta.seg.input) + "' title='未命中 " + esc(fmtBig(uncSum)) + "'></i>" : "") +
+      (outSum > 0 ? "<i style='flex:" + outSum + " 1 0;background:" + esc(meta.seg.output) + "' title='输出 " + esc(fmtBig(outSum)) + "'></i>" : "") +
+    "</div>";
+    var segLeg = "<div class='pdm-segleg'>" +
+      "<div class='pdm-segitem'><span class='pdm-segl'><i class='pdm-segd' style='background:" + esc(meta.seg.cached) + "'></i>命中输入</span><b class='pdm-segv'>" + esc(fmtBig(hitSum)) + " · " + pCac.toFixed(1) + "%</b></div>" +
+      "<div class='pdm-segitem'><span class='pdm-segl'><i class='pdm-segd' style='background:" + esc(meta.seg.input) + "'></i>未命中</span><b class='pdm-segv'>" + esc(fmtBig(uncSum)) + " · " + pUnc.toFixed(1) + "%</b></div>" +
+      "<div class='pdm-segitem'><span class='pdm-segl'><i class='pdm-segd' style='background:" + esc(meta.seg.output) + "'></i>输出</span><b class='pdm-segv'>" + esc(fmtBig(outSum)) + " · " + pOut.toFixed(1) + "%</b></div>" +
+    "</div>";
+    var comp = "<div class='pdm-comp'>" + ring + "<div class='pdm-comp-r'>" +
+      "<div class='pdm-comp-hd'><span>Token 构成</span><span class='pdm-comp-note'>对应柱段（深→浅）</span></div>" +
+      segBar + segLeg + "</div></div>";
+    var trs = rows.map(function(r){
+      var pctN = tokSum > 0 ? (r.tok * 100 / tokSum) : 0;
+      var pct = tokSum > 0 ? pctN.toFixed(1) + "%" : "—";
+      var tag = r.subagent ? "<span class='pdm-tag'>子代理</span>" : "";
+      return "<tr><td><span class='pdm-name'><span class='pdm-dot' style='background:" + esc(r.color) + "'></span>" +
+        esc(r.label) + tag + "</span></td>" +
+        "<td class='num'>" + esc(fmtBig(r.cac)) + "</td>" +
+        "<td class='num'>" + esc(fmtBig(r.unc)) + "</td>" +
+        "<td class='num'>" + esc(fmtBig(r.out)) + "</td>" +
+        "<td class='num'>" + esc(r.hit.toFixed(1) + "%") + "</td>" +
+        "<td class='num'>" + esc(priceMoneyText(r.cost)) + "</td>" +
+        "<td class='num'><div class='pdm-share'><span>" + esc(pct) + "</span>" +
+          "<span class='pdm-share-bar'><i style='width:" + Math.max(0, Math.min(100, pctN)).toFixed(1) + "%;background:" + esc(r.color) + "'></i></span></div></td></tr>";
+    }).join("");
+    var table = "<div class='pdm-table-wrap'><table class='pdm-table'><thead><tr>" +
+      "<th>分项</th><th class='num'>命中输入</th><th class='num'>未命中</th><th class='num'>输出</th>" +
+      "<th class='num'>命中率</th><th class='num'>花费" + (cur ? "(" + esc(cur) + ")" : "") + "</th><th class='num'>占比</th>" +
+      "</tr></thead><tbody>" + trs + "</tbody></table></div>";
+    return cardOpen + head + kpis + comp + table + "</div>";
+  }
+  function openPricingDayModal(dayIdx, group, dayKey){
+    var pts = (pricingTrend && pricingTrend.points) || [];
+    var hit = _findPricingPoint(pts, dayIdx, dayKey);
+    if(!hit || !hit.p) return;
+    var p = hit.p;
+    var resolvedKey = String(p.key || p.label || "");
+    var g = (group === "decision" || group === "reply" || group === "plugin") ? group : "all";
+    pricingDayModalState = { dayIdx: hit.idx, dayKey: resolvedKey, group: g };
+    var host = document.getElementById("pday-modal");
+    if(!host){
+      host = document.createElement("div");
+      host.id = "pday-modal";
+      host.addEventListener("click", function(ev){
+        var t = ev.target;
+        if(!t) return;
+        var tab = t.closest && t.closest("[data-pdm-group]");
+        if(tab){
+          var ng = tab.getAttribute("data-pdm-group") || "all";
+          var curPts = (pricingTrend && pricingTrend.points) || [];
+          var found = _findPricingPoint(curPts, pricingDayModalState.dayIdx, pricingDayModalState.dayKey);
+          if(found && found.p){
+            pricingDayModalState.dayIdx = found.idx;
+            pricingDayModalState.group = ng;
+            host.innerHTML = pricingDayModalHtml(found.p, ng);
+          }
+          return;
+        }
+        if(t === host || (t.closest && t.closest("[data-pday-close]"))){
+          closePricingDayModal();
+        }
+      });
+      document.body.appendChild(host);
+    }
+    host.innerHTML = pricingDayModalHtml(p, g);
+    host.hidden = false;
+  }
+  document.addEventListener("keydown", function(ev){
+    if(ev.key === "Escape"){ closePricingDayModal(); }
+  });
+  // 用户第 ⑦ 条：三档模式切换、图例点击与柱子点击均走 document 捕获委托。
   document.addEventListener("click", function(ev){
     var t = ev.target;
     if(!t || !t.closest){ return; }
+    var mb = t.closest("[data-barmode]");
+    if(mb){
+      var nextMode = mb.getAttribute("data-barmode");
+      if(nextMode && nextMode !== barMode()){
+        barSetMode(nextMode);
+        paintPricingTrend();
+      }
+      return;
+    }
     var sb = t.closest("[data-barsimple]");
     if(sb){ barToggleSimple(); return; }
+    var dc = t.closest("[data-dayidx]");
+    if(dc){
+      var idx = Number(dc.getAttribute("data-dayidx"));
+      var grp = dc.getAttribute("data-bargroup") || "all";
+      var dkey = dc.getAttribute("data-daykey") || "";
+      if((isFinite(idx) && idx >= 0) || dkey){ openPricingDayModal(idx, grp, dkey); }
+      return;
+    }
     var lg = t.closest(".pbl[data-fnkey]");
     if(lg){ barToggleHidden(lg.getAttribute("data-fnkey")); }
   }, true);
@@ -373,22 +658,28 @@
     var fixedRange = !pricingWinScrollable();
     var countLive = pricingLiveCounts;
     var liveTotalOf = function(list){ var t = 0; list.forEach(function(n){ t += n; }); return t; };
+    var effMode = barMode();
     var liveCounts = countLive(pts, series);
     var autoSimple = false;
     if(fixedRange){
       var fixGapAll = DAY_GAP * Math.max(0, pts.length - 1);
       var fixLive = liveTotalOf(liveCounts);
-      // 分项柱挤到 12px 以下就读不出来了，这时候整段自动简化成「一天一根合计柱」。
-      // 用户 m20864 图4：本月 / 上月这种整段区间，一天要挤两三根 26px 的柱子，柱里那两行字
-      // 和柱顶的钱全糊在一起；天数上了 20、一天又不止一根，就整段换成合计柱。
-      var spanMonth = pts.length >= 20 && fixLive > pts.length;
-      if(fixLive > 0 && (spanMonth || (plotW - fixGapAll) / fixLive < BAR_W_MIN)){
-        series = [{ key: "__all", label: "合计", color: BAR_SIMPLE_COLOR, seg: null, all: true }];
-        autoSimple = true;
-        liveCounts = countLive(pts, series);
+      // 图 1/2：固定区间分项太挤时先尝试降到 3 柱简化模式，实在挤不下再降到 1 柱极简。
+      if(effMode === "detail" && fixLive > 0 && (pts.length >= 20 && fixLive > pts.length * 3 || (plotW - fixGapAll) / fixLive < BAR_W_MIN)){
+        var simpSer = barSeriesForMode("simple");
+        var simpCounts = countLive(pts, simpSer);
+        var simpLive = liveTotalOf(simpCounts);
+        if(simpLive > 0 && (plotW - fixGapAll) / simpLive >= BAR_W_MIN){
+          series = simpSer; liveCounts = simpCounts; effMode = "simple"; autoSimple = true;
+        }else{
+          series = barSeriesForMode("minimal"); liveCounts = countLive(pts, series); effMode = "minimal"; autoSimple = true;
+        }
+      }else if(effMode === "simple" && fixLive > 0 && (plotW - fixGapAll) / fixLive < BAR_W_MIN){
+        series = barSeriesForMode("minimal"); liveCounts = countLive(pts, series); effMode = "minimal"; autoSimple = true;
       }
     }
     pricingBarAutoSimple = autoSimple;
+    pricingBarEffMode = effMode;
     var fitFrom = fixedRange ? 0 : pricingBarFitFrom(liveCounts, plotW);
     var prevPtOverride = null;
     if(fitFrom > 0){
@@ -426,39 +717,44 @@
     // 两边各空一大块，看着像给没数据的柱子留了位置。现在按实际根数排：全图柱子一样宽，
     // 天与天之间留固定空隙，整块内容在绘图区里居中；柱子多的一天自然占得宽。
     var liveTotal = liveTotalOf(liveCounts);
-    // 用户 m282 图3：柱子和天缝只铺到 layoutW，右边那段留给留白。
-    var layoutW = Math.max(0, plotW - PRICING_RIGHT_GAP);
+    // 静止态对称留白铺满全图（不限于非默认区间）；柱子宽度随可用空间自适应拉宽，避免四周大块留白。
+    var isPanning = pricingAnimDir !== 0;
+    var edgePad = isPanning ? PRICING_RIGHT_GAP : 14;
+    var layoutW = Math.max(0, plotW - (isPanning ? PRICING_RIGHT_GAP : edgePad * 2));
     var gapW = DAY_GAP, bwAll = BAR_MAX_W;
     if(liveTotal > 0){
-      if(fixedRange){
-        // 铺满窗口：柱宽和天缝按同一比例放大，柱宽最多 96、天缝最多 44；两个都顶到上限才留白。
-        var kFit = layoutW / (liveTotal * BAR_MAX_W + DAY_GAP * Math.max(0, pts.length - 1));
-        var bwF = BAR_MAX_W * kFit, gapF = DAY_GAP * kFit;
-        if(bwF > BAR_W_FIX_MAX){
-          bwF = BAR_W_FIX_MAX;
-          gapF = pts.length > 1 ? (layoutW - liveTotal * bwF) / (pts.length - 1) : DAY_GAP;
-        }
-        if(gapF > GAP_FIX_MAX){
-          gapF = GAP_FIX_MAX;
-          bwF = Math.min(BAR_W_FIX_MAX, (layoutW - gapF * Math.max(0, pts.length - 1)) / liveTotal);
-        }
-        if(gapF < DAY_GAP){ gapF = Math.max(6, Math.min(DAY_GAP, gapF)); }
-        bwAll = Math.max(3.5, bwF);
-        gapW = gapF;
-      }else{
-        bwAll = Math.max(3.5, Math.min(BAR_MAX_W, (layoutW - DAY_GAP * Math.max(0, pts.length - 1)) / liveTotal));
+      var nGaps = Math.max(0, pts.length - 1);
+      var bwCap = effMode === "minimal" ? 96 : (effMode === "simple" ? 68 : (fixedRange ? BAR_W_FIX_MAX : 48));
+      var gapMax = pts.length >= 12 ? Math.max(8, Math.min(18, layoutW * 0.013)) : Math.min(GAP_FIX_MAX, 32);
+      var kFit = layoutW / (liveTotal * BAR_MAX_W + DAY_GAP * nGaps);
+      var bwF = BAR_MAX_W * kFit;
+      var gapF = Math.min(gapMax, Math.max(6, DAY_GAP * kFit));
+      if(nGaps > 0 && liveTotal * bwF + gapF * nGaps < layoutW){
+        bwF = Math.min(bwCap, (layoutW - gapF * nGaps) / liveTotal);
+      }else if(nGaps === 0){
+        bwF = Math.min(bwCap, layoutW / liveTotal);
       }
+      if(bwF > bwCap){
+        bwF = bwCap;
+        gapF = nGaps > 0 ? Math.min(gapMax, (layoutW - liveTotal * bwF) / nGaps) : DAY_GAP;
+      }
+      if(nGaps > 0 && gapF < DAY_GAP){
+        gapF = Math.max(6, Math.min(DAY_GAP, (layoutW - liveTotal * bwF) / nGaps));
+      }
+      bwAll = Math.max(3.5, bwF);
+      gapW = Math.max(6, gapF);
     }
     var gapTotal = gapW * Math.max(0, pts.length - 1);
     var contentW = liveTotal * bwAll + gapTotal;
-    // 用户 m282 图3：柱宽顶到 38 上限时内容可能比 layoutW 宽一点点，压一压柱宽——右边留白不能被吃掉。
     if(contentW > layoutW && liveTotal > 0){
       bwAll = Math.max(3.5, (layoutW - gapTotal) / liveTotal);
       contentW = liveTotal * bwAll + gapTotal;
     }
     var dayX = [];
-    // 用户 m282 图3：内容居中不变，但右边至少空出 PRICING_RIGHT_GAP，柱子不会贴到渐隐带上。
-    var contentLeft = pricingContentLeft(plotW, padL, contentW);
+    // 静止态严格在绘图区居中，左右边距对称；翻页滑动时保留右侧留白避开渐隐带。
+    var contentLeft = isPanning
+      ? pricingContentLeft(plotW, padL, contentW)
+      : (padL + Math.max(0, (plotW - contentW) / 2));
     var accX = contentLeft;
     for(var di = 0; di < pts.length; di++){
       var dw = liveCounts[di] * bwAll;
@@ -587,7 +883,7 @@
     };
     // 用户 m20864 图4：合计模式一天只有一根柱，位置够，日期就全写出来；分项模式还是老规矩，
     // 隔几格写一个，免得字压在柱底那两行上。
-    var simpleScale = barSimpleOn() || pricingBarAutoSimple;
+    var simpleScale = pricingBarEffMode !== "detail";
     var step = Math.max(1, simpleScale ? Math.ceil(pts.length * 42 / Math.max(1, plotW))
                                        : Math.ceil(pts.length / 16));
     // 用户 m18000：pad 天跟可见窗口一起画，只是摆在裁切框外；vi 是它在可见窗口里的下标。
@@ -632,33 +928,43 @@
         var x = x0 + j * bw;
         var h = Math.max(1.5, plotH * v / tokTop);
         var y = padT + plotH - h;
-        // 用户 m22998：从下往上 输入 → 命中 → 输出，三段严丝合缝拼成一根柱子。
-        var segCol = s.seg || {};
-        // 输入段扣掉命中的那部分，三段加起来正好是「总输入 + 输出」，命中不会被画两遍。
+        // 自下而上：命中输入（最深）→ 未命中输入（次深）→ 输出（最浅），整根柱子包在一个 <g> 里统一点击/悬停。
+        var segCol = s.seg || fnSegFromColor(s.color);
         var segUnc = Math.max(0, kb.input - kb.cached);
         var segs = [
-          { key: "input", n: segUnc },
           { key: "cached", n: kb.cached },
+          { key: "input", n: segUnc },
           { key: "output", n: kb.output }
         ];
+        var liveSegs = segs.filter(function(sg){ return sg.n > 0; });
+        if(!liveSegs.length){ liveSegs = [{ key: "input", n: v || 1 }]; }
         var segSum = 0;
-        segs.forEach(function(sg){ segSum += sg.n; });
+        liveSegs.forEach(function(sg){ segSum += sg.n; });
         if(segSum <= 0){ segSum = v || 1; }
         var accH = 0;
-        if(s.all){
-          // 简化模式：三段同色，直接画一整根，省得同色段之间留缝。
-          bBuf += "<rect class='pbar' x='" + x.toFixed(1) + "' y='" + y.toFixed(1) + "' width='" + bw.toFixed(1) +
-                  "' height='" + (h + 0.35).toFixed(1) + "' fill='" + s.color + "'></rect>";
-        }else{
-          segs.forEach(function(sg){
-            if(sg.n <= 0){ return; }
-            var sh = h * sg.n / segSum;
-            var sy = padT + plotH - accH - sh;
+        var canClickCol = !isPad && pricingBarEffMode !== "detail";
+        var colGrp = s.all ? "all" : (s.group || "all");
+        var origDayIdx = fitFrom + vi;
+        var colKey = String(p.key || p.label || "");
+        bBuf += canClickCol
+          ? "<g class='pbar-col' data-dayidx='" + origDayIdx + "' data-daykey='" + esc(colKey) + "' data-bargroup='" + esc(colGrp) + "' role='button' aria-label='" + esc((p.label || "") + " " + s.label + " 明细") + "'>"
+          : "<g class='pbar-col-static'>";
+        liveSegs.forEach(function(sg, si){
+          var sh = h * sg.n / segSum;
+          var sy = padT + plotH - accH - sh;
+          var isTop = si === liveSegs.length - 1;
+          var segFill = segCol[sg.key] || s.color;
+          var drawH = isTop ? sh : (sh + 0.35);
+          var topR = Math.min(2.5, bw / 4, sh / 2);
+          if(isTop && sh >= 3 && topR >= 0.6){
+            bBuf += "<path class='pbar' d='" + barTopPath(x, sy, bw, drawH, topR) + "' fill='" + segFill + "'></path>";
+          }else{
             bBuf += "<rect class='pbar' x='" + x.toFixed(1) + "' y='" + sy.toFixed(1) + "' width='" + bw.toFixed(1) +
-                    "' height='" + (sh + 0.35).toFixed(1) + "' fill='" + (segCol[sg.key] || s.color) + "'></rect>";
-            accH += sh;
-          });
-        }
+                    "' height='" + drawH.toFixed(1) + "' fill='" + segFill + "'></rect>";
+          }
+          accH += sh;
+        });
+        bBuf += "</g>";
         // 用户 m23216：这根柱子自己的 token 和自己的命中率，横着写在这根柱子底部。
         // 柱子太窄、两行字放不下就不写（窄的时候柱顶还有钱，悬浮里也还有数）。
         var moneyInPin = false;
@@ -822,17 +1128,12 @@
     var panPx = pricingAnimDir ? (pricingPanFrom || 0) - panShift : 0;
     var panExtra = pricingPanLineExtra(panPx, panHasDelta, slot);
     var linePts2 = linePts.slice();
-    if(linePts2.length > 1){
+    // 静止态只在当前展示范围内画折线（不再连到上月最后一天或向右侧外延）；
+    // 仅在滚轮翻页动画期间才延伸线头衔接划入/划出的日子。
+    if(isPanning && !fixedRange && linePts2.length > 1){
       var clampY = function(y){ return Math.max(padT, Math.min(padT + plotH, y)); };
-      // 用户 m17450：外延距离按真实位移算，不再用平均槽宽。
-      // 用户 m32065：位移有方向，两头不能共用同一个数——往后翻（panPx 为负）时，
-      // 旧的 (panDelta + |panFrom|) 算出来是负数，lx 落进裁切框里面，
-      // 线头就在图上多出一小截，滑到一半还断；现在左边按 max(0, panPx)、右边按 max(0, -panPx) 各算各的。
       var lx = padL - panExtra.left;
-      // 用户 m08952：左端要接上真实的前一天。以前拿前两个点反推，11-08 比 11-09 低，
-      // 反推出来是个假低点，滚轮翻过去线会跳一下。后端把窗口前后各一天一起给了。
       var costY = function(c){ return clampY(padT + plotH - plotH * (Number(c) || 0) / costScale); };
-      // 用户 m18000：左边已经垫了 pad 天，就不用再拿 d.prev 补锚点了。
       var prevPt = padN > 0 ? null : (fitFrom > 0 ? prevPtOverride : ((d.prev && Number(d.prev.tokens) > 0) ? d.prev : null));
       var la = linePts2[0], lb = linePts2[1];
       var lk = (lb[1] - la[1]) / ((lb[0] - la[0]) || 1);
@@ -873,16 +1174,24 @@
     // 简化模式只有一根合计柱，图例也只留「合计」+「花费（右轴）」。
     var hidKeys = barHiddenKeys();
     var legend = "<div class='pbar-legend'>" +
-      ((barSimpleOn() || pricingBarAutoSimple)
-        ? "<span class='pbl'><i class='pbl-s' style='background:" + BAR_SIMPLE_COLOR + "'></i>合计</span>"
+      (pricingBarEffMode === "minimal"
+        ? "<span class='pbl'><i class='pbl-s' style='background:" + BAR_SIMPLE_COLOR + "'></i>合计</span>" +
+          "<span class='pbl pbl-hint'>点柱看明细</span>"
+        : pricingBarEffMode === "simple"
+          ? "<span class='pbl'><i class='pbl-s' style='background:#3b82f6'></i>决策</span>" +
+            "<span class='pbl'><i class='pbl-s' style='background:#10b981'></i>回复（含子代理）</span>" +
+            "<span class='pbl'><i class='pbl-s' style='background:#ec4899'></i>插件</span>" +
+            "<span class='pbl pbl-hint'>点柱看明细</span>"
         : FN_KEYS.map(function(k){
             var off = hidKeys.indexOf(k) >= 0;
             return "<span class='pbl" + (off ? " off" : "") + "' data-fnkey='" + esc(k) + "' title='点一下隐藏 / 显示'>" +
               "<i class='pbl-s' style='background:" + FN_COLORS[k] + "'></i>" + esc(FN_LABELS[k]) + "</span>";
           }).join("")) +
       "<span class='pbl-sep'></span>" +
+      "<span class='pbl pbl-seg-tip' title='每根柱子自下而上：最深=命中输入，次深=未命中输入，最浅=输出'>" +
+        "<i class='pbl-stack'></i>深→浅：命中 / 未命中 / 输出</span>" +
+      "<span class='pbl-sep'></span>" +
       "<span class='pbl'><i class='pbl-l'></i>花费（右轴）</span>" +
-      // 用户 m20864 图2：花费右侧补两枚色块，说明柱子后面那层底色是什么意思。
       "<span class='pbl-sep'></span>" +
       "<span class='pbl'><i class='pbl-s wk'></i>周末</span>" +
       "<span class='pbl'><i class='pbl-s hd'></i>节假日</span>" +
@@ -927,25 +1236,27 @@
     // 用户 m19461 第 4 条：左右两侧淡出——滚到边上的柱子直接消失太突兀，用一层遮罩把
     // 绘图区两端各 46px 渐隐掉。遮罩只盖绘图内容，两根轴和刻度在裁切框外面，不受影响。
     // 用户 m20864 图5：渐隐带从 46px 加宽到 72px，柱子滑到边上有一段看得见的淡出，而不是到边就没了。
-    var fadeF = pricingFadeFrac(plotW, 72);
-    // 用户 m282 图3：右侧渐隐收进留白里，今天那根柱子整根都在渐隐带外。
-    var fadeR = Math.min(fadeF, pricingFadeFrac(plotW, PRICING_RIGHT_GAP - 8));
+    var fadeF = isPanning ? pricingFadeFrac(plotW, 72) : 0;
+    var fadeR = isPanning ? Math.min(fadeF, pricingFadeFrac(plotW, PRICING_RIGHT_GAP - 8)) : 0;
     var clip = "<defs><clipPath id='pclip'><rect x='" + padL + "' y='0' width='" + (W - padL - padR) +
                "' height='" + H + "'/></clipPath>" +
-               "<linearGradient id='pfadeg' x1='0' y1='0' x2='1' y2='0'>" +
-               "<stop offset='0' stop-color='#fff' stop-opacity='0'/>" +
-               "<stop offset='" + fadeF.toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
-               "<stop offset='" + (1 - fadeR).toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
-               "<stop offset='1' stop-color='#fff' stop-opacity='0'/>" +
-               "</linearGradient>" +
-               "<mask id='pfade' maskUnits='userSpaceOnUse' x='" + padL + "' y='0' width='" + (W - padL - padR) +
-               "' height='" + H + "'>" +
-               "<rect x='" + padL + "' y='0' width='" + (W - padL - padR) + "' height='" + H +
-               "' fill='url(#pfadeg)'/></mask></defs>";
+               (isPanning
+                 ? "<linearGradient id='pfadeg' x1='0' y1='0' x2='1' y2='0'>" +
+                   "<stop offset='0' stop-color='#fff' stop-opacity='0'/>" +
+                   "<stop offset='" + fadeF.toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
+                   "<stop offset='" + (1 - fadeR).toFixed(4) + "' stop-color='#fff' stop-opacity='1'/>" +
+                   "<stop offset='1' stop-color='#fff' stop-opacity='0'/>" +
+                   "</linearGradient>" +
+                   "<mask id='pfade' maskUnits='userSpaceOnUse' x='" + padL + "' y='0' width='" + (W - padL - padR) +
+                   "' height='" + H + "'>" +
+                   "<rect x='" + padL + "' y='0' width='" + (W - padL - padR) + "' height='" + H +
+                   "' fill='url(#pfadeg)'/></mask>"
+                 : "") +
+               "</defs>";
     return "<svg class='pchart-svg' viewBox='0 0 " + W + " " + H + "' role='img' aria-label='按天的 token 与花费'>" +
       clip +
       "<g class='pax'>" + grid + "</g>" +
-      "<g class='pclipwrap' clip-path='url(#pclip)' mask='url(#pfade)'>" +
+      "<g class='pclipwrap' clip-path='url(#pclip)'" + (isPanning ? " mask='url(#pfade)'" : "") + ">" +
       "<g class='" + plotCls + "'" + panStyle + ">" + padGroup + bands + bars + "<g class='plinewrap'>" + line + lineDots + "</g>" + dots + labels + "</g>" +
       "</g>" +
       // 用户 m22781：左上角除峰值再给这段的 token 总量，右上角除峰值再给这段的花费总价，跟着区间一起变。
@@ -1242,7 +1553,8 @@
         label: agent || String(x.label || (old && old.label) || key),
         short: agent || String(x.short || (old && old.short) || x.label || key),
         color: String((old && old.color) || x.color || "#64748b"),
-        plugin_name: agent || String(x.plugin_name || (old && old.plugin_name) || "")
+        plugin_name: agent || String(x.plugin_name || (old && old.plugin_name) || ""),
+        subagent: !!x.subagent
       });
     });
     return want;
@@ -1255,7 +1567,9 @@
     var want = pricingExtraKinds(list);
     if(!want) return false;
     var sig = function(arr){
-      return arr.map(function(x){ return x.key + "|" + x.label + "|" + x.short + "|" + x.color + "|" + (x.plugin_name || ""); }).join(",");
+      return arr.map(function(x){
+        return x.key + "|" + x.label + "|" + x.short + "|" + x.color + "|" + (x.plugin_name || "") + "|" + (x.subagent ? 1 : 0);
+      }).join(",");
     };
     if(sig(want) === sig(FN_EXTRA)){ return false; }
     FN_EXTRA.length = 0;
@@ -1263,15 +1577,21 @@
     FN_KEYS.length = 0;
     FN_BASE_KEYS.forEach(function(k){ FN_KEYS.push(k); });
     want.forEach(function(x){ FN_KEYS.push(x.key); });
-    // 后端不再报的类，插件名也要跟着清掉，别让图例 title 挂着上一个插件的名字。
+    // 后端不再报的类，插件名和分段色也跟着清掉，别让图例 title 挂着上一个插件的名字。
     Object.keys(FN_PLUGIN).forEach(function(k){
-      if(FN_KEYS.indexOf(k) < 0){ delete FN_PLUGIN[k]; }
+      if(FN_KEYS.indexOf(k) < 0){
+        delete FN_PLUGIN[k];
+        delete FN_SUBAGENT[k];
+        if(FN_BASE_KEYS.indexOf(k) < 0) delete FN_SEG[k];
+      }
     });
     want.forEach(function(x){
       FN_COLORS[x.key] = x.color;
       FN_LABELS[x.key] = x.label;
       FN_SHORT[x.key] = x.short;
       FN_PLUGIN[x.key] = x.plugin_name;
+      FN_SUBAGENT[x.key] = !!x.subagent;
+      FN_SEG[x.key] = fnSegFromColor(x.color);
     });
     return true;
   }
@@ -1628,14 +1948,14 @@
     var spanHtml = htmlRollText("trendSpan", pricingTrendSpanText());
     // 用户 m09408：弹层要跟着按钮走，所以放进按钮所在的 span 里——span 是 position:relative，弹层以它为定位祖先。
     // 用户第 ⑦ 条：区间按钮右边加「简化模式」开关——简化时所有柱子合成一根。
-    var simpleOn = barSimpleOn();
-    // 用户 m20864 图4：整月区间自动简化的时候不挂这个开关——手动切回分项也还是合计柱，
-    // 按钮点了没反应更让人糊涂，卡头留着「已自动简化」那枚标记就够。
-    var simpleBtn = pricingBarAutoSimple ? "" : "<button type='button' class='prb pchart-simple" + (simpleOn ? " on" : "") +
-      "' data-barsimple='1' title='" + (simpleOn ? "恢复按功能分项的柱子" : "把所有柱子合成一根") + "'>" +
-      (simpleOn ? "分项模式" : "简化模式") + "</button>";
+    var curMode = barMode();
+    var simpleBtn = "<span class='pbar-modes' role='group' aria-label='柱图模式'>" +
+      "<button type='button' data-barmode='minimal' class='" + (curMode === "minimal" ? "on" : "") + "' title='每天合成一根总柱，点击柱子查看分项'>极简模式</button>" +
+      "<button type='button' data-barmode='simple' class='" + (curMode === "simple" ? "on" : "") + "' title='保留决策 / 回复（含子代理）/ 插件三根柱，点击柱子查看分项'>简化模式</button>" +
+      "<button type='button' data-barmode='detail' class='" + (curMode === "detail" ? "on" : "") + "' title='按每个功能、子代理和插件分别画柱'>分项模式</button>" +
+      "</span>";
     var autoBadge = pricingBarAutoSimple
-      ? "<span class='pchart-auto' title='这段天数太多，柱子自动合成一天一根合计柱'>已自动简化</span>" : "";
+      ? "<span class='pchart-auto' title='这段天数太多，已自动降档避免拥挤'>已自动简化</span>" : "";
     return "<div class='pchart-h'><b>用量与花费</b><span class='pchart-sub'>" + spanHtml + autoBadge + "</span>" +
       "<span class='prange pchart-range' id='p-trend-range'>" + pricingTrendRangeHtml() +
       (pricingCal.open ? pricingTrendPopHtml() : "") + "</span>" + simpleBtn + "</div>" +
@@ -2334,8 +2654,12 @@
              "<input type='checkbox' id='bd-hide-seg'><span class='tr' data-on='开启' data-off='关闭'></span></label>" +
            "</div></div>" +
            "<div class='bd-scroll' id='bd-scroll'><div id='bd-track'>" +
-             "<div class='bd-chart' id='bd-chart'></div>" +
-             "<div class='bd-axis' id='bd-axis'></div>" +
+             // Y 轴刻度尺搬到图外面左侧单独一列，第一段的月亮按钮不再被它压住 / 挤歪。
+             "<div class='bd-plot'>" +
+               "<div class='bd-ys' id='bd-ys'></div>" +
+               "<div class='bd-chart' id='bd-chart'></div>" +
+               "<div class='bd-axis' id='bd-axis'></div>" +
+             "</div>" +
            "</div></div>" +
            "<div class='bd-list' id='bd-list'></div>" +
            // v3.71（用户第 7 条）：动态调整那几项平铺在曲线说明下面一行
@@ -2350,7 +2674,7 @@
       : "<circle cx='12' cy='12' r='4'/><path d='M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5'/>";
     return "<button type='button' class='bd-moon' data-moon='" + idx +
       "' title='" + label + "' aria-label='" + label + "' aria-pressed='" + !!band.rest + "'>" +
-      "<svg class='bd-moon-icon' aria-hidden='true' viewBox='0 0 24 24' width='16' height='16' " +
+      "<svg class='bd-moon-icon' aria-hidden='true' viewBox='0 0 24 24' width='13' height='13' " +
       "fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>" +
       icon + "</svg><span>" + state + "</span></button>";
   }
@@ -2371,7 +2695,6 @@
       var width = widths[idx], size = sizes[idx], compact = width < size.full;
       var tiny = width < 40; // 32px 图标按钮，左右各留 4px
       button.classList.toggle("compact", compact);
-      button.classList.toggle("below-scale", idx === 0 && !tiny && width < (compact ? 40 : size.full) + 38);
       button.parentElement.classList.toggle("tiny", tiny);
       button.parentElement.classList.toggle("no-tag", tiny || width < size.pill);
     });
@@ -2412,6 +2735,8 @@
     var chart = document.getElementById("bd-chart");
     if(!chart || !bandBands) return;
     var axis = document.getElementById("bd-axis");
+    // Y 轴刻度尺挂在 #bd-chart 外面左侧的 #bd-ys 上（见 bandsBlockHtml），不再写进图里。
+    var ys = document.getElementById("bd-ys");
     var list = document.getElementById("bd-list");
     var dynTag = (trgVal() === "adaptive") && bandsActive();
     // 曲线、胶囊和悬停共用当前概率，不能把休息值或调参值写回原始段。
@@ -2464,8 +2789,8 @@
     });
     // v3.70（用户 m21533 第 4 条）：鼠标停在图上时显示的竖虚线（要切开的位置）
     html += "<div class='bd-cut' id='bd-cut' hidden></div>";
-    // v3.75（用户本轮第 1 条）：Y 轴刻度尺与「停在哪个位置显示这个位置的条数」的小气泡
-    html += "<div class='bd-ys'>" + ysHtml + "</div>";
+    // v3.75（用户本轮第 1 条）：Y 轴刻度尺不再塞进图里，改写到图左边的 #bd-ys（top% 算法不变，仍跟 .bd-hgrid 对齐）
+    if(ys) ys.innerHTML = ysHtml;
     html += "<div class='bd-tip' id='bd-tip' hidden></div>";
     chart.innerHTML = html;
     spreadBandTags(chart);

@@ -8,6 +8,8 @@ class ImageLabel(dict):
     """用类型区分程序标记和群友原话；JSON 中只有 type/text。"""
 
     def __init__(self, number, anchor, *, repeat=False, omitted=False, note="", sticker=False):
+        self.number = number
+        self.omitted = omitted
         self.anchor = anchor
         self.repeat = repeat
         self.note = note
@@ -19,6 +21,17 @@ class ImageLabel(dict):
         else:
             text = "〔同图 #%d〕" % number if repeat else "〔图 #%d〕" % number
         super().__init__(type="text", text=text)
+
+    def reanchor(self, anchor):
+        """Return a copy bound to a new (mid, path) anchor after row merging."""
+        return ImageLabel(
+            self.number,
+            anchor,
+            repeat=self.repeat,
+            omitted=self.omitted,
+            note=self.note,
+            sticker=self.sticker,
+        )
 
 
 #: 本人图片占位超出已附张数（或图被限掉）时，原位置换成这句未附说明。

@@ -19,6 +19,53 @@ _MODEL_LIMIT = 3
 _OBSERVED = OrderedDict()
 
 
+# The host guard (KiraAI 3.5.2 ProviderManager._guard_model_call.prepare_call)
+# shallow-copies LLMRequest and rebuilds only messages; these containers stay
+# shared. Private wrapper markers (reply media, hints) are deliberately ignored.
+_REQUEST_TWIN_FIELDS = ("user_prompt", "system_prompt", "tool_set", "tools",
+                        "tool_funcs", "tool_choice")
+
+
+def _same_call_request(candidate, original):
+    """The executor's request itself, or the shallow-copy twin the host guard
+    hands to a probe wrapper that was installed before the client was wrapped.
+
+    prepare_call does ``prepared = copy.copy(request)`` and then replaces only
+    ``prepared.messages``, so every prompt/tool container is still the very
+    same object. An independent request built by a tool has its own
+    containers and therefore cannot match; a deep copy or a plain alias of
+    the message list does not either.
+    """
+    if candidate is original:
+        return True
+    if candidate is None or original is None or type(candidate) is not type(original):
+        return False
+    try:
+        copied = vars(candidate)
+        own = vars(original)
+    except Exception:
+        return False
+    if not isinstance(copied, dict) or not isinstance(own, dict):
+        return False
+    if "messages" not in copied or "messages" not in own:
+        return False
+    # prepare_call always rebuilds messages; a plain shallow alias is not its twin.
+    if copied["messages"] is own["messages"]:
+        return False
+    anchored = False
+    for name in _REQUEST_TWIN_FIELDS:
+        if name not in copied or name not in own:
+            continue
+        value = copied[name]
+        if value is not own[name]:
+            return False
+        if value is not None and not isinstance(value, (str, bytes, int, float, bool)):
+            anchored = True
+    # Require one shared non-trivial container so two requests with only
+    # default/primitive fields can never look like a twin.
+    return anchored
+
+
 def preset_name(ctx, preset_id):
     store = getattr(getattr(ctx, "subagent_mgr", None), "presets", None)
     if not preset_id or not callable(getattr(store, "get", None)):
@@ -35,7 +82,8 @@ def session_preset(data):
 
 
 def subagent_for_request(request):
-    """Recognize only the executor's own request, not a call made by a tool."""
+    """Recognize the executor's own request (or the host guard's shallow-copy
+    twin), not a call made by a tool."""
     if request is None:
         return None
     frame = sys._getframe(1)
@@ -48,7 +96,7 @@ def subagent_for_request(request):
         frame = frame.f_back
     else:
         return None
-    if frame.f_locals.get("request") is not request:
+    if not _same_call_request(request, frame.f_locals.get("request")):
         return None
     event = getattr(frame.f_locals.get("ctx"), "event", None)
     child = getattr(event, "agent_session", None)

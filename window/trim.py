@@ -188,14 +188,19 @@ def _split_head(orig: Any, kept: Any) -> Any:
 
 
 
-def clean_orphans(messages: List[Any]) -> int:
-    """从头部删掉悬空的 tool 消息和没人应答的 tool_calls，返回删掉的条数。"""
+def clean_orphans(messages: List[Any], removed_out: Optional[List[Any]] = None) -> int:
+    """从头部删掉悬空的 tool 消息和没人应答的 tool_calls，返回删掉的条数。
+
+    removed_out 给了列表时，把摘掉的原始消息按顺序追加进去（裁切摘要 / 记录要）。
+    """
     removed = 0
     while messages:
         head = messages[0]
         role = _get(head, "role") or ""
         if role == "tool":
-            messages.pop(0)
+            _gone = messages.pop(0)
+            if removed_out is not None:
+                removed_out.append(_gone)
             removed += 1
             continue
         if role == "assistant":
@@ -212,11 +217,89 @@ def clean_orphans(messages: List[Any]) -> int:
                         answered = True
                         break
                 if not answered:
-                    messages.pop(0)
+                    _gone = messages.pop(0)
+                    if removed_out is not None:
+                        removed_out.append(_gone)
                     removed += 1
                     continue
         break
     return removed
+
+
+#: 「去噪后同轮保护」：同一人连续说话、相邻两条不超过这么多秒，算同一轮。
+TURN_GAP_SECONDS = 120
+_TURN_TS_LONG_RE = re.compile(r"^\[[A-Z][a-z]{2}\s+\d{1,2}\s+\d{4}\s+(\d{1,2}):(\d{2})")
+_TURN_TS_ISO_RE = re.compile(r"^\[\d{4}-\d{1,2}-\d{1,2}[ T](\d{1,2}):(\d{2})")
+_TURN_TS_MD_RE = re.compile(r"^\[\d{1,2}-\d{1,2}\s+(\d{1,2}):(\d{2})")
+_TURN_TS_HM_RE = re.compile(r"^\[(\d{1,2}):(\d{2})")
+
+
+def _turn_clock_of(msg: Any):
+    """消息头 [时间] 的「当天第几分钟」；读不到返回 None。"""
+    text = _text_of(_get(msg, "content")).lstrip()
+    for rx in (_TURN_TS_LONG_RE, _TURN_TS_ISO_RE, _TURN_TS_MD_RE, _TURN_TS_HM_RE):
+        m = rx.match(text)
+        if not m:
+            continue
+        try:
+            hh, mm = int(m.group(1)), int(m.group(2))
+        except (TypeError, ValueError):
+            return None
+        if 0 <= hh < 24 and 0 <= mm < 60:
+            return hh * 60 + mm
+        return None
+    return None
+
+
+def turn_groups(messages: List[Any], sender_fn, gap_seconds: float = TURN_GAP_SECONDS):
+    """去噪后的窗口里，「同一人、时间很近」的连续 user 消息算一轮（用户 m30556 图4/5）。
+
+    只把相邻的 user 消息续上：中间夹了 assistant / tool、换了人、或时间读不出来，
+    就断开另起一组。返回按时间排好的 [起, 止) 下标组。
+    """
+    groups: List[List[int]] = []
+    start, cur_who, cur_clock = -1, "", None
+    for i, msg in enumerate(messages or []):
+        who, clock = "", None
+        if str(_get(msg, "role") or "") == "user":
+            try:
+                who = str(sender_fn(msg) or "")
+            except Exception:
+                who = ""
+            clock = _turn_clock_of(msg)
+        join = (start >= 0 and bool(who) and who == cur_who and clock is not None
+                and cur_clock is not None
+                and ((clock - cur_clock) % (24 * 60)) <= gap_seconds / 60.0)
+        if join:
+            cur_clock = clock
+            continue
+        if start >= 0:
+            groups.append([start, i])
+        if who and clock is not None:
+            start, cur_who, cur_clock = i, who, clock
+        else:
+            start, cur_who, cur_clock = -1, "", None
+    if start >= 0:
+        groups.append([start, len(messages or [])])
+    return groups
+
+
+def _protect_turn_cut(messages, cut: int, sender_fn, gap_seconds: float,
+                      keep: int, tolerance: float) -> int:
+    """切点落在一轮中间时：整轮留下；要补回太多（超过容差）就整轮丢掉。
+
+    整轮丢掉会让剩下的量比 keep 少超过容差（比如 55 条同分钟刷屏、keep 30，
+    丢了就空了）时退回原切点——不能因为保护反而把上下文裁光。
+    """
+    for start, end in turn_groups(messages, sender_fn, gap_seconds):
+        if start < cut < end:
+            if cut - start <= max(1, int(keep * tolerance)):
+                return start
+            rest = sum(weight_of(m) for m in messages[end:])
+            if keep - rest > max(1, int(keep * tolerance)):
+                return cut
+            return end
+    return cut
 
 
 def trim_by_count(
@@ -226,6 +309,8 @@ def trim_by_count(
     protect: bool = True,
     user_only: bool = False,
     removed_out: Optional[List[Any]] = None,
+    turn_sender_fn=None,
+    turn_gap_seconds: float = TURN_GAP_SECONDS,
 ) -> int:
     """按「计入条数」裁切：留下最新 keep 条计入的消息，工具往返跟着对话一起留。
 
@@ -277,6 +362,9 @@ def trim_by_count(
             if is_cut_boundary(messages[i]):
                 cut = i
                 break
+    # 用户 m30556 图4/5：去噪后同一人时间很近的几条算「一轮」，切点不能落在一轮中间。
+    if cut > 0 and part is None and turn_sender_fn is not None:
+        cut = _protect_turn_cut(messages, cut, turn_sender_fn, turn_gap_seconds, keep, tolerance)
     kept = messages[cut:]
     if part is not None:
         kept[0] = part
@@ -289,3 +377,203 @@ def trim_by_count(
         removed_out.append(removed)
     return cut
 
+
+# ---------------------------------------------------------------------------
+# assistant 信息分组（2026-12-18，用户要求）
+#
+# 口径：
+# - 「建议回复」的决策注记 + 紧跟的 bot 回复算一组；
+# - 「建议不回」的决策注记单独一组；
+# - 工具回调并入相邻的回复组，不单独占组；
+# - 没有决策注记的普通 bot 回复也各自成组，连续的普通 assistant 算一组；
+# - 带 tool_calls 的 assistant 与 tool 结果不单独成组，跟着所属回复组一起留/裁。
+# ---------------------------------------------------------------------------
+
+_DECISION_NAMES = ("对当前聊天消息的决策建议", "对以上聊天记录的决策建议")
+_NOTE_HEAD_RE = re.compile(
+    r"^(?:(?:\[\d{1,2}:\d{2}\]|\[决策记录\]|\[对当前聊天消息的决策建议\]|"
+    r"\[对以上聊天记录的决策建议\])\s*)+")
+_TIME_HEAD_RE = re.compile(r"^\d{1,2}:\d{2}\s*")
+_TOOL_NOTE_RE = re.compile(r"^(?:\[[^\]]{0,40}\]\s*)*【工具回调")
+
+
+def decision_note_kind(msg: Any) -> str:
+    """决策注记是「建议回复」还是「建议不回」；不是注记返回空串。
+
+    与 manager.is_decision_note 认的形态保持一致（dec / 固定名 / [决策记录] / 正文开头）。
+    """
+    try:
+        role = str(_get(msg, "role") or "")
+        name = str(_get(msg, "name") or "")
+        text = str(_text_of(_get(msg, "content")) or "")
+    except Exception:
+        return ""
+    if role != "assistant":
+        return ""
+    stripped = text.lstrip()
+    # 只剥注记自己的前缀（时间/决策记录/声明），别把普通回复开头的「[笑]」也剥掉。
+    body = _NOTE_HEAD_RE.sub("", stripped)
+    # 旧注记可能是「[决策记录] 00:53 判定要回」，剥掉括号头后再剥掉时间。
+    body = _TIME_HEAD_RE.sub("", body)
+    is_note = (
+        bool(_get(msg, "dec"))
+        or name in _DECISION_NAMES
+        or stripped.startswith("[决策记录]")
+        or body.startswith("建议回复")
+        or body.startswith("建议不回")
+        or body.startswith("判定要回")
+        or body.startswith("判定不回")
+    )
+    if not is_note:
+        return ""
+    if body.startswith("建议回复") or body.startswith("判定要回"):
+        return "reply"
+    return "noreply"
+
+
+def is_tool_note(msg: Any) -> bool:
+    """assistant 里的工具回调消息（别的插件跑完工具后记进来的）。"""
+    try:
+        role = str(_get(msg, "role") or "")
+        name = str(_get(msg, "name") or "")
+        text = str(_text_of(_get(msg, "content")) or "")
+    except Exception:
+        return False
+    if role != "assistant":
+        return False
+    return (
+        bool(_get(msg, "tnote"))
+        or name.startswith("工具回调·")
+        or bool(_TOOL_NOTE_RE.match(text.lstrip()))
+    )
+
+
+_RECALL_NOTE_RE = re.compile(r"^(?:\[[^\]]{0,40}\]\s*)*\[撤回消息\]")
+
+
+def is_recall_note(msg: Any) -> bool:
+    """撤回消息注记（v27.1，用户 m35283）：与 manager.is_recall_note 同口径。"""
+    try:
+        role = str(_get(msg, "role") or "")
+        name = str(_get(msg, "name") or "")
+        text = str(_text_of(_get(msg, "content")) or "")
+    except Exception:
+        return False
+    if role != "assistant":
+        return False
+    if name == "撤回消息":
+        return True
+    return bool(_RECALL_NOTE_RE.match(text.lstrip()))
+
+
+def assistant_groups(messages: List[Any]) -> List[dict]:
+    """把窗口里的决策注记分组，返回按时间排好的组（v36，用户 m39593 更正）。
+
+    - 每个决策注记（建议回复 / 建议不回）各自独立一组，不跟回复内容绑定；
+    - bot 的实际回复、工具回调、带 tool_calls 的调用及 tool 结果一律不算组；
+    - 撤回消息注记也不是决策注记，不占名额；user 消息只当背景，不算组。
+
+    返回 [{"kind": "reply" | "noreply", "indexes": [该注记下标], "tool_call_ids": set()}]，
+    保留 tool_call_ids 字段只是兼容旧读取方的形状，它总是空集合。
+    """
+    groups: List[dict] = []
+    for i, msg in enumerate(messages or []):
+        kind = decision_note_kind(msg)
+        if kind:
+            groups.append({"kind": kind, "indexes": [i], "tool_call_ids": set()})
+    return groups
+
+
+def trim_assistant_groups(messages: List[Any], keep_groups: int,
+                          removed_out: Optional[List[Any]] = None) -> int:
+    """只保留最近 keep_groups 个决策注记，返回摘掉的条数。
+
+    v36（用户 m39593 更正）：只摘更早的决策注记（建议回复 / 建议不回各算一组）；
+    bot 的实际回复、带 tool_calls 的调用、工具回调、tool 结果和 user 消息一条都不动。
+    """
+    if keep_groups < 1 or not messages:
+        return 0
+    groups = assistant_groups(messages)
+    if len(groups) <= keep_groups:
+        return 0
+    drop_ids = set()
+    for grp in groups[:-keep_groups]:
+        drop_ids.update(grp["indexes"])
+    if not drop_ids:
+        return 0
+    removed = []
+    kept = []
+    for i, msg in enumerate(messages):
+        if i in drop_ids:
+            removed.append(msg)
+        else:
+            kept.append(msg)
+    messages[:] = kept
+    if removed_out is not None:
+        removed_out.extend(removed)
+    return len(removed)
+
+
+def trim_image_groups(messages: List[Any], keep_groups: int, *, is_pure_image_fn,
+                      sender_fn, removed_out: Optional[List[Any]] = None) -> int:
+    """只保留最近 keep_groups 组纯图片消息，返回摘掉的条数。
+
+    连续、同一 sender 的纯图片 user 消息算一组（连发合并过的多张图算一组）；
+    别的消息、或 sender 变了 / 取不到 sender，都另起一组。
+    keep_groups <= 0 时一组不留；组数没超过 keep_groups 就一条也不摘。
+    """
+    if not messages:
+        return 0
+    groups: List[List[int]] = []
+    cur: List[int] = []
+    cur_sender = ""
+    for i, msg in enumerate(messages):
+        pure = False
+        try:
+            pure = (str(_get(msg, "role") or "") == "user"
+                    and bool(is_pure_image_fn(msg)))
+        except Exception:
+            pure = False
+        if not pure:
+            if cur:
+                groups.append(cur)
+                cur = []
+                cur_sender = ""
+            continue
+        try:
+            sender = str(sender_fn(msg) or "")
+        except Exception:
+            sender = ""
+        if cur and sender and sender == cur_sender:
+            cur.append(i)
+            continue
+        if cur:
+            groups.append(cur)
+        cur = [i]
+        cur_sender = sender
+    if cur:
+        groups.append(cur)
+    if not groups:
+        return 0
+    if keep_groups <= 0:
+        drop_groups = groups
+    elif len(groups) <= keep_groups:
+        return 0
+    else:
+        drop_groups = groups[:-keep_groups]
+    drop_ids = set()
+    for grp in drop_groups:
+        drop_ids.update(grp)
+    if not drop_ids:
+        return 0
+    removed = []
+    kept = []
+    for i, msg in enumerate(messages):
+        if i in drop_ids:
+            removed.append(msg)
+        else:
+            kept.append(msg)
+    messages[:] = kept
+    if removed_out is not None:
+        removed_out.extend(removed)
+    return len(removed)

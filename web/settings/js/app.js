@@ -61,7 +61,7 @@
     var dying = jevPage();
     var gone = String(dying.id || "1");
     // 页删了，它那份密钥也别留在插件数据目录里。
-    if(dying.api_key_set) fetch(API + "/jev-key", {
+    if(dying.api_key_set) mdFetch(API + "/jev-key", {
       method: "POST", credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({api_key: "", id: gone})
@@ -95,6 +95,10 @@
     });
   }
 
+  function ppLayoutPath(s, light){
+    return "/prompt-layout?kind=" + s.kind + "&sid=" + encodeURIComponent(s.sid) + (light ? "&light=1" : "") + "&_=" + Date.now();
+  }
+
   function ppLoad(s, discard, warm, force){
     // 用户 m17221：勾子代理时保存和重拉可能撞上一条还没回来的旧布局请求；
     // 旧请求晚到会把新清单盖回去（锁定行消失、原生行还在）。force 时另起新请求，
@@ -104,7 +108,8 @@
     s.error = ""; s.seq += 1;
     var seq = s.seq, finalTicket = ++ppPresetFinal.issued;
     // 带上时间戳：布局接口是按 kind+sid 取的，浏览器会拿旧的缓存盖上新的默认模板名（用户图1/图6）。
-    var url = "/prompt-layout?kind=" + s.kind + "&sid=" + encodeURIComponent(s.sid) + "&_=" + Date.now();
+    // G1（v25）：编辑页首屏先拿轻量布局立刻开画；81KB 的完整 system 预览由 ppPreview 随后补上。
+    var url = ppLayoutPath(s, true);
     s.loading = ppRequest(url).then(function(d){
       if(seq !== s.seq) return null;
       if(!d.layout || !d.default_layout || !Array.isArray(d.catalog)) throw new Error("提示词接口缺少模板或目录");
@@ -124,7 +129,7 @@
       s.pluginSegs = [];
       if(replace){
         s.layout = ppClone(d.layout); s.revision = d.revision; s.inherited = !!d.inherited;
-        s.recommendationPending = false;
+        s.recommendationPending = false; s.restoreCandidates = [];
         s.defNotice = d.default_notice || null;
         ppAdoptSkeletons(s);
         // 用户第 ⑥ 条：布局换了以后，本机记的折叠 id 只认还在的那些，删掉的顺手清掉。
@@ -153,6 +158,8 @@
       }
       return ppPreview(s);
     }).catch(function(err){
+      // G1：切页签 / 离开页面触发的中止是预期行为——静默清掉加载态，不写错误。
+      if(mdAbortIsAbort(err)){ if(seq === s.seq){ s.loading = null; s.previewPending = false; } return null; }
       if(seq !== s.seq) return null;
       s.loading = null; s.previewPending = false; s.error = "读取失败（草稿保留）：" + err.message; ppRenderEditor(s); ppPaintPreview(s);
       return s.referencesPending ? ppRefreshReferences(s) : null;
@@ -169,11 +176,20 @@
   }
   function ppSaveNow(s, inherit, additionAction){
     if(!s.loaded || s.saving) return Promise.resolve(false);
+    // 2026-12-02：正在飞的「模块改名自动保存」先让它落盘并更新 s.revision，
+    // 否则整份保存会用旧 revision 撞成 409 自冲突。
+    if(s.labelSaving && s.labelSavePromise){
+      return s.labelSavePromise.then(function(){ return ppSaveNow(s, inherit, additionAction); },
+        function(){ return ppSaveNow(s, inherit, additionAction); });
+    }
     // 用户 m09506：存之前再补一次 key——只在载入/ACK 后补的话，第一次保存仍然把空 key 写进服务端，
     // 下次打开又成了一条「同名但没接回模板」的记录。正文不动，只补 key。
     if(!inherit) ppAdoptSkeletons(s);
     var edit = s.editSeq, payload = {kind:s.kind,sid:s.sid,layout:inherit ? null : ppClone(s.layout),expected_revision:s.revision};
     if(additionAction) payload.addition_action = {id:additionAction.id, ignore:!!additionAction.ignore};
+    // 这次整份保存已经带上 s.layout 里所有最新名字：撤掉还没发的改名定时器与队列，别重复提交。
+    if(typeof ppCancelLabelTimers === "function") ppCancelLabelTimers(s);
+    if(s.labelQueue) s.labelQueue = Object.create(null);
     var finalTicket = ++ppPresetFinal.issued;
     s.saving = true; s.error = ""; s.notice = ""; ppPaintStatus(s);
     return ppRequest("/prompt-layout",payload).then(function(d){
@@ -195,8 +211,26 @@
       s.recommendationPending = false;
       if(d.default_notice) s.defNotice = d.default_notice;
       if(edit === s.editSeq){
+        // 保存期间若刚好又改了模块名，先留住最新名字，别被旧回包盖回；下面 ppDrainLabelQueue 会立刻补存。
+        var keepLabels = Object.create(null);
+        var prevMods = (s.layout && s.layout.modules) || [];
+        var hasPendingLabel = function(mid){
+          return !!(mid && ((s.labelTimers && s.labelTimers[mid])
+            || (s.labelQueue && Object.prototype.hasOwnProperty.call(s.labelQueue, mid))));
+        };
+        for(var li = 0; li < prevMods.length; li++){
+          var pm = prevMods[li], pmid = pm ? String(pm.id || "") : "";
+          if(pmid && hasPendingLabel(pmid)) keepLabels[pmid] = String(pm.label || "");
+        }
         s.layout = ppClone(d.layout); ppAdoptSkeletons(s); s.dirty = false; s.preview = d.preview || s.preview;
         ppSnapBase(s);
+        var nextMods = (s.layout && s.layout.modules) || [];
+        for(var lj = 0; lj < nextMods.length; lj++){
+          var nm = nextMods[lj], nmid = nm ? String(nm.id || "") : "";
+          if(nmid && Object.prototype.hasOwnProperty.call(keepLabels, nmid)){
+            nm.label = keepLabels[nmid];
+          }
+        }
         s.notice = inherit ? (s.kind === "reply" && !s.sid ? "已恢复默认，无需重载。" : "已恢复继承，无需重载。")
           : "已保存，无需重载。";
       }else{
@@ -204,6 +238,8 @@
       }
       ppRenderEditor(s); ppPaintPreview(s);
       if(s.referencesPending) ppRefreshReferences(s); else ppPreview(s);
+      // 保存期间用户又改了模块名：保存完立刻补发那一次自动保存。
+      if(typeof ppDrainLabelQueue === "function") ppDrainLabelQueue(s);
       return true;
     }).catch(function(err){
       s.saving = false;
@@ -211,6 +247,7 @@
       s.error = conflict ? "版本冲突：未覆盖服务端，草稿保留。请先复制需要的改动，再刷新页面重新读取。" : "保存失败（草稿保留）：" + err.message;
       ppPaintStatus(s);
       if(s.referencesPending) ppRefreshReferences(s);
+      if(typeof ppDrainLabelQueue === "function") ppDrainLabelQueue(s);
       return false;
     });
   }
@@ -235,17 +272,38 @@
     if(fromCard && (s.saving || s.loading)) return;
     var entry = ppAvailableRecommendations(s, !fromCard).find(function(r){ return r.module.id === id; });
     if(!entry) return;
-    var saveNow = fromCard && !s.dirty, ignore = action === "recommend-ignore";
+    var saveNow = fromCard && !s.dirty && !entry.restore, ignore = action === "recommend-ignore";
+    // 用户 m7468：恢复默认卡片处理过（加入或忽略）就从这次恢复候选里去掉；
+    // 加回来/忽略都只改草稿，不单独保存，等用户点「保存全部改动」。
+    if(entry.restore){
+      s.restoreCandidates = (s.restoreCandidates || []).filter(function(r){
+        return r && r.module && String(r.module.id) !== String(id);
+      });
+    }
     if(!ignore){
       var module = ppClone(entry.module);
       module.enabled = true;
       s.layout.modules.splice(ppRecommendationSlot(s, entry), 0, module);
     }
     ppMarkAddition(s, id);
-    if(fromCard) s.recommendationPending = true;
+    if(fromCard && !entry.restore) s.recommendationPending = true;
     ppChanged(s, true);
     // Only a clean starting layout can be snapshotted now without committing other edits.
     if(saveNow) return ppSaveNow(s, false, {id:id, ignore:ignore});
+  }
+  // 用户 m7468：「全部恢复默认」不再删掉自定义模块、也不立即保存；在草稿里按默认布局
+  // 恢复默认模板的顺序和启用状态，缺的默认模块列成推荐卡，等用户点「添加并启用」。
+  function ppRestoreDefaultsAction(s){
+    if(!s || !s.loaded || s.saving || !s.layout) return;
+    var res = ppRestoreDefaultsDraft(s);
+    if(res.changed) ppChanged(s, true);
+    else { ppRenderEditor(s); ppPaintPreview(s); }
+    var text = res.changed ? "已恢复默认模板，自定义模块没动；改动还没保存，点「保存全部改动」才会生效。"
+      : (res.missing ? "默认模块已恢复，自定义模块没动；改动还没保存，点「保存全部改动」才会生效。"
+        : "当前已经是默认模板，无需恢复；自定义模块没动。");
+    if(res.missing) text += "之前删掉的 " + res.missing + " 个默认模块在下面，点「添加并启用」才会回来。";
+    s.notice = text;
+    ppPaintStatus(s);
   }
   function ppToggleRecommendation(button, card){
     var body = card.querySelector("pre");
@@ -425,24 +483,52 @@
     return out;
   }
 
+  // G5：整组（span 个连续模块）同口径重排——to 表示拿掉整组后重新插入的「首块最终下标」。
+  // 参数非法、范围越界、范围自身包含 realtime_marker 或整组跨过实时窗屏障时返回 null。
+  function ppReorderModuleRange(list, from, span, to){
+    if(!Array.isArray(list)) return null;
+    var n = list.length;
+    if(n < 1) return null;
+    if(typeof from !== "number" || typeof span !== "number" || typeof to !== "number") return null;
+    if(!isFinite(from) || !isFinite(span) || !isFinite(to)) return null;
+    if(Math.floor(from) !== from || Math.floor(span) !== span || Math.floor(to) !== to) return null;
+    if(span < 1 || from < 0 || from + span > n) return null;
+    if(to < 0 || to > n - span) return null;
+    for(var i = 0; i < n; i++){
+      if(String((list[i] || {}).type || "") !== "realtime_marker") continue;
+      if(from <= i && i < from + span) return null;       // 实时窗本身不能被拖，也不能夹在组里
+      if(from + span <= i){ if(to + span > i) return null; }  // 原来在屏障上方，落点仍须在屏障上方
+      else if(from > i){ if(to <= i) return null; }            // 原来在屏障下方，落点仍须在屏障下方
+    }
+    var out = list.slice();
+    var block = out.splice(from, span);
+    Array.prototype.splice.apply(out, [to, 0].concat(block));
+    return out;
+  }
   function ppCanMoveModule(list, from, to){
     return ppReorderModules(list, from, to) !== null;
   }
 
   // 跨屏障时往回收：从指针算出来的落点朝原位置一步步退，退到第一个合法位置
   // （等价于「夹在同侧」），一步都不合法就回原位。合法性只问 ppReorderModules。
+  // G5a：群组子项用「组内槽位」算目标，提交时再换算成扁平 list 下标（groupStart + slot）。
+  function pmDragFlat(d, slot){
+    return d && d.child ? (d.groupStart + slot) : slot;
+  }
   function pmDragClampTarget(d, to){
     var list = d && d.state && d.state.layout ? d.state.layout.modules : null;
-    var from = d ? d.from : 0;
+    var from = d ? d.from : 0, span = d && d.span ? d.span : 1;
     if(!Array.isArray(list) || from < 0 || from >= list.length) return from;
-    if(to === from) return from;
+    var orig = d && d.child ? (from - d.groupStart) : from;
+    var maxSlot = d && d.child ? (d.groupSpan - 1) : (list.length - span);
+    if(to === orig) return orig;
     if(to < 0) to = 0;
-    if(to > list.length - 1) to = list.length - 1;
-    var step = to > from ? -1 : 1;
-    for(var t = to; t !== from; t += step){
-      if(ppCanMoveModule(list, from, t)) return t;
+    if(to > maxSlot) to = maxSlot;
+    var step = to > orig ? -1 : 1;
+    for(var t = to; t !== orig; t += step){
+      if(ppReorderModuleRange(list, from, span, pmDragFlat(d, t)) !== null) return t;
     }
-    return from;
+    return orig;
   }
 
   // 用户 m01358：index.html 里 .pm-module.pm-dragging 只写了 0.35 半透明（旧脚手架），
@@ -479,11 +565,27 @@
     if(sec.classList.contains("pm-realtime")) return;
     var head = t.closest(".pm-module-head");
     if(!head || head.closest("section.pm-module") !== sec) return;
-    // 勾选、来源下拉、行尾按钮这些交互元素照旧走自己的点击，不启动拖动。
-    if(t.closest("input,select,button,label,textarea,a")) return;
+    // G5b：勾选、来源下拉、行尾按钮这些交互元素照旧走自己的点击，不启动拖动。
+    // 唯一放宽的是可改名输入框 input.pm-label：未聚焦时按住 220ms 或移动 >6px 起拖，
+    // 轻点松手不移动则照常聚焦编辑；已聚焦（正在选字）时保持原生行为。
+    var labelInput = t.closest ? t.closest("input.pm-label") : null;
+    if(labelInput){
+      if(document.activeElement === labelInput) return;
+      if(e.cancelable) e.preventDefault();
+    }else if(t.closest("input,select,button,label,textarea,a")) return;
     var root = sec.closest("[data-pp-editor]");
-    // 用户 m01358：新版左栏的行直接铺在编辑卡里，没有 .pm-modules 包裹层，取不到就用编辑器本身当容器。
-    var container = sec.closest(".pm-modules") || root;
+    // G5a：格式群组里的子项可在同一 .pm-format-items 内拖动排序（span=1，不跨组）。
+    var isChild = sec.getAttribute("data-pm-format-child") === "1";
+    var container, groupSec = null;
+    if(isChild){
+      var itemsBox = sec.parentElement && sec.parentElement.classList && sec.parentElement.classList.contains("pm-format-items") ? sec.parentElement : null;
+      groupSec = itemsBox && itemsBox.parentElement && itemsBox.parentElement.classList && itemsBox.parentElement.classList.contains("pm-format-group") ? itemsBox.parentElement : null;
+      if(!itemsBox || !groupSec) return;
+      container = itemsBox;
+    }else{
+      // 用户 m01358：新版左栏的行直接铺在编辑卡里，没有 .pm-modules 包裹层，取不到就用编辑器本身当容器。
+      container = sec.closest(".pm-modules") || root;
+    }
     if(!container || !root) return;
     var kind = root.getAttribute("data-pp-editor");
     var s = ppState(kind);
@@ -492,10 +594,22 @@
     if(!s || !s.loaded || s.saving || s.loading || !Array.isArray(list) || list.length < 2) return;
     var from = Number(sec.getAttribute("data-pm-module"));
     if(Math.floor(from) !== from || from < 0 || from >= list.length) return;
-    if(pmDragFixedModule(list[from])) return;
+    var span = isChild ? 1 : Math.max(1, Number(sec.getAttribute("data-pm-span")) || 1);
+    if(span < 1 || from + span > list.length) return;
+    var groupStart = -1, groupSpan = 0;
+    if(isChild){
+      groupStart = Number(groupSec.getAttribute("data-pm-module"));
+      groupSpan = Number(groupSec.getAttribute("data-pm-span")) || 0;
+      if(Math.floor(groupStart) !== groupStart || groupStart < 0 || groupSpan < 2 ||
+         from < groupStart || from >= groupStart + groupSpan) return;
+    }
+    for(var fi = from; fi < from + span; fi++){ if(pmDragFixedModule(list[fi])) return; }
+    var origSlot = isChild ? (from - groupStart) : from;
     PM_DRAG = {
-      kind: kind, state: s, from: from, sec: sec, head: head,
-      container: container, root: root, rows: [], gap: 0, at: from,
+      kind: kind, state: s, from: from, span: span, sec: sec, head: head,
+      child: isChild, groupSec: groupSec, groupStart: groupStart, groupSpan: groupSpan, origSlot: origSlot,
+      labelInput: labelInput || null, labelClickX: e.clientX, labelClickY: e.clientY,
+      container: container, root: root, rows: [], gap: 0, at: origSlot,
       ghost: null, ph: null, offsetY: 0, pointerId: e.pointerId,
       startX: e.clientX, startY: e.clientY, lastY: e.clientY,
       started: false, timer: 0
@@ -664,42 +778,85 @@
     var d = PM_DRAG;
     if(!d) return;
     if(e.pointerId !== undefined && e.pointerId !== d.pointerId) return;
-    if(!d.started){ pmDragCleanup(); return; }
+    if(!d.started){
+      var lab = d.labelInput, lx = d.labelClickX, ly = d.labelClickY;
+      pmDragCleanup();
+      pmDragFocusLabel(lab, lx, ly);
+      return;
+    }
     d.lastY = e.clientY;
     var raw = pmDragTargetIndex(d, e.clientY);
     var to = pmDragClampTarget(d, raw);
     // 用户 m03817：跨实时窗的拖动整次作废。不能让占位块夹到最近合法位后
     // 松手还偷偷改同一侧的顺序——验收要求「拖到线上方/线下方被拒，顺序不变」。
-    if(raw !== to && ppReorderModules(d.state.layout.modules, d.from, raw) === null) to = d.from;
+    if(raw !== to && ppReorderModuleRange(d.state.layout.modules, d.from, d.span || 1, pmDragFlat(d, raw)) === null) to = d.origSlot;
     pmDragCommit(d, to);
   }
 
   // 松手：位置变了才重排 s.layout.modules，然后走 ppChanged(s,true) 的既有脏标记
   // 与重画/预览链路；位置没变就只把界面恢复原样，不弄脏。
   function pmDragCommit(d, to){
-    var s = d.state, sec = d.sec, container = d.container, rows = d.rows, from = d.from;
-    var next = (to !== from) ? ppReorderModules(s.layout.modules, from, to) : null;
+    var s = d.state, sec = d.sec, container = d.container, rows = d.rows, from = d.from, span = d.span || 1;
+    var child = !!d.child, groupStart = d.groupStart || 0, groupSpan = d.groupSpan || 0;
+    var oldGroupKey = child && d.groupSec ? String(d.groupSec.getAttribute("data-pm-format-key") || "") : "";
+    var flatTo = pmDragFlat(d, to);
+    // G5a：子项只在自己群组的区间内换算成扁平下标后再重排；组内先后变了但组还占原区间，
+    // 不跨实时窗、不把群组分拆。
+    var next = (flatTo !== from) ? ppReorderModuleRange(s.layout.modules, from, span, flatTo) : null;
     pmDragCleanup();
     pmDragSuppressClick();
     if(!next || !document.body.contains(sec) || !document.body.contains(container)) return;
     // rows 是去掉被拖段之后的顺序，插到 rows[to] 前面就落在 on 松手时的目标槽位；
     // to 等于 rows.length 表示放到末尾。
     container.insertBefore(sec, rows[to] || null);
-    pmDragRenumber(container);
+    pmDragRenumber(container, child ? groupStart : 0);
     s.layout.modules = next;
+    if(child && oldGroupKey && s.formatGroupOpen && s.formatGroupOpen[oldGroupKey]){
+      // 组 key 由成员 id 顺序算出来，重排后换了 key；把展开状态迁到新 key，别一松手就合上。
+      var newKey = typeof ppFormatGroupKey === "function" ? ppFormatGroupKey(s.layout.modules, groupStart, groupSpan) : "";
+      if(newKey && newKey !== oldGroupKey){
+        s.formatGroupOpen[newKey] = 1;
+        delete s.formatGroupOpen[oldGroupKey];
+      }
+    }
     ppChanged(s, true);
   }
 
+  // G5b：未聚焦的可改名输入框上「轻点松手」→ 照常聚焦编辑（pointerdown 已被 preventDefault，
+  // 这里手动补一次 focus 并按点击位置放光标；拖起来了则不会走到这）。
+  function pmDragFocusLabel(input, x, y){
+    if(!input || !input.focus || !document.body.contains(input)) return;
+    try{
+      input.focus();
+      if(typeof x === "number" && document.caretRangeFromPoint && input.setSelectionRange){
+        var rg = document.caretRangeFromPoint(x, y);
+        if(rg){
+          var off = Math.max(0, Math.min(String(input.value || "").length, rg.startOffset || 0));
+          input.setSelectionRange(off, off);
+        }
+      }
+    }catch(e){}
+  }
+
   // 用户 m01358：重排后把 data-pm-module 与序号文字一起刷新，保持既有选择器可用。
-  function pmDragRenumber(container){
-    var n = 0, kids = container.children;
+  function pmDragRenumber(container, base){
+    var n = Math.max(0, Number(base) || 0), kids = container.children;
     for(var i = 0; i < kids.length; i++){
       var el = kids[i];
       if(el.nodeType !== 1 || !el.classList || !el.classList.contains("pm-module")) continue;
+      var span = Math.max(1, Number(el.getAttribute("data-pm-span")) || 1);
       el.setAttribute("data-pm-module", String(n));
       var idx = el.querySelector(".pm-idx");
       // 用户 m05290（A56）：编号里带握把标记时只改 .pm-num，别把 ⠿ 抹掉。
       var num = idx ? idx.querySelector(".pm-num") : null;
+      if(span > 1){
+        // G5：折叠组占 span 个原始槽位；组头显示连续范围，子项沿用原始扁平下标顺延。
+        if(num) num.textContent = (span === 1 ? String(n + 1) : (n + 1) + "\u2013" + (n + span));
+        var childRows = el.querySelectorAll(".pm-format-items > section.pm-module[data-pm-format-child='1']");
+        for(var c = 0; c < childRows.length; c++) childRows[c].setAttribute("data-pm-module", String(n + c));
+        n += span;
+        continue;
+      }
       if(num) num.textContent = String(n + 1);
       else if(idx) idx.textContent = String(n + 1);
       n++;
@@ -857,6 +1014,22 @@
   function ppFocusModuleRow(sec){
     var idx = Number(sec.getAttribute("data-pm-module"));
     if(!isFinite(idx) || idx < 0) return false;
+    // G5：点折叠组头时定位到组内第一张「已启用且非 providerOff」的右栏卡片；
+    // 展开后点子项仍由子项自己的 data-pm-module 精确定位。
+    if(sec.classList && sec.classList.contains("pm-format-group")){
+      var grpRoot = sec.closest ? sec.closest("[data-pp-editor]") : null;
+      var grpState = grpRoot ? ppState(grpRoot.getAttribute("data-pp-editor")) : null;
+      var grpList = grpState && grpState.layout ? grpState.layout.modules : null;
+      var grpSpan = Math.max(1, Number(sec.getAttribute("data-pm-span")) || 1);
+      var grpTarget = -1;
+      if(Array.isArray(grpList)){
+        for(var gi = idx; gi < idx + grpSpan && gi < grpList.length; gi++){
+          if(ppModuleEnabled(grpState, grpList[gi]) && !ppProviderOff(grpState, grpList[gi])){ grpTarget = gi; break; }
+        }
+      }
+      if(grpTarget < 0) return false;
+      idx = grpTarget;
+    }
     var box = ppFocusBlocksOf(sec);
     if(!box) return false;
     var metas = ppFocusBlockMeta(box), at = ppFocusBlockIndex(metas, idx);
@@ -869,10 +1042,7 @@
     return true;
   }
 
-  // 用户 m9041 第 7 条：工具说明那一行当「工具清单」的名字，点一下就展开 / 收起清单。
-  // 面板是同一个 section 里的 .pm-tools-panel（默认 hidden）；旋转类 pm-tools-open 按 index.html
-  // 里那条 .pm-module.pm-tools-open .pm-tools-caret 写在 section 上，行头也一起加，两处样式都认。
-  // 只切 hidden 与类，不重画、不碰布局数据；没有可用工具时没有面板，这时什么都不做。
+  // Inline subagent panels remain separate from the tool definition tab.
   function ppToggleToolsPanel(tg){
     if(!tg || !tg.closest) return false;
     var sec = tg.closest("section.pm-module");
@@ -904,7 +1074,7 @@
     // 以前只有勾工具（PP_REF_DIRTY 自增）才会重排预览，数字改了右边一直显示旧值。
     // 现在配置一存完就让当前这一页的预览按新值重排一次。
     if(!epoch){
-      if(curPage === "prompt" && ppPane !== "templates"){
+      if(ppIsPromptPage(curPage) && ppPane !== "templates" && ppPane !== "tools"){
         var cur = ppState(ppPane);
         if(cur && cur.loaded) ppPreview(cur);
       }
@@ -928,15 +1098,22 @@
     });
   }
   function ppSetPane(name){
-    ppPane = (name === "reply" || name === "jev" || name === "templates") ? name : "decision";
+    var nextPane = ppPaneName(name);
+    // G1：切子页签先中止上一页签还在飞的读请求（/prompt-layout、/prompt-preview），
+    // 别让旧请求继续占着后端串行队列，也别让旧回包写回新页签。
+    if(nextPane !== ppPane) mdAbortScope("pane");
+    ppPane = nextPane;
     // 用户 m14129 第 3 条：只记在本标签页，刷新回到同一子页签。
     try{ sessionStorage.setItem(PP_PANE_KEY, ppPane); }catch(e){}
     Array.prototype.forEach.call(document.querySelectorAll("#settings .pp-tab"),function(b){ b.classList.toggle("on",b.getAttribute("data-pp") === ppPane); });
     Array.prototype.forEach.call(document.querySelectorAll("#settings .pp-pane"),function(p){ p.hidden = p.getAttribute("data-pane") !== ppPane; });
     // 用户 m3096：模型卡跟着子页签走，切过来才量得到标签列宽（隐藏时量出来是 0）。
     ppSyncPairLabel();
+    if(typeof ppEnsureTestModals === "function") ppEnsureTestModals();
     if(ppPane === "templates"){ ppEnsureTplStates(); ppTplRender(); return; }
-    ppAutoPreview();
+    // G7c：切 kind 时先从 localStorage 恢复该页试跑结果（不弹窗），再异步对齐后端。
+    if(typeof ppTestRestore === "function") ppTestRestore(ppPane);
+    return ppAutoPreview();
   }
   // 用户 m16307 图1：pair2 那行的标签列要跟网格第一列一样宽，开关才跟上面的下拉左边缘对齐。
   // 第一列是 max-content（决策卡最长标签 5 字、回复卡 4 字，两张卡宽度不一样），所以量出来写进 --dlbw。
@@ -944,7 +1121,7 @@
     // 用户 m06706：JEV 页的自定义模块也要能被另外两页的下拉读到，所以它去预热决策那页。
     var st = ppState(kind === "decision" ? "reply" : "decision");
     if(!st || st.loaded || st.loading) return;
-    ppLoad(st, false, true).then(function(){ if(curPage === "prompt" && ppPane === kind) ppRenderEditor(ppState(kind)); }, function(){});
+    ppLoad(st, false, true).then(function(){ if(ppIsPromptPage(curPage) && ppPane === kind) ppRenderEditor(ppState(kind)); }, function(){});
   }
   // 用户 m04756：预热另一页会跟首屏的实时窗 / 预览抢服务端，等这一页画完再补。
   var ppWarmTimer = 0;
@@ -953,9 +1130,16 @@
     ppWarmTimer = setTimeout(function(){ ppWarmTimer = 0; ppWarmOther(kind); }, 900);
   }
   function ppAutoPreview(){
-    if(curPage !== "prompt") return;
+    if(!ppIsPromptPage(curPage)) return;
     ppLayout();
     if(ppPane === "templates"){ ppEnsureTplStates(); ppTplRender(); return; }
+    if(ppPane === "tools") return ppToolLoad();
+    if(ppToolWrites.size){
+      var pane = ppPane, sid = ppEffectiveSid();
+      return Promise.allSettled(Array.from(ppToolWrites)).then(function(){
+        if(ppPane === pane && ppEffectiveSid() === sid) return ppAutoPreview();
+      });
+    }
     var s = ppState(ppPane);
     ppRenderEditor(s); ppPaintPreview(s);
     // 用户 m15846 图4：读到了布局却没拿到预览（预热那条路）时补一次，别让预览区空着。
@@ -985,12 +1169,6 @@
       if(pbEdit){ ppPreviewEdit(pbEdit); return; }
       var root = editorFor(t);
       if(!root || !t.getAttribute) return;
-      var toolName = t.getAttribute("data-pm-tool");
-      if(toolName){
-        var tst = ppState(root.getAttribute("data-pp-editor"));
-        ppToggleTool(tst, toolName, !!t.checked);
-        return;
-      }
       // 用户 m11792：子代理清单的勾选，勾上注入、取消排除。
       var presetId = t.getAttribute("data-pm-preset");
       if(presetId){
@@ -1015,7 +1193,7 @@
           ppPromote(st, at, t.value); return;
         }
       }
-      ppUpdateField(st,field,at,t.value);
+      ppUpdateField(st,field,at,t.value,!!e.isComposing);
     }
     // 用户 m08755 第 6 条：实时窗的下拉 / 刷新，只重画这一页，不动布局草稿。
     box.addEventListener("change", function(e){
@@ -1038,8 +1216,54 @@
       e.preventDefault();
     }, true);
     box.addEventListener("input",inputChanged);
+    // 2026-12-02：模块名自动保存——输入法选完词、失焦、回车都立刻把名字存掉，
+    // 不用再点右下角「保存全部改动」。
+    function labelFieldTarget(t){
+      if(!t || !t.getAttribute || t.getAttribute("data-pm-field") !== "label") return null;
+      var root = editorFor(t);
+      if(!root) return null;
+      var st = ppState(root.getAttribute("data-pp-editor")), at = Number(t.getAttribute("data-pm-index"));
+      var mod = (st && st.layout && st.layout.modules) ? st.layout.modules[at] : null;
+      if(!mod) return null;
+      return {st:st, at:at, mod:mod};
+    }
+    box.addEventListener("compositionend", function(e){
+      var t = e.target, hit = labelFieldTarget(t);
+      if(!hit) return;
+      ppUpdateField(hit.st, "label", hit.at, t.value, false);
+    });
+    box.addEventListener("focusout", function(e){
+      var t = e.target, hit = labelFieldTarget(t);
+      if(!hit) return;
+      ppScheduleLabelSave(hit.st, hit.mod, true, false);
+    });
+    box.addEventListener("keydown", function(e){
+      if(e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+      var t = e.target, hit = labelFieldTarget(t);
+      if(!hit) return;
+      e.preventDefault();
+      ppScheduleLabelSave(hit.st, hit.mod, true, false);
+      if(t.blur) t.blur();
+    });
     box.addEventListener("change",function(e){
       var t = e.target, root = editorFor(t);
+      var tool = t && t.getAttribute && t.getAttribute("data-pm-tool");
+      if(tool){
+        var kind = t.getAttribute("data-tool-kind"), page = ppToolPage;
+        if(!t.disabled && ppToolActive(page) && page.groups && (kind === "decision" || kind === "reply")){
+          return ppToggleTool(page[kind], tool, !!t.checked);
+        }
+        if(!t.disabled && (ppPane === "reply" || ppPane === "decision")){
+          // v17：快捷清单按当前页自己的 state 保存；决策页绝不再偷偷写回复名单。
+          var quick = ppState(ppPane);
+          if(quick && ppCurrent(quick)){
+            var before = (quick.toolsSelected || []).map(String).indexOf(tool) >= 0;
+            if(before !== !!t.checked) return ppToggleTool(quick, tool, !!t.checked);
+            ppPaintPicker(quick, false, false);
+          }
+        }
+        return;
+      }
       if(root && t.getAttribute){
         if(t.getAttribute("data-pm-add") !== null){ ppAddRegion(root, t); return; }
         var field = t.getAttribute("data-pm-field");
@@ -1069,40 +1293,36 @@
     box.addEventListener("click",async function(e){
       var t = e.target;
       if(!t) return;
+      // G5：输出格式折叠小组的展开 / 收起只切本机显示状态——不标脏、不保存、不发请求。
+      var formatTg = t.closest ? t.closest("[data-pm-format-toggle='1']") : null;
+      if(formatTg){
+        if(typeof ppToggleFormatGroup === "function") ppToggleFormatGroup(formatTg);
+        e.preventDefault(); return;
+      }
       // 用户 m14129 第 2 条：右侧快照块标题栏的折叠按钮。
       var prevFold = t.closest ? t.closest("[data-ppb-fold]") : null;
       if(prevFold){ ppPrevFoldToggle(prevFold); e.preventDefault(); return; }
-      // 用户 m9041 第 7 条：工具说明那一行当「工具清单」的名字，点一下展开 / 收起清单。
-      // {{tools}} 徽标、「已选 N / M」和箭头都在这个 span 里，所以按 closest 认，不看 e.target 本身。
-      // 用户 m11792：子代理清单那一行也能点开 / 收起勾选面板。
+      var toolButton = t.closest ? t.closest("[data-tool-action]") : null;
+      if(toolButton){ e.preventDefault(); return ppToolAction(toolButton); }
+      var toolsTg = t.closest ? t.closest("[data-pm-tools-toggle='1']") : null;
+      if(toolsTg){
+        ppToggleToolsPanel(toolsTg);
+        e.preventDefault(); return;
+      }
       var presetsTg = t.closest ? t.closest("[data-pm-presets-toggle]") : null;
       if(presetsTg){
         ppToggleToolsPanel(presetsTg);
         e.preventDefault(); return;
-      }
-      var toolsTg = t.closest ? t.closest("[data-pm-tools-toggle]") : null;
-      if(toolsTg){
-        if(ppToggleToolsPanel(toolsTg)){
-          var open = toolsTg.closest("section.pm-module").classList.contains("pm-tools-open");
-          var isSubagent = toolsTg.getAttribute("data-pm-tools-toggle") === "subagents";
-          if(isSubagent){
-            ppState("reply").subagentListOpen = open;
-            toolsTg.setAttribute("aria-expanded", String(open));
-          }
-          if(open && (isSubagent || toolsTg.id === "pp-toolsum-reply")){
-            var activeReply = ppState("reply");
-            if(activeReply.loaded && !activeReply.saving && !activeReply.previewPending) ppPreview(activeReply);
-          }
-        }
-        e.preventDefault();
-        return;
       }
       // 用户 m9041 第 5 条：点左栏一行，右侧预览直接跳到对应那一块（并闪一下）。
       // 只认普通的行内空白 / 标题 / 说明文字：输入框、下拉、按钮、启用开关的 label、折叠头、
       // 工具勾选、工具清单面板都跳过，交给下面原有的 [data-pm-action] / 测试按钮 / zone 标签分支。
       // 拖动结束那一次 click 已经由 pmDragSuppressClick 在 window 捕获阶段吞掉，这里不用再判断。
       var jumpSec = t.closest ? t.closest("section.pm-module[data-pm-module]") : null;
-      if(jumpSec && !t.closest("input,select,button,label,textarea,a,summary,[data-pm-tools-toggle],[data-pm-tool],.pm-tools-panel")){
+      // G2：折叠组头不跳右栏预览——点「已启 X / Y ▸」或「群组」交给上面的 data-pm-format-toggle 只展开 / 收起，
+      // 点组头其余任何地方只允许按住拖动整组（拖动由 pmDragDown 处理）；展开后的子项仍按自己的 data-pm-module 定位。
+      if(jumpSec && !(jumpSec.classList && jumpSec.classList.contains("pm-format-group")) &&
+         !t.closest("input,select,button,label,textarea,a,summary,.pm-tools-panel")){
         ppFocusModuleRow(jumpSec);
         return;
       }
@@ -1157,6 +1377,9 @@
       }
       var copyBtn = t.closest ? t.closest("[data-pp-copy]") : null;
       if(copyBtn){ ppCopy(copyBtn.getAttribute("data-pp-copy"), copyBtn); e.preventDefault(); return; }
+      // 用户 m7468：右栏单块「复制」只把提示词正文写进剪贴板，不再新增模块副本。
+      var blockCopyBtn = t.closest ? t.closest("[data-pm-action='copyblock']") : null;
+      if(blockCopyBtn){ ppCopyBlock(blockCopyBtn); e.preventDefault(); return; }
       var expandBtn = t.closest ? t.closest("[data-pp-expand]") : null;
       if(expandBtn){
         var exKind = expandBtn.getAttribute("data-pp-expand");
@@ -1247,8 +1470,12 @@
         ppLoad(s,true); return;
       }
       if(action === "inherit"){
-        if(!(await mdConfirm((s.sid ? "删除当前会话的提示词覆盖，恢复跟随全局？" : "删除全局提示词覆盖，恢复默认？") + "当前草稿会被替换，失败时保留草稿。",{danger:true,ok:"恢复并保存"}))) return;
-        ppSave(s,true); return;
+        // 用户 m7468：模块布局改成只恢复默认模板、保留自定义；只有旧版整段布局仍走旧的继承保存。
+        if(s.layout && s.layout.mode === "text"){
+          if(!(await mdConfirm("旧版整段布局没法只恢复默认模板：会恢复默认并替换当前整段草稿。确定继续？",{danger:true,ok:"恢复并保存"}))) return;
+          ppSave(s,true); return;
+        }
+        ppRestoreDefaultsAction(s); return;
       }
       if(action === "show-inactive"){
         // 用户 m25676：只切换右栏展示，不改布局、不保存。
@@ -1269,8 +1496,10 @@
       if(resizeFrame) return;
       resizeFrame = requestAnimationFrame(function(){
         resizeFrame = 0;
-        if(curPage === "prompt") ppLayout();
-        document.querySelectorAll("#settings .setgrp[data-page='" + curPage + "']").forEach(silentFitNotes);
+        if(ppIsPromptPage(curPage)) ppLayout();
+        // 提示词两页共用 data-page="prompt" 的 DOM。
+        var fitPage = ppIsPromptPage(curPage) ? "prompt" : curPage;
+        document.querySelectorAll("#settings .setgrp[data-page='" + fitPage + "']").forEach(silentFitNotes);
       });
     });
   }
@@ -1352,6 +1581,33 @@
     // 不同 col 键（或没写 col）才另起一列。
     // v3.70（用户 m21533 第 3 条）：曲线与动态调整不对私聊开放——私聊作用范围下整组不画。
     var dmScope = !!scopeSid && cacheSidIsDM(scopeSid);
+    // 用户 m19146（2026-12-18）：私聊页把「普通模式」+「进阶模式」合成「回复模式」三选一
+    // （必回 / 决策 / JEV），三行互斥；不给右侧总开关，也不显示「使用中」。
+    // 全局与群聊继续用原 SET_GROUPS，页面与行为都保持现状。
+    var groups = SET_GROUPS;
+    if(dmScope){
+      groups = [];
+      // 用户 m36286：私聊页再隐藏两项——「必回不等防抖」和静默过滤的「艾特别人」；
+      // 键仍在 schema 与 configCache 里，保存时由 collectSettings 原样带回。
+      var dmHidden = { jitter_skip_must_go: 1, silent_skip_at_other: 1, silent_skip_at_other_count: 1 };
+      SET_GROUPS.forEach(function(g){
+        if(g.p === "trigger" && g.t === "普通模式" && g.mode === "normal"){
+          groups.push({ p: "trigger", t: "回复模式", col: "normal", split: 3, custom: "dmreply", keys: [] });
+          return;
+        }
+        if(g.p === "trigger" && g.sect && g.t === "进阶模式") return;
+        // 用户 m35549：节奏模式只管概率模式，私聊没有概率模式；并入它的「高级设置」小节在私聊页整块不画。
+        if(g.p === "trigger" && g.sect && g.t === "高级设置") return;
+        if(g.p === "trigger" && g.keys && g.keys.some(function(k){ return dmHidden[k]; })){
+          var dmGroup = {};
+          for(var dmk in g) dmGroup[dmk] = g[dmk];
+          dmGroup.keys = g.keys.filter(function(k){ return !dmHidden[k]; });
+          groups.push(dmGroup);
+          return;
+        }
+        groups.push(g);
+      });
+    }
     var splitCols = [], splitPage = "", splitN = 0;
     function flushSplit(){
       if(!splitCols.length) return;
@@ -1367,7 +1623,7 @@
       splitCols = [];
       splitN = 0;
     }
-    SET_GROUPS.forEach(function(g){
+    groups.forEach(function(g){
       if(dmScope && (g.mode === "bands" || g.mode === "adaptive")) return;
       // v3.93（用户 m07570 图1）：小标题组——只画一行标题，把下面几行归到它名下。
       // 没有 rows、不参与灰化，只是给「高级设置」这种分组线用。
@@ -1403,7 +1659,7 @@
         }
         return;
       }
-      var rows = "";
+      var rows = "", probeField = null;
       (g.keys || []).forEach(function(k){
         // v3.92（用户 m06951）：rowline 组的键由 rowLineHtml 一次画完，这里只标已用。
         if(g.rowline){ used[k] = 1; return; }
@@ -1413,6 +1669,8 @@
         // 这里直接跳过——否则会再出一行重复的裸数字框。
         if(used[k]) return;
         used[k] = 1;
+        // 统计组把用量探针开关直接并进标题行右侧，不再另起一行/套内框。
+        if(g.custom === "probe" && k === "usage_probe_enabled"){ probeField = f; return; }
         // v3.54：配额（两行「开关+数字框」）与缓存记录（先表后设置）都由 custom 块整块画，
         // 这里只把键标成已用，免得它们再渲染一份重复行。
         if(g.custom === "quota" || g.custom === "cache" || g.custom === "show" || g.custom === "img" || g.custom === "gif") return;
@@ -1471,9 +1729,15 @@
         rows += adminRowsHtml();
       }
       if(g.custom === "pricing"){ rows += pricingBlockHtml(); }
-      // 用户本轮第 4 条：插件命名——先按插件自己报的名字自动命名，想改的在这里单独覆盖。
-      // 后端接口没上线时整块保持 hidden，不挡别的设置项。
-      if(g.custom === "probe"){ rows += probeNamesBlockHtml(); }
+      // 统计组：卡片直接铺在「统计 | 说明 … [开关]」标题行下方，取消多余内嵌外框。
+      var probeHeadCtl = "";
+      if(g.custom === "probe"){
+        if(probeField){
+          probeHeadCtl = "<span class='probe-hd-ctl'>" + defaultBadge(probeField, "usage_probe_enabled") +
+            fieldControl("usage_probe_enabled", probeField, configCache.usage_probe_enabled, UNIT_TEXT.usage_probe_enabled) + "</span>";
+        }
+        rows = probeNamesBlockHtml();
+      }
       // v3.54（用户本轮第 3 条）：配额两行——开关 + 数字框 + 一句说明，见 quotaRowsHtml。
       if(g.custom === "quota"){ rows += quotaRowsHtml(); }
       // 用户 m17752：显示条数三行（回复记录 / 决策记录 / 窗口快照），每行右侧两个数字框。
@@ -1494,6 +1758,11 @@
       // 「工具说明」模块，勾一次两边都用同一份。
       // v3.92（用户 m06951 第 5~7 条）：提示词页整页一块——子页签 + 左设置右预览。
       if(g.custom === "promptpage"){ rows += promptPageBlockHtml(); }
+      if(g.custom === "dmreply"){
+        used["advanced_enabled"] = 1;
+        used["jev_enabled"] = 1;
+        rows += dmReplyHtml();
+      }
       if(!rows && !g.dev) return;
       // 分组说明（v3.09）：私聊页只有三项，光看键名分不清三种策略怎么互斥
       // v3.40（用户本轮第 6 条）：说明从标题下面一整行灰字改成标题右侧一行内联小字（.gnt），
@@ -1511,6 +1780,8 @@
       var body = rows ? ("<div class='rows'>" + rows + "</div>")
                  : ("<div class='phbox'><b>还在做</b>这一档要模型读完整轮消息再判，等模型接入后开放；" +
                     "先用上面两档。</div>");
+      // 用户 m38046：「裁切去噪」栏目下的总示例面板（按当前开关状态实时重画）。
+      var cndHead = g.cndTotal ? cndLongBtnHtml() : "";
       // v3.16（用户 m40583）：每列标题右侧一个开关，点它就切到这一档（互斥，见 syncModeUI）。
       // 开关不带 data-k——它的值写进 #trg-mode，不走普通表单路径。
       // v3.17：colKey 只用来决定「哪些组并进同一列」（基础页 left/right）；
@@ -1533,10 +1804,12 @@
       // 各自的参数行（见 paramRowHtml），g.sub 现在是「这一组用行内开关切档」的标记。
       // v3.92：rowline 组不画标题行——标题已经在那一行里了。
       var inner = (g.rowline || g.bare) ? ("<div class='rows'>" + rows + "</div>")
-        // 用户 m05550：普通组也能在组名右边挂警告色胶囊（跟 sect 分支的 sectWarn 一个样式）。
-        : ("<h3><span class='gt'>" + esc(g.t) + "</span>" +
-           warnPills(g.warn) +
-           badge + note + h3sw + "</h3>" + body);
+        : (g.custom === "probe"
+          ? ("<h3 class='probe-h3'><span class='gt'>" + esc(g.t) + "</span>" + warnPills(g.warn) + badge + note + probeHeadCtl + "</h3>" + rows)
+          // 用户 m05550：普通组也能在组名右边挂警告色胶囊（跟 sect 分支的 sectWarn 一个样式）。
+          : ("<h3><span class='gt'>" + esc(g.t) + "</span>" +
+             warnPills(g.warn) +
+             badge + note + h3sw + cndHead + "</h3>" + body));
       if(g.split){
         var n = g.split;
         if(splitCols.length && (splitPage !== (g.p || "basic") || splitN !== n)) flushSplit();
@@ -1560,16 +1833,13 @@
       // v3.53（用户本轮第 2/4 条）：非分栏的整幅块也要能定位（私聊策略就在这一支里），
       // 灰化逻辑只认 data-grp，不再按 data-page 猜页签。
       var gpt = g.grp ? (" data-grp='" + esc(g.grp) + "'") : "";
-      html += "<div class='setgrp'" + cpt + gpt + " data-page='" + esc(g.p || "basic") + "'>" + inner + "</div>";
+      // 提示词两页共用这一块 DOM：data-page 仍是 prompt（群聊），data-page-alt 让私聊提示词页
+      // 也能认领它；不复制第二份，杜绝 #pp-edit-* / #pp-head-* 等 id 重复。
+      var altPage = g.custom === "promptpage" ? " data-page-alt='prompt_dm'" : "";
+      var probeCls = g.custom === "probe" ? " probe-flat" : "";
+      html += "<div class='setgrp" + probeCls + "'" + cpt + gpt + altPage + " data-page='" + esc(g.p || "basic") + "'>" + inner + "</div>";
     });
     flushSplit();
-    // v3.70（用户 m21533 第 3 条）：私聊作用范围下补一句说明——上面少了两组（曲线 / 动态调整）。
-    if(dmScope){
-      html += "<div class='setgrp' data-page='trigger'><div class='rows'>" +
-        "<div class='setrow inline' data-row='dm-note'><div class='nm'>私聊</div>" +
-        "<div class='ds'>私聊不走时段曲线、也不走动态调整；触发概率默认 100%，就是上面那一栏的值。</div>" +
-        "<div class='ctl'></div></div></div></div>";
-    }
     // 观察窗那套设置早就下线了（v2.19），留在表单里只会让人以为是新东西
     // v3.09：enabled 由首页开关负责、takeover_default_chat 已并入 decision_enabled，
     // 两个都不再单独露脸，否则会落进表单里让人以为还能单独关。
@@ -1610,12 +1880,13 @@
       // 单群模式：不在白名单里的键是全局项，置灰并禁止编辑
       Array.prototype.forEach.call(box.querySelectorAll("[data-row]"), function(row){
         var k = row.getAttribute("data-row");
-        if(scopeKeys.indexOf(k) >= 0) return;
+        if(scopeKeys.indexOf(k) >= 0 || (k === "dm_reply_always" && cacheSidIsDM(scopeSid))) return;
         row.classList.add("ro");
         Array.prototype.forEach.call(row.querySelectorAll("input,select"), function(n){ n.disabled = true; });
       });
     }
     paintOwnRows();
+    mountDmLegends();
     // 用户 m10749 第 1 条：首帧 / 重绘后配额两档的灰化状态要跟上（开关可能被另一档顶掉）
     paintQuotaMutex();
     refreshModeBadges();
@@ -1624,6 +1895,9 @@
     mountCacheBlock();   // v3.62：装「作用范围」选择器 + 按当前作用域重画缓存表（真值等 loadCacheStats 回来再刷）
     mountProbeNames();   // 用户本轮第 4 条：装「插件命名」块（接口没上线就整块不显示）
     renderTabs();
+    // G7：试跑弹窗挂到 document.body 顶层（防重复 id），并按当前 kind+sid 恢复上次结果。
+    if(typeof ppEnsureTestModals === "function") ppEnsureTestModals();
+    if(typeof ppTestRestore === "function") ppTestRestore(ppPane);
   }
 
   // 用户本轮第 4 条：插件命名——先按插件自己报的名字自动命名（probe-plugins 的 auto_name），
@@ -1636,22 +1910,68 @@
     return "<div class='pm-probe' id='pm-probe-names' hidden></div>";
   }
 
+  var PROBE_ICO_COLORS = ["#6366f1", "#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#8b5cf6"];
+  function probeIcoColor(id){
+    var s = String(id || ""), h = 0;
+    for(var i = 0; i < s.length; i++){ h = (h * 31 + s.charCodeAt(i)) % 997; }
+    return PROBE_ICO_COLORS[h % PROBE_ICO_COLORS.length];
+  }
+  var probeEditPid = "", probeEscCancel = false;
+  var PROBE_EDIT_SVG = "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'><path d='M12 20h9'/><path d='M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z'/></svg>";
+  var PROBE_UNDO_SVG = "<svg viewBox='0 0 24 24' width='13' height='13' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'><path d='M3 7v6h6'/><path d='M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13'/></svg>";
   function probeNamesRowsHtml(){
     var list = (probeNamesData && probeNamesData.plugins) || [];
-    var out = "<div class='pm-probe-hd'><span class='pm-probe-t'>插件命名</span>" +
-      "<span class='pm-probe-hint'>默认按插件自己报的名字自动命名；想改就在右边填，留空恢复自动。</span></div>";
-    out += "<div class='pm-probe-list'>";
+    var out = "<div class='pm-probe-grid'>";
     list.forEach(function(p){
       var pid = String((p && p.plugin_id) || "");
-      var auto = String((p && p.auto_name) || "");
+      var auto = String((p && p.auto_name) || pid);
       var ov = String((p && p.override) || "");
-      var pname = String((p && p.plugin_name) || "");
-      var kinds = (p && p.kinds && p.kinds.length) ? (" · " + p.kinds.join(" / ")) : "";
-      out += "<div class='pm-probe-row'>" +
-        "<span class='pm-probe-id' title='" + esc((pname || pid) + kinds) + "'>" + esc(pid) + "</span>" +
-        "<input class='pm-probe-in' type='text' data-pid='" + esc(pid) + "' placeholder='" + esc(auto) + "' value='" + esc(ov) + "'>" +
-        "<button class='pm-probe-reset' type='button' data-pid='" + esc(pid) + "'" + (ov ? "" : " disabled") + ">恢复自动</button>" +
-        "</div>";
+      var shown = ov || auto;
+      var editing = (probeEditPid === pid);
+      var iconUrl = String((p && p.icon_url) || "");
+      var initCh = (auto || pid || "?").slice(0, 1).toUpperCase();
+      var icoBg = probeIcoColor(pid);
+      // 插件重载后走后端钉好 MIME 的 icon_url；还没重载时退回 KiraAI 自带 /api/plugins/<pid>/icon
+      // （同一个源，靠 kira_token cookie 鉴权）。两级都失败才退到字标，绝不留裂图或蓝底蓝字。
+      var coreIcon = "/api/plugins/" + encodeURIComponent(pid).replace(/'/g, "%27") + "/icon";
+      var primaryIcon = iconUrl || coreIcon;
+      var fallbackIcon = (iconUrl && iconUrl !== coreIcon) ? coreIcon : "";
+      var onErr = fallbackIcon
+        ? "if(!this.dataset.fb){this.dataset.fb='1';this.src='" + esc(fallbackIcon) + "';}else{this.style.display='none';this.nextElementSibling.style.display='inline-flex';}"
+        : "this.style.display='none';this.nextElementSibling.style.display='inline-flex';";
+      var icoHtml = "<span class='pm-probe-ico'>" +
+        "<img src='" + esc(primaryIcon) + "' alt='' loading='eager' decoding='async' onerror=\"" + onErr + "\">" +
+        "<span class='pm-probe-ico-fb' style='display:none;background:" + icoBg + ";color:#fff'>" + esc(initCh) + "</span>" +
+        "</span>";
+      var kindPills = "";
+      var kindList = (p && p.kinds && p.kinds.length) ? p.kinds : [];
+      if(Object.prototype.toString.call(kindList) !== "[object Array]") kindList = [];
+      kindList.forEach(function(k){
+        var kl = String(k || "").toLowerCase();
+        if(!kl) return;
+        kindPills += "<span class='pm-probe-cat cat-" + esc(kl) + "'>" + esc(kl.toUpperCase()) + "</span>";
+      });
+      var cardTitle = pid + (ov ? (" · 原名：" + auto) : "");
+      var nameRow = editing
+        ? "<div class='pm-probe-name-row'>" +
+            "<input class='pm-probe-in' type='text' data-pid='" + esc(pid) + "' placeholder='" + esc(auto) + "' value='" + esc(ov || auto) + "' aria-label='修改 " + esc(auto) + " 显示名'>" +
+          "</div>"
+        : "<div class='pm-probe-name-row'>" +
+            "<button type='button' class='pm-probe-name-btn' data-probe-edit='" + esc(pid) + "' title='点击改名（原名：" + esc(auto) + "）'>" +
+              "<b>" + esc(shown) + "</b>" +
+              "<span class='pm-probe-pen'>" + PROBE_EDIT_SVG + "</span>" +
+            "</button>" +
+            (ov
+              ? "<button type='button' class='pm-probe-undo' data-probe-undo='" + esc(pid) + "' title='撤回自定义名，恢复：" + esc(auto) + "' aria-label='恢复默认名'>" + PROBE_UNDO_SVG + "</button>"
+              : "") +
+          "</div>";
+      out += "<div class='pm-probe-card" + (editing ? " editing" : "") + (ov ? " renamed" : "") + "' data-probe-card='" + esc(pid) + "' title='" + esc(cardTitle) + "'>" +
+        icoHtml +
+        "<div class='pm-probe-body'>" +
+          nameRow +
+          "<div class='pm-probe-sub'><span class='pm-probe-pid'>" + esc(pid) + "</span>" + kindPills + "</div>" +
+        "</div>" +
+      "</div>";
     });
     out += "</div>";
     out += "<div class='pm-probe-msg" + (probeNamesMsgTone ? (" " + probeNamesMsgTone) : "") + "'>" + esc(probeNamesMsg) + "</div>";
@@ -1666,24 +1986,62 @@
     box.innerHTML = probeNamesRowsHtml();
     box.hidden = false;
     bindProbeNames();
+    if(probeEditPid && box.querySelector){
+      var act = box.querySelector(".pm-probe-in");
+      if(act){
+        try{ act.focus(); if(act.select) act.select(); }catch(e){}
+      }
+    }
   }
 
   function bindProbeNames(){
     var box = document.getElementById("pm-probe-names");
     if(!box || !box.querySelectorAll) return;
-    Array.prototype.forEach.call(box.querySelectorAll(".pm-probe-in"), function(inp){
-      inp.addEventListener("change", function(){
-        var pid = inp.getAttribute("data-pid") || "";
-        if(pid) probeSaveName(pid, String(inp.value || ""));
+    Array.prototype.forEach.call(box.querySelectorAll(".pm-probe-name-btn"), function(btn){
+      btn.addEventListener("click", function(){
+        var pid = btn.getAttribute("data-probe-edit") || "";
+        if(!pid) return;
+        probeEditPid = pid;
+        probeEscCancel = false;
+        paintProbeNames();
       });
     });
-    Array.prototype.forEach.call(box.querySelectorAll(".pm-probe-reset"), function(btn){
+    Array.prototype.forEach.call(box.querySelectorAll(".pm-probe-undo"), function(btn){
       btn.addEventListener("click", function(){
-        var pid = btn.getAttribute("data-pid") || "";
+        var pid = btn.getAttribute("data-probe-undo") || "";
         if(!pid) return;
-        var inp = box.querySelector ? box.querySelector(".pm-probe-in[data-pid='" + pid + "']") : null;
-        if(inp) inp.value = "";
+        probeEditPid = "";
         probeSaveName(pid, "");
+      });
+    });
+    Array.prototype.forEach.call(box.querySelectorAll(".pm-probe-in"), function(inp){
+      var pid = inp.getAttribute("data-pid") || "";
+      var auto = inp.getAttribute("placeholder") || "";
+      var commit = function(){
+        if(probeEscCancel){ probeEscCancel = false; probeEditPid = ""; paintProbeNames(); return; }
+        var val = String(inp.value || "").trim();
+        probeEditPid = "";
+        // 与原名一致或留空 = 清掉覆盖恢复默认；未改动则只收起输入框。
+        var cur = "";
+        var list = (probeNamesData && probeNamesData.plugins) || [];
+        for(var i = 0; i < list.length; i++){
+          if(String(list[i].plugin_id || "") === pid){ cur = String(list[i].override || ""); break; }
+        }
+        var next = (!val || val === auto) ? "" : val;
+        if(next === cur){ paintProbeNames(); return; }
+        probeSaveName(pid, next);
+      };
+      inp.addEventListener("blur", commit);
+      inp.addEventListener("keydown", function(ev){
+        if(!ev) return;
+        if(ev.key === "Escape" || ev.keyCode === 27){
+          ev.preventDefault();
+          probeEscCancel = true;
+          inp.blur();
+        }else if(ev.key === "Enter" || ev.keyCode === 13){
+          ev.preventDefault();
+          inp.blur();
+        }
       });
     });
   }
@@ -1700,20 +2058,27 @@
 
   function loadProbeNames(){
     if(probeNamesLoading) return;
+    if(!probeNamesData){
+      var cached = cacheGet("probe_plugins_v2");
+      if(cached && Array.isArray(cached.plugins) && cached.plugins.length){
+        probeNamesData = cached;
+        paintProbeNames();
+      }
+    }
     probeNamesLoading = true;
     probeNamesAt = Date.now();
-    fetch(API + "/probe-plugins", { credentials: "same-origin" })
+    mdFetch(API + "/probe-plugins", { credentials: "same-origin" })
       .then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
       .then(function(d){
         probeNamesLoading = false;
         var list = (d && d.plugins) || [];
         probeNamesData = (d && d.ok !== false && list.length) ? { plugins: list } : null;
+        if(probeNamesData) cachePut("probe_plugins_v2", probeNamesData);
         paintProbeNames();
       })
       .catch(function(){
         probeNamesLoading = false;
-        probeNamesData = null;
-        paintProbeNames();
+        if(!probeNamesData) paintProbeNames();
       });
   }
 
@@ -1721,7 +2086,7 @@
     var names = {};
     names[pid] = String(name || "").trim();
     setProbeMsg("保存中…", "");
-    fetch(API + "/probe-names", {
+    mdFetch(API + "/probe-names", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -1844,11 +2209,15 @@
     notipObs.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ["title"] });
   }
   function applyPage(animate){
+    // 切到提示词页（含程序化恢复页签）时，把不属于这一侧的 scopeSid 拨回该页全局。
+    var scopeFixed = ppNormalizeScopeForPage(curPage);
     // 用户 m14129 第 1 条：提示词页去掉底部 56px 留白，整页不再产生可恢复的滚动位置。
-    document.body.classList.toggle("pg-prompt", curPage === "prompt");
+    document.body.classList.toggle("pg-prompt", ppIsPromptPage(curPage));
     var shown = [];
     Array.prototype.forEach.call(document.querySelectorAll("#settings .setgrp[data-page]"), function(el){
-      var on = el.getAttribute("data-page") === curPage;
+      // data-page-alt 列出共用同一块 DOM 的其它页签（私聊提示词 prompt_dm）。
+      var alts = String(el.getAttribute("data-page-alt") || "").split(/\s+/);
+      var on = el.getAttribute("data-page") === curPage || alts.indexOf(curPage) >= 0;
       var display = on ? "" : "none";
       if(el.style.display !== display) el.style.display = display;
       if(on) shown.push(el);
@@ -1866,7 +2235,9 @@
     }else{
       shown.forEach(function(el){ el.classList.remove("pgin"); });
     }
-    if(curPage === "prompt") ppAutoPreview();
+    // 作用域被拨回时立刻把卡片条高亮挪到「全局」，不等配置回包。
+    if(scopeFixed && typeof renderScopeOptions === "function") renderScopeOptions();
+    if(ppIsPromptPage(curPage)) ppAutoPreview();
     // 用户 m10962：这三页的悬浮提示在渲染后统一摘掉（见上面的 NOTIP_PAGES）。
     watchNoTip();
     // 隐藏页量出来的宽度无效；等真正打开该页才量。
@@ -1909,6 +2280,8 @@
         if(tab) tab.insertAdjacentHTML("beforeend", "<span class='mdot'></span>");
       }
     });
+    // 模型设置卡在两页提示词共用同一套全局配置：缺模型时两页页签都要亮红点。
+    if(pages.prompt) pages.prompt_dm = 1;
     var tabs = document.getElementById("set-tabs");
     if(!tabs) return;
     Array.prototype.forEach.call(tabs.querySelectorAll("button[data-page]"), function(b){
@@ -1921,7 +2294,11 @@
     if(!box) return;
     var has = {};
     Array.prototype.forEach.call(document.querySelectorAll("#settings .setgrp[data-page]"), function(el){
-      has[el.getAttribute("data-page")] = 1;
+      var pg = el.getAttribute("data-page");
+      if(pg) has[pg] = 1;
+      String(el.getAttribute("data-page-alt") || "").split(/\s+/).forEach(function(alt){
+        if(alt) has[alt] = 1;
+      });
     });
     var list = PAGES.filter(function(p){ return has[p.id]; });
     if(!list.length){ box.innerHTML = ""; return; }
@@ -1939,16 +2316,20 @@
   // 黑名单全拉一遍，服务端串行处理，提示词页自己的 /prompt-layout 排在队尾要等 600ms 才回来。
   // 现在按页懒加载：切到哪页再补哪页；作用范围变了由 loadSettings 带 force 重取。
   var pageDataDone = {};
+  // G1：用户 m04756 的「只拉当前页」还不够——这里原先用 _idlePrefetchQueue 在空闲时把
+  // 其余 6 个页签全预取一遍。服务端串行处理请求，连续切页时新页的 /prompt-layout 只能排在
+  // 旧页五六个请求后面，越切越卡。现在彻底删掉扇出：只加载当前页（pageDataDone 记缓存，
+  // 切回来不重复拉），切到哪页再补哪页。
   function loadPageData(page, force){
     page = page || curPage;
     if(!force && pageDataDone[page]) return;
     pageDataDone[page] = 1;
     if(page === "trigger"){ loadHours(); loadBandStats(); return; }
-    if(page === "window"){ loadPhraseBlock(); return; }
-    if(page === "log"){ loadCacheStats(); return; }
-    if(page === "blacklist"){ ublkLoad(); return; }
-    if(page === "pricing"){ loadPricing(); return; }
-    if(page === "prompt"){ loadDecisionOptions(); loadJevOptions(); return; }
+    else if(page === "window"){ loadPhraseBlock(); return; }
+    else if(page === "log"){ loadCacheStats(); return; }
+    else if(page === "blacklist"){ ublkLoad(); return; }
+    else if(page === "pricing"){ loadPricing(); return; }
+    else if(ppIsPromptPage(page)){ loadDecisionOptions(); loadJevOptions(); return; }
   }
 
   function loadSettings(){
@@ -2101,7 +2482,7 @@
     if(sid){
       request = saveOverrides(sid, values);
     }else{
-      request = fetch(CORE + "/config", {
+      request = mdFetch(CORE + "/config", {
         method: "PUT", credentials: "same-origin",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({config: values})
@@ -2110,7 +2491,7 @@
         // 连续全局编辑只在最后一次配置稳定后重载；切走的旧请求不操作新表单。
         return waitQuiet(1200).then(function(){
           if(currentScope() && saveAgain) return null;
-          return fetch(CORE + "/reload", {method: "POST", credentials: "same-origin"});
+          return mdFetch(CORE + "/reload", {method: "POST", credentials: "same-origin"});
         });
       }).then(function(r){
         if(r && !r.ok) throw new Error("重载失败 HTTP " + r.status);
@@ -2123,6 +2504,7 @@
       dirty = false;
       if(sid){
         overrideCache = d.override || {};
+        if(typeof paintOwnRows === "function") paintOwnRows();
         var n = Object.keys(overrideCache).length;
         var base = n ? ("已自动保存 " + n + " 项覆盖（立即生效）") : "已恢复跟随全局";
         if(msg) msg.textContent = resetNote ? (resetNote + " · " + base) : base;
@@ -2130,6 +2512,7 @@
         setSub(sidLabel(sid) + " · 已覆盖 " + n + " 项 · 其余跟随全局（改完自动保存，不用重载）");
       }else{
         configCache = values;
+        if(typeof paintOwnRows === "function") paintOwnRows();
         if(msg) msg.textContent = resetNote ? (resetNote + " · 已自动保存") : "已自动保存";
         if(resetNote) clearResetNoteSoon();
       }
@@ -2156,7 +2539,7 @@
   async function resetOverrides(){
     if(!scopeSid) return;
     if(!(await mdConfirm("让 " + sidLabel(scopeSid) + " 恢复跟随全局设置？", {danger:true, ok:"恢复"}))) return;
-    fetch(API + "/overrides?sid=" + encodeURIComponent(scopeSid) + "&values=", {
+    mdFetch(API + "/overrides?sid=" + encodeURIComponent(scopeSid) + "&values=", {
       method: "POST", credentials: "same-origin"
     }).then(function(r){ return r.json(); }).then(function(d){
       dirty = false;
@@ -2192,16 +2575,35 @@
     getOverview(force).then(function(d){ renderHidden(d.hidden || []); }).catch(function(){});
   }
 
-  document.getElementById("set-tabs").addEventListener("click", function(e){
+  document.getElementById("set-tabs").addEventListener("click", async function(e){
     var b = e.target && e.target.closest ? e.target.closest("button[data-page]") : null;
     if(!b) return;
-    curPage = b.getAttribute("data-page");
+    var nextPage = b.getAttribute("data-page") || "";
+    if(!nextPage) return;
+    // 切到提示词页（群聊 / 私聊）时，如果当前选中的会话属于另一侧（例如在私聊会话上
+    // 点「群聊提示词」，或在群聊会话上点「私聊提示词」），先按旧作用域把没存完的普通
+    // 设置补发保存，再把 scopeSid 拨回该页的「全局」；随后按新作用域重取配置。
+    var scopeReset = !ppScopeAllowedOnPage(scopeSid, nextPage);
+    if(scopeReset && dirty){
+      try{ await saveNow(); }catch(err){}
+      if(dirty) return;   // 旧作用域没存成功：留在原页，改动和失败提示都还在
+    }
+    curPage = nextPage;
+    var scopeChanged = ppNormalizeScopeForPage(curPage);
+    if(scopeChanged){
+      settingsScopeChanged();
+      cacheScopeSid = scopeSid || "";
+      dirty = false;
+      var topMsg = document.getElementById("set-msg");
+      if(topMsg) topMsg.textContent = "";
+    }
     rememberPage();
     Array.prototype.forEach.call(document.querySelectorAll("#set-tabs button"), function(x){
       x.classList.toggle("on", x === b);
     });
     applyPage(true);
-    loadPageData(curPage);
+    renderScopeOptions();
+    if(scopeChanged) loadSettings(); else loadPageData(curPage);
     // 吸顶页签允许在页面中部换页；留在原滚动位置会停在新页面中段，看着像跳了一下。
     if((window.scrollY || window.pageYOffset || 0) > 4) window.scrollTo(0, 0);
   });
@@ -2275,7 +2677,7 @@
     function doKeyPost(){
       if(pgKey !== jevPage()) return;
       if(note) note.textContent = act === "save" ? "保存中…" : "清除中…";
-      fetch(API + "/jev-key", {
+      mdFetch(API + "/jev-key", {
       method: "POST", credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({api_key: key, api_base: String(pgKey.base || ""), id: String(pgKey.id || "1")})
@@ -2812,6 +3214,25 @@
   document.getElementById("settings").addEventListener("change", function(e){
     // v3.30：伪随机兜底开关变了，用不上的参数行要跟着灰/亮
     var dk0 = (e.target && e.target.getAttribute) ? e.target.getAttribute("data-k") : null;
+    // 用户 m19146（2026-12-18）：私聊「回复模式」三行互斥——必回 / 决策 / JEV。
+    // 点当前那项不吃掉（保持三选一），切到另一项立刻存盘，颜色跟着刷新。
+    var dmAlw = (e.target && e.target.getAttribute) ? e.target.getAttribute("data-dm-always") : null;
+    if(dmAlw){
+      e.target.checked = true;
+      if(scopeSid && cacheSidIsDM(scopeSid) && dmReplySetMode("always")){
+        dirty = true;
+        saveNow();
+      }
+      return;
+    }
+    if((dk0 === "advanced_enabled" || dk0 === "jev_enabled") && scopeSid && cacheSidIsDM(scopeSid)){
+      if(!e.target.checked){ e.target.checked = true; return; }
+      if(dmReplySetMode(dk0 === "advanced_enabled" ? "decision" : "jev")){
+        dirty = true;
+        saveNow();
+      }
+      return;
+    }
     if(dk0 && /^(decision|reply|jev)_rotation_(enabled|count)$/.test(dk0)){
       var isCount = dk0.endsWith("_count");
       var next = isCount ? mcCount(e.target.value) : !!e.target.checked;
@@ -2967,7 +3388,8 @@
     if(dk0 && (Object.prototype.hasOwnProperty.call(PAIR_NUM, dk0) ||
                Object.prototype.hasOwnProperty.call(SW_PAIR, dk0) ||
                Object.prototype.hasOwnProperty.call(SILENT_ROWS, dk0) ||
-               dk0 === "file_skip_context")) refreshDimRows();
+               dk0 === "file_skip_context" ||
+               dk0 === "link_card_skip_context")) refreshDimRows();
     // v3.53（用户本轮第 3 条）：配额两个开关互斥，逻辑在 quotaMutex 里（单测能直接调）
     if(dk0 === "quota_hour_enabled" || dk0 === "quota_day_enabled"){
       quotaMutex(dk0, !!e.target.checked);
@@ -3031,11 +3453,29 @@
     }
     if(e.target && e.target.getAttribute && e.target.getAttribute("data-k")){
       dirty = true;
+      // 用户 m22098 / m25368：改完立刻按新值刷新配色（全局也按当前值与默认比较）。
+      if(configCache && dk0){
+        var nvRaw = (e.target.type === "checkbox") ? !!e.target.checked : e.target.value;
+        configCache[dk0] = nvRaw;
+        if(scopeSid){
+          var baseRef = (typeof dmDefaultRef === "function") ? dmDefaultRef(dk0) : null;
+          var sameDef = baseRef ? dmSameValue(nvRaw, baseRef.value) : false;
+          if(overrideCache){
+            if(sameDef) delete overrideCache[dk0];
+            else overrideCache[dk0] = nvRaw;
+          }
+        }
+        paintOwnRows();
+      }
       // v3.50（用户 m06761 第 4 条）：开关小字改成 <i class='on'>开</i><i class='off'>关</i>
       // 两段，露哪个交给 CSS 的 input:checked —— 这里不能再改 .st 的 textContent，
       // 那样会把两个 <i> 整段替换掉，CSS 就再也没东西可切了。
       scheduleSave();
     }
+  });
+  // 特殊分支（互斥切档、风险开关等）改完 configCache 会提前返回；事件末尾统一再刷一次配色。
+  document.getElementById("settings").addEventListener("change", function(){
+    if(typeof paintOwnRows === "function") paintOwnRows();
   });
   // v3.14（用户 m40145）：外号用「+」添加——点开才出现输入框，加完/取消自动收起。
   // ===== 时段曲线（v3.28，用户 m47321）=====
@@ -3191,11 +3631,13 @@
   // 用户 m14599：价目表「请求」列的几行字——0 的不写，别的插件调过的补「插件名 次数」。
   function puLinesHtml(r){
     var out = [];
-    var calls = Number(r && r.calls) || 0, plugs = rowPlugins(r);
-    if(calls > 0) out.push("<span class='pl'>" + (plugs.some(isSubagent) ? "总请求 " : "请求 ") + esc(fmtNum(calls)) + "</span>");
-    var dec = Number(r && r.decision_rounds) || 0;
+    var plugs = rowPlugins(r);
+    // 用户本轮（图3）：「请求 X / 总请求 X」那一行撤掉——留着跟下面的决策 / 回复 / 插件行重复，
+    // 什么模块调的请求就写什么模块；决策 / 回复优先用后端给的真实调用次数（含工具调用步）。
+    var hasKind = !!(r && r.has_kind_usage);
+    var dec = Number(r && (hasKind ? r.decision_calls : r.decision_rounds)) || 0;
     if(dec > 0) out.push("<span class='pl'>决策 " + esc(fmtNum(dec)) + "</span>");
-    var rep = Number(r && r.reply_rounds) || 0;
+    var rep = Number(r && (hasKind ? r.reply_calls : r.reply_rounds)) || 0;
     if(rep > 0) out.push("<span class='pl'>回复 " + esc(fmtNum(rep)) + "</span>");
     for(var i = 0; i < plugs.length; i++){
       var p = plugs[i];
@@ -4437,9 +4879,17 @@
     e.preventDefault();
     e.returnValue = "";
   });
+  // G1：离开设置页（或 iframe 被销毁）立刻中止所有在途请求并清掉延迟 timer。
+  // 放在保存补发监听之后注册：keepalive 的补发不被这里影响，其余旧请求不再排队。
+  function mdLeaveAbortAll(){
+    try{ mdAbortAll(); }catch(e){}
+    if(ppWarmTimer){ clearTimeout(ppWarmTimer); ppWarmTimer = 0; }
+  }
+  window.addEventListener("pagehide", mdLeaveAbortAll);
+  window.addEventListener("beforeunload", mdLeaveAbortAll);
   // v3.69（用户 m21003 第 1 条）：和首页对称，撤掉「打开中…」＋变淡＋40ms 延迟，直接跳。
   document.getElementById("btn-home").onclick = async function(){
-    if(ppHasDrafts() && !(await mdConfirm("还有未保存的提示词草稿。离开将丢失草稿，确定继续？",{danger:true,ok:"离开并放弃草稿"}))) return;
+    if(ppHasDrafts() && !(await mdConfirm("还有未保存的提示词或工具定义。离开将丢失草稿，确定继续？",{danger:true,ok:"离开并放弃草稿"}))) return;
     flushPendingSave();   // v3.71：先把还没提交的改动补发出去，再跳
     try{ localStorage.setItem("mdp_page", "home"); }catch(x){}
     location.href = "/page/plugin/" + encodeURIComponent(PLUGIN_ID) + "/decision-log/";
@@ -4455,7 +4905,7 @@
     b.disabled = true;
     try{
       flushPendingSave();   // 先把防抖里还没提交的改动补发出去，再重载
-      var r = await fetch(CORE + "/reload", {method: "POST", credentials: "same-origin"});
+      var r = await mdFetch(CORE + "/reload", {method: "POST", credentials: "same-origin"});
       if(!r.ok) throw new Error("HTTP " + r.status);
       setSub("已重载，正在刷新…");
       setTimeout(function(){ location.reload(); }, 600);
@@ -4484,6 +4934,9 @@
     var qs = new URLSearchParams(location.search);
     scopeSid = qs.get("sid") || "";
   } catch(err) { scopeSid = ""; }
+  // 刷新恢复到提示词页（pg-prompt / prompt_dm）时，地址栏里的会话若不属于这一侧，
+  // 先拨回该页全局再 loadSettings()，免得拿错作用域读配置。
+  ppNormalizeScopeForPage(curPage);
   // 用户 m24700 第 ③⑤ 条：设置页顶部一行——宿主版本、七项兼容探测、私有补丁装了几个。
   // 全部通过时安静一行；有跳过项就变琥珀色，名字直接写出来，明细挂在 title 上。
   // 用户 m30814 第 7 项：首帧渲染挪到 index.html 里 compat-bar 后面那段内联脚本（window.__mdpCompat）——
@@ -4504,8 +4957,11 @@
   /* PP_SMOOTH_BEGIN */
   // 用户 m2364：提示词页内置的滚动区，一格滚轮在 Chrome 里是「一次性瞬移」，慢慢滚也像闪过去。
   // 这里把整格滚轮换成一小段缓动；触控板那种小 delta 仍直接落位，保持跟手。
-  var PP_SMOOTH_HOSTS = ".pp-blocks,.pp-left-body,.pp-left,.pp-right,.pp-test,.psegbox,.pm-tools-panel,.ptpl-list";
-  var PP_SMOOTH_MIN_DELTA = 24;
+  // G11：提示词页左右两栏（.pp-left-body / .pp-left / .pp-right / .pp-blocks / .psegbox）
+  // 以及工具清单面板（.pm-tools-panel）全部交还浏览器原生硬件加速滚动——wheel 一旦
+  // preventDefault 再 rAF 写 scrollTop，合成线程就被拽回主线程，小滚轮还会闪现跳滚。
+  // 这里只留「测试弹窗 / 自定义模板列表」这类独立浮层仍用缓动。
+  var PP_SMOOTH_HOSTS = ".pp-test,.ptpl-list";
   var PP_SMOOTH_EASE = 0.32;
   var PP_SMOOTH_SNAP = 0.5;
   function ppSmoothDelta(ev, box){
@@ -4563,7 +5019,8 @@
       var target = ppSmoothTarget(base, dy, max);
       if(Math.abs(target - base) < 1) return;   // 到头了：不拦，交给外层或整页
       if(ev.preventDefault) ev.preventDefault();
-      if(Math.abs(dy) < PP_SMOOTH_MIN_DELTA){ box.scrollTop = target; return; }
+      // G11：删掉 <24px 直接写 scrollTop 的硬跳分支——触控板 / 精滚的小 delta 跟整格
+      // 走同一条浮点缓动（requestAnimationFrame 逐帧靠近目标），不再瞬移也不再跳累计终点。
       if(!st){ st = {target: target, raf: 0, last: null}; states.set(box, st); }
       st.target = target;
       if(st.raf) return;
@@ -4591,8 +5048,561 @@
       if(st) st.target = box.scrollTop;
     }, true);
   }
-  /* PP_SMOOTH_END */
-  bindPpSmoothScroll();
+  // 用户 m33527：「保护同轮消息」开关左侧的「示例」按钮。只读动画，不改设置。
+  function turnDemoHtml(){
+    return (
+      "<div class='dlg turn-demo-dlg' role='dialog' aria-modal='true' aria-label='同轮保护示例'>" +
+        "<h3>同轮保护 · 示例</h3>" +
+        "<p class='tdemo-sub'>同一个人连着说的 3 条消息算「一轮」。裁切保留 20 条时，切点正好落在这轮中间——</p>" +
+        "<div class='tdemo' data-on='0'>" +
+          "<div class='tdemo-top'><span class='tdemo-badge'>关</span><span class='tdemo-top-txt'></span></div>" +
+          "<div class='tdemo-box'>" +
+            "<div class='tdemo-cut'><span>裁切线</span></div>" +
+            "<div class='tdemo-msg tdemo-m1'><i>18:47</i>新模型国际版上了，免费</div>" +
+            "<div class='tdemo-msg tdemo-m2'><i>18:47</i>国内 0.1 倍率，比 DS 便宜 0.01</div>" +
+            "<div class='tdemo-msg tdemo-m3'><i>18:47</i>但没闲时</div>" +
+          "</div>" +
+          "<div class='tdemo-ft tdemo-ft-off'>被切掉 2 条，只留下 1 条</div>" +
+          "<div class='tdemo-ft tdemo-ft-on'>3 条一起留下</div>" +
+        "</div>" +
+        "<p class='tdemo-tip'>开关关着：照旧按切点裁，这一轮被拆开。开关开着：切点挪到这一轮开头，整轮留下；如果整轮太大，会整轮走或退回原切点。</p>" +
+        "<div class='dlg-btns'><button type='button' data-act='replay'>重播</button>" +
+          "<button type='button' class='pri' data-act='ok'>知道了</button></div>" +
+      "</div>");
+  }
+  function turnDemoOpen(){
+    var old = document.querySelector(".turn-demo-mask");
+    if(old && old.parentNode) old.parentNode.removeChild(old);
+    var mask = document.createElement("div");
+    mask.className = "mask turn-demo-mask";
+    mask.innerHTML = turnDemoHtml();
+    document.body.appendChild(mask);
+
+    var box = mask.querySelector(".tdemo");
+    var cut = mask.querySelector(".tdemo-cut");
+    var badge = mask.querySelector(".tdemo-badge");
+    var topTxt = mask.querySelector(".tdemo-top-txt");
+    var m1 = mask.querySelector(".tdemo-m1");
+    var m3 = mask.querySelector(".tdemo-m3");
+    var timer = null, step = 0;
+    function paint(){
+      var on = step % 2 === 1;
+      box.setAttribute("data-on", on ? "1" : "0");
+      badge.textContent = on ? "开" : "关";
+      topTxt.textContent = on ? "切点挪到这一轮开头：3 条一起留下" : "切点落在这轮中间：3 条被拆成 2 + 1";
+      cut.style.top = ((on ? m1.offsetTop : m3.offsetTop) - 5) + "px";
+    }
+    function stop(){ if(timer){ clearInterval(timer); timer = null; } }
+    function start(){ stop(); step = 0; paint(); timer = setInterval(function(){ step++; paint(); }, 2600); }
+    start();
+    function close(){
+      stop();
+      document.removeEventListener("keydown", onkey, true);
+      if(mask.parentNode) mask.parentNode.removeChild(mask);
+    }
+    function onkey(e){ if(e.key === "Escape"){ e.preventDefault(); close(); } }
+    document.addEventListener("keydown", onkey, true);
+    mask.addEventListener("click", function(e){
+      if(e.target === mask){ close(); return; }
+      var b = e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      var act = b.getAttribute("data-act");
+      if(act === "replay"){ start(); return; }
+      if(act === "ok"){ close(); }
+    });
+  }
+  document.addEventListener("click", function(e){
+    var b = e.target && e.target.closest ? e.target.closest("[data-turn-demo]") : null;
+    if(b){ e.preventDefault(); turnDemoOpen(); }
+  });
+
+  // ===== v36（用户 m39593）去噪/保护/裁切优化示例：真实群聊脱敏素材 + 动态机器人昵称 + 长示例大弹窗 =====
+  var CND_KEYS = ["protect_tool_groups", "protect_turn_messages", "keep_assistant_enabled",
+                  "trim_link_cards", "trim_forward_messages", "trim_image_messages", "trim_sticker_messages",
+                  "trim_optimizations"];
+  var CND_TITLES = {
+    protect_tool_groups: "保护工具", protect_turn_messages: "保护同轮消息",
+    keep_assistant_enabled: "保留决策注记", trim_link_cards: "裁切视频卡片",
+    trim_forward_messages: "裁切转发消息", trim_image_messages: "裁切图片消息",
+    trim_sticker_messages: "裁切表情图片", trim_optimizations: "裁切优化"
+  };
+  function cndBotName(){
+    var s = "";
+    try{
+      var inp = document.querySelector("#settings input[data-k='bot_name']");
+      if(inp && typeof inp.value === "string") s = inp.value.trim();
+    }catch(err){}
+    if(!s && configCache) s = String(configCache.bot_name || "").trim();
+    return s || "机器人";
+  }
+  function cndFillBot(s){
+    return String(s == null ? "" : s).split("{bot}").join(cndBotName());
+  }
+  function cndEsc(s){ return esc(cndFillBot(s)); }
+
+  // 普通示例：素材取自最近真实群聊记录，经昵称/编号/链接/隐私脱敏并轻度改写；机器人名字用 {bot} 动态填。
+  var CND_DEMOS = {
+    protect_tool_groups: {
+      title: "保护工具",
+      intro: "裁切点落在工具调用这一组上时——下面用的是真实群聊里「找回引用」的工具往返。",
+      rows: [
+        { t: "12:00", who: "甲：", text: "有人@{bot}，说在现实里见过同款", offKept: 1, onKept: 1 },
+        { t: "12:00", who: "{bot}：", text: "🔧 调用工具「找回引用」", tag: "工具调用", tone: "muted", offKept: 0, onKept: 1 },
+        { t: "12:00", who: "工具：", text: "找不到这条引用（编号已打码），可能已经被清理了", tag: "工具结果", tone: "muted", offKept: 1, onKept: 1 },
+        { t: "12:01", who: "{bot}：", text: "居然真有一模一样的，在哪儿见到的？", tag: "实际回复", tone: "ok", offKept: 1, onKept: 1 },
+        { t: "12:01", who: "乙：", text: "这个叙事还挺有意思", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "假设关", onBadge: "开·锁定",
+      offTop: "假设没有保护：切点落在工具组上，留下半截记录",
+      onTop: "开（锁定）：调用和结果成对留下，不会只剩半截",
+      offFt: "没有保护：工具调用被单独摘掉，只剩一条没有调用的工具结果",
+      onFt: "开（锁定）：工具调用和结果一起留下；落在切点外时也整组一起走",
+      tip: "「保护工具」现在固定开着、关不掉，「假设关」只是示意没有保护会怎样。它管的是整条裁切：切点避开工具组，开头悬空的工具调用 / 结果会被清掉，模型不会看到半截工具记录。"
+    },
+    keep_assistant_enabled: {
+      title: "保留决策注记",
+      intro: "裁切前先看旧注记：只裁旧的决策注记，实际回复一直保留。",
+      rows: [
+        { t: "15:23", who: "甲：", text: "这工具更新一次就要重登一次", offKept: 1, onKept: 1 },
+        { t: "15:24", who: "{bot}：", text: "决策注记 · 建议回复（吐槽更新后要重登）", tag: "旧注记 1", tone: "bad", offKept: 1, onKept: 0 },
+        { t: "15:24", who: "{bot}：", text: "这也太不省心了，连登录状态都存不住吗。", tag: "实际回复 · 保留", tone: "ok", offKept: 1, onKept: 1 },
+        { t: "15:26", who: "乙：", text: "这工具现在用量涨得也太快了吧，开个机器人一天能消耗大几百", offKept: 1, onKept: 1 },
+        { t: "15:59", who: "{bot}：", text: "决策注记 · 建议不回（群里在连发图片表情，没文字话头）", tag: "旧注记 2", tone: "bad", offKept: 1, onKept: 0 },
+        { t: "16:01", who: "丙：", text: "新模型看着还行", offKept: 1, onKept: 1 },
+        { t: "16:01", who: "{bot}：", text: "决策注记 · 建议回复（新模型讨论，话题明确可接）", tag: "最近注记", tone: "ok", offKept: 1, onKept: 1 },
+        { t: "16:03", who: "{bot}：", text: "确实，比上一代强太多了，细节规整了不少。", tag: "实际回复 · 保留", tone: "ok", offKept: 1, onKept: 1 },
+        { t: "16:10", who: "{bot}：", text: "决策注记 · 建议不回（只有一张图，没有文字话头）", tag: "最近注记", tone: "ok", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "关", onBadge: "开",
+      offTop: "关：不去噪，4 个决策注记都留在窗口里",
+      onTop: "开：只留最近 2 个决策注记，更早的 2 个摘掉，实际回复都保留",
+      offFt: "关：4 个注记和所有聊天回复都还在",
+      onFt: "开：旧的 2 个注记摘掉；最近 2 个注记留着；所有实际回复一条没动",
+      tip: "只演示「保留决策注记」这一个开关：建议回复、建议不回各自独立算一组，只摘更早的注记；bot 的实际回复、工具回调、user 消息都不动。示例按默认保留最近 2 个注记演示。"
+    },
+    trim_link_cards: {
+      title: "裁切视频卡片",
+      intro: "裁切前，先看窗口里的纯视频卡片（标题和链接已脱敏）。",
+      rows: [
+        { t: "19:01", who: "甲：", text: "这个视频太离谱了", offKept: 1, onKept: 1 },
+        { t: "19:02", who: "甲：", text: "[视频卡片] 某搞笑视频（标题已脱敏）", tag: "纯视频卡片", offKept: 1, onKept: 0 },
+        { t: "19:03", who: "乙：", text: "哈哈，这也太离谱了", offKept: 1, onKept: 1 },
+        { t: "19:04", who: "丙：", text: "[视频卡片] 某小程序卡片（标题已脱敏）", tag: "纯视频卡片", offKept: 1, onKept: 0 },
+        { t: "19:05", who: "甲：", text: "笑死", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "关", onBadge: "开",
+      offTop: "关：不去噪，视频卡片留在窗口里",
+      onTop: "开：裁切前先清掉不带文字的纯视频卡片",
+      offFt: "关：2 条视频卡片都留在窗口里，照样占保留条数",
+      onFt: "开：2 条纯视频卡片整条清掉，条数留给真聊天",
+      disabledFt: "被「丢弃视频卡片」接管：纯视频卡片在进窗口前就整条丢了，这个开关当前不生效。",
+      tip: "只演示「裁切视频卡片」这一个开关：不带文字的纯视频卡片整条清掉；带文字的卡片不算。「窗口实验」里的「丢弃视频卡片」开着时由它先接管，不归这个开关管。"
+    },
+    trim_forward_messages: {
+      title: "裁切转发消息",
+      intro: "裁切前，先看窗口里的转发消息（转发里的昵称和内容已脱敏）。",
+      rows: [
+        { t: "17:19", who: "甲：", text: "你可以加群问", offKept: 1, onKept: 1 },
+        { t: "17:21", who: "甲：", text: "[转发的聊天记录] 内存超频到 5600，打游戏老重启…", tag: "转发消息", offKept: 1, onKept: 0 },
+        { t: "17:21", who: "乙：", text: "打游戏动不动重启", offKept: 1, onKept: 1 },
+        { t: "17:22", who: "丙：", text: "[转发的聊天记录] 群友的配置讨论", tag: "转发消息", offKept: 1, onKept: 0 },
+        { t: "17:23", who: "甲：", text: "我问到原因了", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "关", onBadge: "开",
+      offTop: "关：转发消息留在窗口里",
+      onTop: "开：裁切前先清掉转发的聊天记录",
+      offFt: "关：2 条转发都留在窗口里",
+      onFt: "开：2 条转发消息整条清掉",
+      tip: "只演示「裁切转发消息」这一个开关：转发消息整条清掉，里面的内容跟着走。"
+    },
+    trim_image_messages: {
+      title: "裁切图片消息",
+      intro: "裁切前，纯图片消息只留最近 3 组。同一个人连着发的纯图算一组。",
+      rows: [
+        { t: "18:48", who: "甲：", text: "[图片A]", tag: "第1组", offKept: 1, onKept: 0 },
+        { t: "18:48", who: "甲：", text: "[图片B]", tag: "第1组", offKept: 1, onKept: 0 },
+        { t: "18:53", who: "乙：", text: "但不是说性能测试新模型有优势吗", offKept: 1, onKept: 1 },
+        { t: "18:54", who: "丙：", text: "[图片C]", tag: "第2组", offKept: 1, onKept: 1 },
+        { t: "18:54", who: "乙：", text: "但是新模型要订阅罢", offKept: 1, onKept: 1 },
+        { t: "18:55", who: "丁：", text: "[图片D]", tag: "第3组", offKept: 1, onKept: 1 },
+        { t: "19:01", who: "甲：", text: "还算划算", offKept: 1, onKept: 1 },
+        { t: "19:04", who: "丁：", text: "[图片E]", tag: "第4组", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "关", onBadge: "开",
+      offTop: "关：不去噪，纯图片都留在窗口里",
+      onTop: "开：同一个人连着发的纯图只留最近 3 组",
+      offFt: "关：4 组纯图全留着",
+      onFt: "开：最早的 2 张（1 组）清掉，留下最近 3 组",
+      tip: "只演示「裁切图片消息」这一个开关：同一个人连着发的纯图片算一组，只留最近几组；带文字的图片不算。示例按「裁切保留图片组数」默认 3 组演示。"
+    },
+    trim_sticker_messages: {
+      title: "裁切表情图片",
+      intro: "裁切前，先看窗口里的纯表情包和重复的同一张纯图。",
+      rows: [
+        { t: "19:11", who: "乙：", text: "好像按订阅价算，2 块多 1 亿？", offKept: 1, onKept: 1 },
+        { t: "19:14", who: "甲：", text: "[表情包 · 动图]", tag: "纯表情包", offKept: 1, onKept: 0 },
+        { t: "19:15", who: "丁：", text: "差不多这两天用完", offKept: 1, onKept: 1 },
+        { t: "19:15", who: "乙：", text: "[图片A]", tag: "第1张 · 留下", tone: "ok", offKept: 1, onKept: 1 },
+        { t: "19:15", who: "甲：", text: "[图片A]", tag: "同一张 · 重复", offKept: 1, onKept: 0 },
+        { t: "19:24", who: "丁：", text: "[表情包 · 动图]", tag: "纯表情包", offKept: 1, onKept: 0 },
+        { t: "19:24", who: "甲：", text: "差不多吧", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "关", onBadge: "开",
+      offTop: "关：表情包和重复的图片都留在窗口里",
+      onTop: "开：纯表情包清掉；同一张纯图重复只留第一张",
+      offFt: "关：所有纯表情包和重复的图片都留着",
+      onFt: "开：3 条纯表情 / 重复图清掉；第一张「图片A」留着",
+      tip: "只演示「裁切表情图片」这一个开关：纯表情包整条清掉；同一张纯图重复出现时只留第一张，后面的也清掉。"
+    },
+    trim_optimizations: {
+      title: "裁切优化",
+      intro: "裁切后，开头可能还挂着「未进入上下文」的行、队首残图和注记；优化会顺手整理，条数少了还会补回安全聊天。",
+      rows: [
+        { t: "裁后开头", who: "", text: "未进入上下文 · 甲 贴了个表情（入站通知）", tag: "跳过项", tone: "muted", offKept: 1, onKept: 0 },
+        { t: "裁后开头", who: "甲：", text: "[图片] 落在队首的一张纯图", tag: "队首残图", tone: "muted", offKept: 1, onKept: 0 },
+        { t: "裁后开头", who: "{bot}：", text: "决策注记 · 建议不回（只是一张图，没有文字话头）", tag: "队首注记", tone: "muted", offKept: 1, onKept: 0 },
+        { t: "18:47", who: "甲：", text: "但没闲时", tag: "安全补回 · 开才回来", tone: "ok", offKept: 0, onKept: 1 },
+        { t: "18:47", who: "甲：", text: "你余额少点", tag: "安全补回 · 开才回来", tone: "ok", offKept: 0, onKept: 1 },
+        { t: "19:24", who: "丁：", text: "差不多这两天用完", tag: "正常保留", tone: "ok", offKept: 1, onKept: 1 }
+      ],
+      offBadge: "关", onBadge: "开",
+      offTop: "关：裁完原样留着，开头挂着跳过项和队首残图 / 注记，也不补位",
+      onTop: "开：顺手清掉开头残留；条数不够时从裁掉的尾部补回安全聊天",
+      offFt: "关：跳过项和队首残图 / 注记都还在，也没有补回聊天",
+      onFt: "开：开头干净了，还补回了 2 条安全聊天；正常保留的消息不动",
+      tip: "只演示「裁切优化」这一个开关：管裁切后的队首清理、条数安全补位，以及开头「未进入上下文」的行。图片、表情、旧注记各自的上游去噪开关照旧。"
+    }
+  };
+  function cndRowsHtml(def){
+    return (def.rows || []).map(function(r){
+      return "<div class='cnd-r' data-k0='" + (r.offKept ? "1" : "0") + "' data-k1='" + (r.onKept ? "1" : "0") + "'>" +
+        "<i>" + esc(r.t || "") + "</i>" +
+        (r.who ? "<b>" + cndEsc(r.who) + "</b>" : "") +
+        "<span>" + cndEsc(r.text || "") + "</span>" +
+        (r.tag ? "<em class='cnd-tag" + (r.tone ? " cnd-tag-" + r.tone : "") + "'>" + cndEsc(r.tag) + "</em>" : "") +
+      "</div>";
+    }).join("");
+  }
+  function cndDemoHtml(key){
+    var def = CND_DEMOS[key];
+    if(!def) return "";
+    return (
+      "<div class='dlg cnd-demo-dlg' role='dialog' aria-modal='true' aria-label='" + esc(def.title) + "示例'>" +
+        "<h3>" + esc(def.title) + " · 示例</h3>" +
+        "<p class='cnd-sub'>" + cndEsc(def.intro) + "</p>" +
+        "<div class='cnd-stage' data-on='0'>" +
+          "<div class='cnd-top'><span class='cnd-badge'>" + esc(def.offBadge || "关") + "</span><span class='cnd-top-txt'>" + cndEsc(def.offTop) + "</span></div>" +
+          "<div class='cnd-rows'>" + cndRowsHtml(def) + "</div>" +
+          "<div class='cnd-ft cnd-ft-off'>" + cndEsc(def.offFt) + "</div>" +
+          "<div class='cnd-ft cnd-ft-on'>" + cndEsc(def.onFt) + "</div>" +
+        "</div>" +
+        "<p class='cnd-tip'>" + cndEsc(def.tip) + "</p>" +
+        "<div class='dlg-btns'><button type='button' data-act='replay'>重播</button>" +
+          "<button type='button' class='pri' data-act='ok'>知道了</button></div>" +
+      "</div>");
+  }
+  function cndDemoOpen(key){
+    var def = CND_DEMOS[key];
+    if(!def) return;
+    var old = document.querySelector(".cnd-demo-mask");
+    if(old && old.parentNode) old.parentNode.removeChild(old);
+    var mask = document.createElement("div");
+    mask.className = "mask cnd-demo-mask";
+    mask.innerHTML = cndDemoHtml(key);
+    document.body.appendChild(mask);
+    var stage = mask.querySelector(".cnd-stage");
+    var badge = mask.querySelector(".cnd-badge");
+    var topTxt = mask.querySelector(".cnd-top-txt");
+    var timer = null, step = 0;
+    function paint(){
+      var on = step % 2 === 1;
+      stage.setAttribute("data-on", on ? "1" : "0");
+      badge.textContent = on ? cndFillBot(def.onBadge || "开") : cndFillBot(def.offBadge || "关");
+      topTxt.textContent = cndFillBot(on ? def.onTop : def.offTop);
+    }
+    function stop(){ if(timer){ clearInterval(timer); timer = null; } }
+    function start(){ stop(); step = 0; paint(); timer = setInterval(function(){ step++; paint(); }, 2600); }
+    start();
+    function close(){
+      stop();
+      document.removeEventListener("keydown", onkey, true);
+      if(mask.parentNode) mask.parentNode.removeChild(mask);
+    }
+    function onkey(e){ if(e.key === "Escape"){ e.preventDefault(); close(); } }
+    document.addEventListener("keydown", onkey, true);
+    mask.addEventListener("click", function(e){
+      if(e.target === mask){ close(); return; }
+      var b = e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      var act = b.getAttribute("data-act");
+      if(act === "replay"){ start(); return; }
+      if(act === "ok"){ close(); }
+    });
+  }
+  document.addEventListener("click", function(e){
+    var b = e.target && e.target.closest ? e.target.closest("[data-cnd-demo]") : null;
+    if(b){ e.preventDefault(); cndDemoOpen(b.getAttribute("data-cnd-demo")); }
+  });
+
+  function cndSwitchInfo(key){
+    if(key === "protect_tool_groups") return { on: true, locked: true, disabled: false };
+    var node = null;
+    try{ node = document.querySelector("#settings input[data-k='" + key + "']"); }catch(err){ node = null; }
+    if(node && typeof node.checked === "boolean") return { on: !!node.checked, locked: false, disabled: !!node.disabled };
+    var v = configCache ? configCache[key] : undefined;
+    var on;
+    if(v === undefined || v === null){
+      var f = schemaCache ? schemaCache[key] : null;
+      on = !!(f && f.default);
+    }else if(typeof v === "string"){
+      on = !(v === "" || v === "0" || v === "false");
+    }else{
+      on = !!v;
+    }
+    return { on: on, locked: false, disabled: false };
+  }
+  function cndNumInfo(key, dflt){
+    var v = null;
+    try{
+      var n = document.querySelector("#settings input[data-k='" + key + "']");
+      if(n && n.value !== "") v = parseInt(n.value, 10);
+    }catch(err){}
+    if(v === null || isNaN(v)){
+      if(configCache && configCache[key] != null) v = parseInt(configCache[key], 10);
+      else if(schemaCache && schemaCache[key] && schemaCache[key].default != null) v = parseInt(schemaCache[key].default, 10);
+    }
+    return (v === null || isNaN(v)) ? dflt : v;
+  }
+
+  // 长示例素材：从最近真实群聊（gm 活跃群与当天多条快照）挑选、脱敏、轻度改写并拼成一屏；不是原始私聊记录。
+  var CND_LONG_ROWS = [
+    { id: "bf_1", t: "18:54", who: "甲：", text: "还算划算", kind: "backfill", rule: "trim_optimizations", backfill: true, tag: "安全补回" },
+    { id: "bf_2", t: "18:54", who: "甲：", text: "跟ds一个倍率", kind: "backfill", rule: "trim_optimizations", backfill: true, tag: "安全补回" },
+    { id: "tool_u", t: "12:00", who: "甲：", text: "有人@{bot}，说在现实里见过同款", kind: "user", tag: "群聊" },
+    { id: "tool_c", t: "12:00", who: "{bot}：", text: "🔧 调用工具「找回引用」", kind: "tool_call", rule: "protect_tool_groups", tag: "工具调用" },
+    { id: "tool_r", t: "12:00", who: "工具：", text: "找不到这条引用（编号已打码），可能已经被清理了", kind: "tool_result", rule: "protect_tool_groups", tag: "工具结果" },
+    { id: "tool_reply", t: "12:01", who: "{bot}：", text: "居然真有一模一样的，在哪儿见到的？", kind: "reply", rule: "protect_tool_groups", tag: "实际回复 · 保留" },
+    { id: "note_u1", t: "15:23", who: "甲：", text: "这工具更新一次就要重登一次", kind: "user", tag: "群聊" },
+    { id: "note_1", t: "15:24", who: "{bot}：", text: "决策注记 · 建议回复（吐槽更新后要重登）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "reply_1", t: "15:24", who: "{bot}：", text: "这也太不省心了，连登录状态都存不住吗。", kind: "reply", tag: "实际回复 · 一直保留" },
+    { id: "user_1526", t: "15:26", who: "乙：", text: "这工具现在用量涨得也太快了吧，开个机器人一天能消耗大几百", kind: "user", tag: "群聊" },
+    { id: "note_2", t: "15:59", who: "{bot}：", text: "决策注记 · 建议不回（群里在连发图片表情，没文字话头）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "user_1601", t: "16:01", who: "丙：", text: "新模型看着还行", kind: "user", tag: "群聊" },
+    { id: "note_3", t: "16:01", who: "{bot}：", text: "决策注记 · 建议回复（新模型讨论，话题明确可接）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "reply_3", t: "16:03", who: "{bot}：", text: "确实，比上一代强太多了，细节规整了不少。", kind: "reply", tag: "实际回复 · 一直保留" },
+    { id: "note_4", t: "16:10", who: "{bot}：", text: "决策注记 · 建议不回（只有一张图，没有文字话头）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "fw_u1", t: "17:19", who: "甲：", text: "你可以加群问", kind: "user", tag: "群聊" },
+    { id: "fw_1", t: "17:21", who: "甲：", text: "[转发的聊天记录] 内存超频到 5600，打游戏老重启…", kind: "forward", rule: "trim_forward_messages", tag: "转发消息" },
+    { id: "fw_u2", t: "17:21", who: "乙：", text: "打游戏动不动重启", kind: "user", tag: "群聊" },
+    { id: "fw_2", t: "17:22", who: "丙：", text: "[转发的聊天记录] 群友的配置讨论", kind: "forward", rule: "trim_forward_messages", tag: "转发消息" },
+    { id: "skip_top", t: "18:46", who: "", text: "未进入上下文 · 甲 贴了个表情（入站通知）", kind: "skip", rule: "trim_optimizations", tag: "跳过项" },
+    { id: "turn_1", t: "18:47", who: "甲：", text: "新模型国际版上了，免费", kind: "user", rule: "protect_turn_messages", turn: true, turnCut: true, tag: "同一轮 · 前 2 条" },
+    { id: "turn_2", t: "18:47", who: "甲：", text: "国内 0.1 倍率，比 DS 便宜 0.01", kind: "user", rule: "protect_turn_messages", turn: true, turnCut: true, tag: "同一轮 · 前 2 条" },
+    { id: "turn_3", t: "18:47", who: "甲：", text: "但没闲时", kind: "user", rule: "protect_turn_messages", turn: true, turnCut: false, tag: "同一轮 · 第 3 条" },
+    { id: "img_u1", t: "18:47", who: "甲：", text: "你余额少点", kind: "user", tag: "群聊" },
+    { id: "img_1", t: "18:48", who: "甲：", text: "[图片A]", kind: "image", rule: "trim_image_messages", tag: "第1组 · 最早" },
+    { id: "img_2", t: "18:48", who: "甲：", text: "[图片B]", kind: "image", rule: "trim_image_messages", tag: "第1组 · 最早" },
+    { id: "img_u2", t: "18:53", who: "乙：", text: "但不是说性能测试新模型有优势吗", kind: "user", tag: "群聊" },
+    { id: "img_3", t: "18:54", who: "丙：", text: "[图片C]", kind: "image", tag: "第2组 · 留下" },
+    { id: "img_u3", t: "18:54", who: "乙：", text: "但是新模型要订阅罢", kind: "user", tag: "群聊" },
+    { id: "note_5", t: "18:54", who: "{bot}：", text: "决策注记 · 建议不回（群友在聊新模型价格，没人点名{bot}）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "img_4", t: "18:55", who: "丁：", text: "[图片D]", kind: "image", tag: "第3组 · 留下" },
+    { id: "note_6", t: "18:58", who: "{bot}：", text: "决策注记 · 建议不回（在聊订阅价格，没有可接的话头）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "vid_1", t: "19:02", who: "丁：", text: "[视频卡片] 某小程序卡片（标题已脱敏）", kind: "video", rule: "trim_link_cards", tag: "纯视频卡片" },
+    { id: "img_5", t: "19:04", who: "丁：", text: "[图片E]", kind: "image", tag: "第4组 · 留下" },
+    { id: "stk_u1", t: "19:11", who: "乙：", text: "好像按订阅价算，2 块多 1 亿？", kind: "user", tag: "群聊" },
+    { id: "note_7", t: "19:11", who: "{bot}：", text: "决策注记 · 建议不回（群友在聊模型价格，没点名{bot}）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "stk_1", t: "19:14", who: "甲：", text: "[表情包 · 动图]", kind: "sticker", rule: "trim_sticker_messages", tag: "纯表情包" },
+    { id: "stk_u2", t: "19:15", who: "丁：", text: "差不多这两天用完", kind: "user", tag: "群聊" },
+    { id: "dup_1", t: "19:15", who: "乙：", text: "[图片A]", kind: "image_keep", tag: "同一张 · 第 1 张留下" },
+    { id: "dup_2", t: "19:15", who: "甲：", text: "[图片A]", kind: "dup", rule: "trim_sticker_messages", tag: "同一张 · 重复" },
+    { id: "note_8", t: "19:19", who: "{bot}：", text: "决策注记 · 建议不回（只是图片，没有可接的文字话头）", kind: "note", rule: "keep_assistant_enabled", note: true },
+    { id: "stk_2", t: "19:24", who: "丁：", text: "[表情包 · 动图]", kind: "sticker", rule: "trim_sticker_messages", tag: "纯表情包" },
+    { id: "stk_u3", t: "19:24", who: "甲：", text: "好吧", kind: "user", tag: "群聊" },
+    { id: "note_9", t: "19:25", who: "{bot}：", text: "决策注记 · 建议不回（图片刷屏，没有文字话头）", kind: "note", rule: "keep_assistant_enabled", note: true }
+  ];
+  var CND_LONG_PHASES = [
+    { badge: "裁切前", text: "完整群聊一屏：工具、回复、转发、卡片、图片、表情、注记、跳过项都在" },
+    { badge: "先保护", text: "工具组和同一人连发的这一轮先圈住：切点不拆开它们" },
+    { badge: "去噪", text: "按当前开着的去噪 / 注记开关：该清的清，关着的和实际回复都留下" },
+    { badge: "整理完成", text: "裁切优化收尾：开头没用的残留和跳过项收掉，条数不够从裁掉的尾部补回安全聊天" }
+  ];
+  function cndLongSummary(states){
+    var on = [], off = [], dead = [];
+    CND_KEYS.forEach(function(k){
+      var info = states[k] || { on: false, locked: false, disabled: false };
+      if(info.disabled && !info.locked) dead.push(CND_TITLES[k]);
+      else if(info.on) on.push(CND_TITLES[k]);
+      else off.push(CND_TITLES[k]);
+    });
+    var s = "当前开着 " + on.length + " / " + CND_KEYS.length + " 个开关";
+    s += on.length ? ("：" + on.join("、")) : "（全部关闭）";
+    if(off.length) s += "；关着：" + off.join("、");
+    if(dead.length) s += "；" + dead.join("、") + " 被其它设置接管，当前不生效";
+    return s + "。只读演示，不改设置。";
+  }
+  function cndLongRowHtml(r){
+    return "<div class='cnd-lr' data-lid='" + esc(r.id) + "' data-kind='" + esc(r.kind || "") + "' data-state='pending'>" +
+      "<i>" + esc(r.t || "") + "</i>" +
+      (r.who ? "<b>" + cndEsc(r.who) + "</b>" : "") +
+      "<span class='cnd-ltxt'>" + cndEsc(r.text || "") + "</span>" +
+      (r.tag && !r.note ? "<em class='cnd-ltag" + (r.tone ? " cnd-tag-" + r.tone : "") + "'>" + cndEsc(r.tag) + "</em>" : "") +
+      (r.note ? "<em class='cnd-ltag cnd-lnote-tag'></em>" : "") +
+      "<em class='cnd-lmark'></em></div>";
+  }
+  function cndLongHtml(){
+    var tip = "蓝框 = 保护项先圈住；绿框 = 留下；划掉 = 按当前开关收掉；「补回」= 裁切优化从刚裁掉的尾部补回来的安全聊天。名字、编号、链接和隐私都已脱敏；示例里的机器人名字会显示当前昵称。";
+    return "<div class='dlg cnd-long-dlg' role='dialog' aria-modal='true' aria-label='长示例'>" +
+      "<div class='cnd-long-head'><h3>长示例 · 一整段真实群聊</h3>" +
+        "<button type='button' class='mini cnd-long-close' data-act='close' title='收起长示例'>收起</button></div>" +
+      "<p class='cnd-long-sub'>素材取自最近的真实群聊，已脱敏并把同一天几段相关片段拼成一屏：保护项先圈住，再按当前开关把噪声、旧注记和裁切后的残留一步步收掉。</p>" +
+      "<div class='cnd-long-sum'></div>" +
+      "<div class='cnd-long-stage' data-phase='0'>" +
+        "<div class='cnd-long-top'><span class='cnd-badge'></span><span class='cnd-long-phase-txt'></span><span class='cnd-long-count'></span></div>" +
+        "<div class='cnd-long-rows'>" + CND_LONG_ROWS.map(cndLongRowHtml).join("") + "</div>" +
+      "</div>" +
+      "<p class='cnd-long-tip'>" + esc(tip) + "</p>" +
+      "<div class='dlg-btns'><button type='button' data-act='replay'>重播</button>" +
+        "<button type='button' class='pri' data-act='ok'>知道了</button></div>" +
+    "</div>";
+  }
+  function cndLongOldNoteIds(keepGroups){
+    var notes = CND_LONG_ROWS.filter(function(r){ return !!r.note; });
+    var keepN = Math.max(0, parseInt(keepGroups, 10) || 0);
+    var old = {};
+    notes.slice(0, Math.max(0, notes.length - keepN)).forEach(function(r){ old[r.id] = true; });
+    return old;
+  }
+  function cndLongView(stateMap, phase, keepGroups){
+    var oldNoteIds = cndLongOldNoteIds(keepGroups);
+    var out = { oldNoteIds: oldNoteIds, rows: {}, total: 0, gone: 0, kept: 0 };
+    CND_LONG_ROWS.forEach(function(r){
+      var res = "keep";
+      var info = stateMap[r.rule];
+      if(info){
+        if(r.rule === "trim_link_cards") res = info.disabled ? "dead" : (info.on ? "gone" : "keep");
+        else if(r.rule === "trim_optimizations") res = info.on ? "gone" : "keep";
+        else if(r.rule === "protect_tool_groups") res = "protect";
+        else if(r.rule === "protect_turn_messages") res = info.on ? "protect" : (r.turnCut ? "gone" : "keep");
+        else if(r.rule === "keep_assistant_enabled") res = (!info.on || !oldNoteIds[r.id]) ? "keep" : "gone";
+        else if(r.rule === "trim_forward_messages" || r.rule === "trim_image_messages" || r.rule === "trim_sticker_messages") res = info.on ? "gone" : "keep";
+      }
+      var state = "pending", mark = "";
+      if(r.backfill){
+        if(phase >= 3){
+          var onOpt = !!(stateMap.trim_optimizations && stateMap.trim_optimizations.on);
+          state = onOpt ? "backfill" : "gone";
+          mark = onOpt ? "补回" : "没补回";
+        }else state = "waiting";
+        out.rows[r.id] = { state: state, mark: mark, backfill: true };
+        return;
+      }
+      out.total++;
+      if(r.rule === "protect_tool_groups"){
+        if(phase >= 1){ state = "protect"; mark = "保护中"; }
+      }else if(r.rule === "protect_turn_messages"){
+        if(phase >= 1){
+          if(res === "protect"){ state = "protect"; mark = "整轮保护"; }
+          else if(res === "gone"){ state = "gone"; mark = "被拆掉"; }
+          else { state = "kept"; mark = "留下"; }
+        }
+      }else if(r.rule === "trim_optimizations"){
+        if(phase >= 3){
+          if(res === "gone"){ state = "gone"; mark = "收掉"; }
+          else { state = "kept"; mark = "开关关着 · 保留"; }
+        }
+      }else if(["trim_link_cards", "trim_forward_messages", "trim_image_messages", "trim_sticker_messages", "keep_assistant_enabled"].indexOf(r.rule) >= 0){
+        if(phase >= 2){
+          if(res === "gone"){ state = "gone"; mark = r.note ? "旧注记 · 摘掉" : (r.kind === "image" ? "整条清掉" : "清掉"); }
+          else if(res === "dead"){ state = "gone"; mark = "被丢弃视频卡片接管"; }
+          else { state = "kept"; mark = r.note ? "注记留下" : (r.kind === "video" ? "开关不生效" : "开关关着 · 保留"); }
+        }
+      }
+      if(state === "gone") out.gone++;
+      else if(state !== "pending") out.kept++;
+      out.rows[r.id] = { state: state, mark: mark };
+    });
+    return out;
+  }
+  function cndLongOpen(){
+    var old = document.querySelector(".cnd-long-mask");
+    if(old && old.parentNode) old.parentNode.removeChild(old);
+    var mask = document.createElement("div");
+    mask.className = "mask cnd-long-mask";
+    mask.innerHTML = cndLongHtml();
+    document.body.appendChild(mask);
+    var stage = mask.querySelector(".cnd-long-stage");
+    var badge = mask.querySelector(".cnd-badge");
+    var topTxt = mask.querySelector(".cnd-long-phase-txt");
+    var countEl = mask.querySelector(".cnd-long-count");
+    var sumEl = mask.querySelector(".cnd-long-sum");
+    var rowsEl = mask.querySelector(".cnd-long-rows");
+    var timer = null, phase = 0, states = null;
+    function readStates(){
+      states = {};
+      CND_KEYS.forEach(function(k){ states[k] = cndSwitchInfo(k); });
+    }
+    function paint(){
+      var ph = CND_LONG_PHASES[phase % CND_LONG_PHASES.length];
+      var view = cndLongView(states, phase, cndNumInfo("keep_assistant_groups", 2));
+      stage.setAttribute("data-phase", String(phase));
+      badge.textContent = ph.badge;
+      var turnOff = phase === 1 && states.protect_turn_messages && !states.protect_turn_messages.on;
+      topTxt.textContent = turnOff ? "同轮保护关着：切点落在这一轮中间，前 2 条被拆掉" : ph.text;
+      CND_LONG_ROWS.forEach(function(r){
+        var el = rowsEl.querySelector("[data-lid='" + r.id + "']");
+        var vr = view.rows[r.id];
+        if(!el || !vr) return;
+        if(r.note){
+          var nt = el.querySelector(".cnd-lnote-tag");
+          if(nt){
+            var oldNote = !!view.oldNoteIds[r.id];
+            nt.textContent = oldNote ? "旧注记" : "最近注记";
+            nt.className = "cnd-ltag cnd-lnote-tag " + (oldNote ? "cnd-tag-bad" : "cnd-tag-ok");
+          }
+        }
+        el.setAttribute("data-state", vr.state);
+        var mk = el.querySelector(".cnd-lmark");
+        if(mk) mk.textContent = vr.mark || "";
+      });
+      countEl.textContent = phase >= 3 ? ("裁后留下 " + (view.total - view.gone) + " 条 · 清掉 " + view.gone + " 条") : ("共 " + view.total + " 条消息");
+      sumEl.textContent = cndLongSummary(states);
+    }
+    function stop(){ if(timer){ clearInterval(timer); timer = null; } }
+    function start(){
+      stop(); phase = 0; readStates(); paint();
+      timer = setInterval(function(){
+        phase++;
+        if(phase > 3){ phase = 0; readStates(); }
+        paint();
+      }, 3400);
+    }
+    start();
+    function close(){
+      stop();
+      document.removeEventListener("keydown", onkey, true);
+      if(mask.parentNode) mask.parentNode.removeChild(mask);
+    }
+    function onkey(e){ if(e.key === "Escape"){ e.preventDefault(); close(); } }
+    document.addEventListener("keydown", onkey, true);
+    mask.addEventListener("click", function(e){
+      if(e.target === mask){ close(); return; }
+      var b = e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      var act = b.getAttribute("data-act");
+      if(act === "replay"){ start(); return; }
+      if(act === "ok" || act === "close"){ close(); }
+    });
+  }
+  function cndLongBtnHtml(){
+    return "<button type='button' class='mini cnd-long-btn' data-cnd-total='1' title='一整段真实群聊的长动画示例，跟着当前开关状态变'>长示例</button>";
+  }
+  document.addEventListener("click", function(e){
+    var b = e.target && e.target.closest ? e.target.closest("[data-cnd-total]") : null;
+    if(!b) return;
+    e.preventDefault();
+    cndLongOpen();
+  });
 
   paintFromCache();
   loadCompatBar();

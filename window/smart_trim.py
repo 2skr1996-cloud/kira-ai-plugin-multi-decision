@@ -139,39 +139,29 @@ def build_trim_prompt(*, kind: str, keep: int) -> str:
     task = f"""## 智能裁切
 如果本轮结束后裁切，程序会保留最近约 {keep} 条原话。
 只判断能否裁掉更早的内容，不写摘要，不挑消息。
-
 - 还得靠更早的结论、纠正、约定或引用才能接着聊，或拿不准：填 false。
 - 只看保留的原话就能接着聊，或旧话题已结束且不再依赖旧内容：填 true。
-
 要回复也可以不裁，不回复也可以裁。
 最终结果里必须有 trim，值只用 true 或 false，不加引号。"""
     if kind == "decision":
         return task + '''
-
 把 trim 与 reply、reason 放进同一个 JSON 对象。
 reason 只解释为什么回复或不回复。
-
 以下只示范格式，reply 和 trim 各自判断，最终只输出一个对象。
-
 可裁示例：
 {"reply": true, "reason": "有人提出了新问题", "trim": true}
-
 暂不裁示例：
 {"reply": false, "reason": "对方还在补充条件", "trim": false}'''
     return task + '''
-
 先按原格式完成回复，在最后一个 </msg> 后另起两行：
 第一行只写 ---TRIM---
 第二行只写裁切结果。
-
 不要放进聊天气泡或工具调用，不加代码框，不在结果后补文字。
 以下只示范格式，不照抄正文。
-
 可裁示例：
 <msg><text>好，明天见。</text></msg>
 ---TRIM---
 {"trim":true}
-
 暂不裁示例：
 <msg><text>还是按你之前说的那套配置吗？</text></msg>
 ---TRIM---

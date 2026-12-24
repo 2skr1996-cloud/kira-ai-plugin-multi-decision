@@ -19,6 +19,7 @@ import math
 import os
 import json
 import mimetypes
+import threading
 import re
 import time
 from pathlib import Path
@@ -99,7 +100,9 @@ from .state.billing_periods import BillingPeriods, probe_event
 from .state.reply_prompt import ReplyPrompt
 from .state.subagent_tools import preset_display_rows, use_search_preset_title
 from .state.subagent_final import FinalPresets, install_final_guard
+from .state.spawn_early_finish import install_spawn_early_guard
 from .state.prompt_layout import PromptLayouts
+from .state.tool_definitions import ToolDefinitions
 from .state.reminder_sources import ReminderSources
 from .state.sticker_delivery import capture_sends
 from .state.prompt_modules import PromptModuleRegistry
@@ -142,6 +145,7 @@ from .window.manager import (
     trim_owner_of,
     prune_other_media,
     clear_other_media,
+    clear_other_media_session,
     _owners_remember,
 )
 from .window.split import regroup_images, expand_packed_messages
@@ -153,6 +157,119 @@ PLUGIN_ID = "kira-ai-plugin-multi-decision"
 #: 删会话（purge_session）会拿它拼目录名再 rmtree，所以入口必须挡掉 ".." 与路径分隔符，
 #: 否则一个构造过的 sid 就能删到插件数据目录外面去（审查报告的高危项）。
 _SID_RE = re.compile(r"^[A-Za-z0-9_\-:.]{1,80}$")
+
+# G7（v20）：最近一次试跑结果独立落盘（不写 prompt_layouts.json，不污染提示词布局）。
+_PROMPT_TEST_LAST_FILE = "prompt_test_last.json"
+_PROMPT_TEST_LAST_LIMIT = 100
+_PROMPT_TEST_LAST_MAX_BYTES = 512 * 1024
+_PROMPT_TEST_LAST_LOCK = threading.Lock()
+
+
+def _prompt_test_scope_sid(sid):
+    return str(sid or "").strip() or "global"
+
+
+def _prompt_test_scope_key(kind, sid):
+    k = str(kind or "decision").strip().lower() or "decision"
+    return "%s|%s" % (k, _prompt_test_scope_sid(sid))
+
+
+def _prompt_test_clip(value, depth: int = 0):
+    if depth > 6:
+        return str(value)[:200]
+    if isinstance(value, str):
+        return value if len(value) <= 8000 else value[:8000] + "…"
+    if isinstance(value, dict):
+        return {str(k): _prompt_test_clip(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_prompt_test_clip(v, depth + 1) for v in list(value)[:200]]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:8000]
+
+
+def _prompt_test_last_path(data_dir):
+    return Path(str(data_dir)) / _PROMPT_TEST_LAST_FILE
+
+
+def _prompt_test_last_load(data_dir) -> dict:
+    """Read prompt_test_last.json; missing/corrupt file behaves as empty."""
+    try:
+        raw = json.loads(_prompt_test_last_path(data_dir).read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": 1, "items": {}}
+    items = raw.get("items") if isinstance(raw, dict) else None
+    if not isinstance(items, dict):
+        return {"version": 1, "items": {}}
+    return {"version": 1, "items": items}
+
+
+def _prompt_test_last_write(data_dir, doc: dict) -> None:
+    path = _prompt_test_last_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(doc, fh, ensure_ascii=False, separators=(",", ":"), default=str)
+    os.replace(tmp, path)
+
+
+def _prompt_test_last_save(data_dir, kind, sid, result) -> None:
+    data_dir = str(data_dir or "")
+    if not data_dir:
+        return
+    key = _prompt_test_scope_key(kind, sid)
+    kind_key = str(kind or "decision").strip().lower() or "decision"
+    with _PROMPT_TEST_LAST_LOCK:
+        doc = _prompt_test_last_load(data_dir)
+        items = doc["items"]
+        items[key] = {
+            "kind": kind_key,
+            "sid": _prompt_test_scope_sid(sid),
+            "key": key,
+            "saved_at": time.time(),
+            "result": _prompt_test_clip(result if isinstance(result, dict) else {"value": result}),
+        }
+        if len(items) > _PROMPT_TEST_LAST_LIMIT:
+            keep = sorted(items.items(), key=lambda kv: float((kv[1] or {}).get("saved_at") or 0.0),
+                          reverse=True)[:_PROMPT_TEST_LAST_LIMIT]
+            doc["items"] = items = dict(keep)
+        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), default=str)
+        while len(payload.encode("utf-8")) > _PROMPT_TEST_LAST_MAX_BYTES and len(items) > 1:
+            oldest = min(items, key=lambda k: float((items[k] or {}).get("saved_at") or 0.0))
+            items.pop(oldest, None)
+            payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), default=str)
+        _prompt_test_last_write(data_dir, doc)
+
+
+def _prompt_test_last_clear(data_dir, kind, sid) -> bool:
+    data_dir = str(data_dir or "")
+    if not data_dir:
+        return False
+    key = _prompt_test_scope_key(kind, sid)
+    with _PROMPT_TEST_LAST_LOCK:
+        doc = _prompt_test_last_load(data_dir)
+        if key not in doc["items"]:
+            return False
+        doc["items"].pop(key, None)
+        _prompt_test_last_write(data_dir, doc)
+        return True
+
+
+def _prompt_test_last_entry(data_dir, kind, sid):
+    data_dir = str(data_dir or "")
+    if not data_dir:
+        return None
+    key = _prompt_test_scope_key(kind, sid)
+    with _PROMPT_TEST_LAST_LOCK:
+        entry = _prompt_test_last_load(data_dir)["items"].get(key)
+    if not isinstance(entry, dict):
+        return None
+    return entry
+
+
+def _prompt_test_last_get(data_dir, kind, sid):
+    entry = _prompt_test_last_entry(data_dir, kind, sid)
+    return entry.get("result") if entry else None
 
 
 
@@ -538,6 +655,7 @@ PER_SESSION_KEYS = (
     # （少「决策失败时」——回复没有「跳过决策」这回事）。
     *_MODEL_FIELDS["reply"],
     "reply_see_images",
+    "merge_burst_images",
     # 用户 m07859：重试 / 重试间隔 / 单次超时只留基础设置那一份，决策链和回复链都读它；
     # 放进白名单后也按群走。
     "retry_max",
@@ -619,6 +737,8 @@ PER_SESSION_KEYS = (
     "silent_skip_file_video_count",
     # 用户 m04896 第 5 条：丢弃文件视频。
     "file_skip_context",
+    # 用户本轮：丢弃视频卡片（不带文字的视频卡片链接不进上下文，默认关）。
+    "link_card_skip_context",
     "rest_mode_enabled",
     "rest_start",
     "rest_end",
@@ -648,6 +768,8 @@ PER_SESSION_KEYS = (
     "history_images",
     "image_dedup",
     "burst_images",
+    # 用户本轮：连发图片直接显示几张也按会话独立，跟开关一起走。
+    "burst_images_keep",
     # v4.45（用户 m22611）：历史里的动图怎么发（九帧 / 原图 / 只读首帧），三个都关＝跳过。
     "history_gif_grid",
     "history_gif_original",
@@ -660,10 +782,22 @@ PER_SESSION_KEYS = (
     "gif_frames",
     "window_trim_threshold",
     "protect_tool_groups",
+    "protect_turn_messages",
     # v4.92（用户 m13535）：工具往返默认不进实时窗，窗口那边照这个开关整段摘。
     "window_drop_tools",
     "smart_trim_enabled",
     "smart_trim_buffer",
+    # 2026-12-18（用户）：裁切后保留多少组 assistant 信息（默认开启、2 组）。
+    "keep_assistant_enabled",
+    "keep_assistant_groups",
+    # 用户本轮：裁切时一并清掉纯视频卡片 / 转发消息 / 超出最近 N 组的纯图片消息。
+    "trim_link_cards",
+    "trim_forward_messages",
+    "trim_image_messages",
+    "trim_image_keep_groups",
+    "trim_sticker_messages",
+    # v36（用户 m39593）：裁切细节优化总开关（队首清理/安全补位/顶部跳过项），默认开。
+    "trim_optimizations",
     # v3.60（用户 m18059 第 4 条）：缓存保留线也按会话独立——大群刷得快、小群
     # 一周没人说话，用一套全局上限总有一头不对。这里只放「每会话」的口径，
     # 全局值仍是默认值；清理时按各自有效的这份裁。
@@ -703,6 +837,10 @@ PER_SESSION_KEYS = (
 # 整数项的取值范围，覆盖值也要守规矩（前端提交什么都有可能）。
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+#: 可以只清当前会话数据的缓存类型（用户本轮 G3）。派生缓存、固定缓存、用量账本
+#: 这类只按全局值算的项不在其中：会话视图里它们直接隐藏，也不接受按会话清理。
+_CACHE_SESSION_CLEARABLE = ("media", "media_other", "requests", "forward_cache", "logs")
+
 _BOUNDS = {
     **{f"{p}_rotation_count": (1, 999) for p in _MODEL_FIELDS},
     "trigger_threshold": (1, None),
@@ -734,6 +872,8 @@ _BOUNDS = {
     "jitter_seconds": (0, None),
     "jitter_max_rounds": (1, 20),
     "burst_merge_seconds": (0, None),
+    # 用户本轮：连发图片直接显示几张（1~20）。
+    "burst_images_keep": (1, 20),
     "short_msg_chars": (0, None),
     "silent_trigger_minutes": (1, 1440),
     "rest_silent_minutes": (1, 1440),
@@ -775,6 +915,9 @@ _BOUNDS = {
     # v3.52（用户 m08226 第 7 条）：裁切缓冲，0 = 关掉强制裁切
     "window_buffer": (0, None),
     "smart_trim_buffer": (0, None),
+    "keep_assistant_groups": (1, 50),
+    # 用户本轮：裁切图片消息时最多保留最近几组纯图片（0 = 全部裁切，默认 3）。
+    "trim_image_keep_groups": (0, 50),
     "media_cache_limit": (1, 100000),
     # v3.66（用户 m19536 第 4 条）：私聊那一套默认值，范围跟群聊一致；0 = 不限的项保留 0
     "media_cache_limit_dm": (0, 100000),
@@ -1076,6 +1219,34 @@ def _as_float(value, default: float) -> float:
     return num if math.isfinite(num) else default
 
 
+def _kind_usage_breakdown(stat: dict) -> dict:
+    """按真实模块（决策 / 回复）拆这一行的调用次数与缓存命中量。
+
+    用户图 3：价目表和 API 统计里要能看出「决策模型调了几次、缓存命中多少」，
+    不能只给一个把各模块混在一起的 calls / cached。子 agent 的用量有自己的行，
+    这里跳过。老账本没有 usage 明细时 has_kind_usage=False，前端回落到老字段。
+    """
+    out = {
+        "decision_calls": 0, "reply_calls": 0,
+        "decision_input": 0, "decision_cached": 0,
+        "reply_input": 0, "reply_cached": 0,
+        "has_kind_usage": False,
+    }
+    usage = (stat or {}).get("usage")
+    if isinstance(usage, list):
+        for ev in usage:
+            if not isinstance(ev, dict) or ev.get("subagent"):
+                continue
+            k = str(ev.get("kind") or "")
+            if k not in ("decision", "reply"):
+                continue
+            out["has_kind_usage"] = True
+            out[f"{k}_calls"] += 1
+            out[f"{k}_input"] += _as_int(ev.get("input"), 0)
+            out[f"{k}_cached"] += _as_int(ev.get("cached"), 0)
+    return out
+
+
 def _snapshot_id(ts) -> str:
     """一份快照的稳定编号（v4.71，用户 m01516 第 3 条）。
 
@@ -1102,10 +1273,12 @@ def _record_has_mid(data, mid: str) -> bool:
     拿整份文本搜会被它骗到，跳过去却找不到那条。
     """
     needle = "[message_id: %s]" % mid
-    for key in ("messages", "incoming_messages"):
+    for key in ("messages", "incoming_messages", "skipped"):
         for item in data.get(key) or []:
             if not isinstance(item, dict):
                 continue
+            if key == "skipped" and str(item.get("mid") or item.get("message_id") or "").strip() == mid:
+                return True
             # 用户 m18902：content 有时是分片列表（[{"type": "text", "text": …}]），
             # 以前只认字符串，这类消息永远查不到，点引用块跳不过去。
             txt = content_text(item.get("content"))
@@ -1115,13 +1288,45 @@ def _record_has_mid(data, mid: str) -> bool:
                 return True
     return False
 def _quote_owner_rows(rec):
-    """记录里所有可能承载原文的行：messages 与本轮 incoming_messages 都算。"""
+    """记录里所有可能承载原文的行：messages、incoming_messages 与 skipped 都算。"""
     rows = []
     for key in ("messages", "incoming_messages"):
         val = rec.get(key) or []
         if isinstance(val, list):
             rows.extend(val)
+    skipped = rec.get("skipped")
+    if isinstance(skipped, list):
+        for item in skipped:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            mid = str(row.get("message_id") or row.get("mid") or "").strip()
+            if mid:
+                row["message_id"] = mid
+            if "content" not in row and "text" in row:
+                row["content"] = row.get("text")
+            row["_skipped_row"] = True
+            rows.append(row)
     return rows
+
+
+def _split_window_display_rows(display_rows, msg_count, pend_count):
+    """把 live 显示投影切回 messages / pending。
+
+    live_rows 在 trace 命中 tool_media 附件时会多返回附件行（带 _live_extra=True），
+    它们只插在窗口段里，所以待发仍是最末尾 pend_count 行、窗口段是其余全部；
+    不能要求长度必须正好等于输入（那样会把整份投影扔掉：编号全丢、附件也丢）。
+    返回 None 表示长度对不上（调用方保持原样）。
+    """
+    rows = display_rows if isinstance(display_rows, list) else None
+    if rows is None or len(rows) < msg_count + pend_count:
+        return None
+    if pend_count:
+        msgs, pend = rows[:len(rows) - pend_count], rows[len(rows) - pend_count:]
+        if any(isinstance(r, dict) and r.get("_live_extra") for r in pend):
+            return None  # 附件行落进待发段：不猜，退回不切
+        return msgs, pend
+    return rows, []
 
 
 def _quote_display_rows(rec):
@@ -1140,6 +1345,9 @@ def _quote_display_row(rec, mid, body_of):
     best_len = -1
     for row in _quote_display_rows(rec):
         if not isinstance(row, dict):
+            continue
+        # 连发合并行是多条消息的展示投影，不能当成某一条原消息的正文/图。
+        if isinstance(row.get("burst_members"), list) and len(row["burst_members"]) > 1:
             continue
         if display_message_id(row, text_of_content=content_text) != mid:
             continue
@@ -1739,6 +1947,9 @@ class MultiDecisionPlugin(BasePlugin):
         # ui_schema.json 里 jitter_enabled / jitter_seconds 的默认值要和这里一致。
         self.jitter_enabled = _as_bool(cfg.get("jitter_enabled"), False)
         self.jitter_seconds = max(0, _as_int(cfg.get("jitter_seconds"), 7))
+        # 用户 m31323：私聊默认开启消息防抖，默认等 10 秒；群聊仍按上面的全局默认。
+        self.jitter_enabled_dm = _as_bool(cfg.get("jitter_enabled_dm"), True)
+        self.jitter_seconds_dm = max(0, _as_int(cfg.get("jitter_seconds_dm"), 10))
         # 用户 m05691 第 3 条：抖动最多叠几跳（默认 3 次 = 7+7+7），到顶就不再往后拖。
         self.jitter_max_rounds = max(1, _as_int(cfg.get("jitter_max_rounds"), 3))
         # 用户 m13212 后：必回（@ / 叫名字）默认跳过抖动——都被点名了还干等几秒，
@@ -1752,6 +1963,7 @@ class MultiDecisionPlugin(BasePlugin):
         for key, default in _MODEL_DEFAULTS.items():
             setattr(self, key, _coerce(key, cfg.get(key), default))
         self.reply_see_images = _as_bool(cfg.get("reply_see_images"), True)
+        self.merge_burst_images = _as_bool(cfg.get("merge_burst_images"), True)
         # 用户 m09851：JEV 那个单独的「回退带图」开关撤了——「不确定 → 交给决策模型」
         # 那一次转交要不要带图，统一看 decision_see_images（设置页「窗口设置 · 图片」）。
         # v3.44（用户本轮第 2 条）：连发合并同样加开关，默认关——关着时同一人连发
@@ -1807,6 +2019,8 @@ class MultiDecisionPlugin(BasePlugin):
             1, _as_int(cfg.get("silent_skip_at_other_count"), 3))
         # 用户 m04896 第 5 条：丢弃文件视频，默认开。
         self.file_skip_context = _as_bool(cfg.get("file_skip_context"), True)
+        # 用户本轮：丢弃视频卡片（不带文字的视频卡片链接不进上下文），默认关。
+        self.link_card_skip_context = _as_bool(cfg.get("link_card_skip_context"), False)
 
         # v3.52（用户 m08226 第 5 条）：配额玩法收敛成「每小时 / 每天」两个开关，
         # 两个都能单独封顶（互斥是设置页的事，后端两个都认）。旧的 quota_enabled /
@@ -1822,6 +2036,10 @@ class MultiDecisionPlugin(BasePlugin):
         # 就在跟一个人说话，判「要不要开口」纯属多花一次调用；这里默认 false，
         # 想让某个私聊单独开，在设置页选中那个会话把开关拨开即可（写的是覆盖）。
         self.advanced_enabled_dm = _as_bool(cfg.get("advanced_enabled_dm"), False)
+        # 用户 m19146（2026-12-18）：私聊「回复模式」合成三选一（必回 / 决策 / JEV）；
+        # 必回是私聊默认，所以 JEV 决策也必须有私聊自己的默认关闭——全局开了 JEV
+        # 也不会让私聊默认偏离必回；某个私聊要用就在设置页单独选中它写覆盖。
+        self.jev_enabled_dm = _as_bool(cfg.get("jev_enabled_dm"), False)
 
         # 用户 m06706：JEV 决策（接入的专用 decision 类模型，如 Jev）自己一整套配置。
         # 跟 advanced_enabled 互斥，但两套配置各存各的——切换开关不清空对方的值，
@@ -1907,6 +2125,10 @@ class MultiDecisionPlugin(BasePlugin):
         self.history_images = max(0, _as_int(cfg.get("history_images"), 128))
         self.image_dedup = _as_bool(cfg.get("image_dedup"), True)
         self.burst_images = _as_bool(cfg.get("burst_images"), True)
+        # 用户本轮：连发图片直接显示几张（1~20），其余用 view_images 工具看。
+        self.burst_images_keep = _bounded_int(
+            "burst_images_keep", cfg.get("burst_images_keep"), 3
+        )
         # v4.45（用户 m22611）：历史里的动图怎么发给模型，三档互斥——
         # 九帧拼图（默认）/ 原图发送 / 只读首帧；三个都不开＝跳过，图不发。
         # 判定顺序在 window/manager.py 的 _gif_mode 里（grid > original > first > skip）。
@@ -1938,12 +2160,28 @@ class MultiDecisionPlugin(BasePlugin):
         # 冷启动一律不灌历史，见 window/manager.py 的 collect()。
         # 用户 m25921：保护工具锁死开启（见 _LOCKED_ON），配置里的旧值不再读取。
         self.protect_tool_groups = True
+        # 用户 m33527：去噪后的同轮保护做成开关，默认开；关掉时不传 turn_sender_fn，走旧切法。
+        self.protect_turn_messages = _as_bool(cfg.get("protect_turn_messages"), True)
         # v4.92（用户 m13535、m13870）：工具结果默认不进实时窗，省 token；
         # 关掉才整段进窗，请求那边补全配对。老配置里显式关着的照旧保留。
         self.window_drop_tools = _as_bool(cfg.get("window_drop_tools"), True)
         self.trim_strategy = str(cfg.get("trim_strategy") or "mechanical")
         self.smart_trim_enabled = _as_bool(cfg.get("smart_trim_enabled"), False)
         self.smart_trim_buffer = max(0, _as_int(cfg.get("smart_trim_buffer"), 70))
+        # v36（用户 m39593 更正）：只裁旧决策注记（建议回复/建议不回各算一组），
+        # 默认开启、2 组；bot 实际回复、工具回调、工具调用和结果都不裁。
+        self.keep_assistant_enabled = _as_bool(cfg.get("keep_assistant_enabled"), True)
+        self.keep_assistant_groups = max(1, min(50, _as_int(cfg.get("keep_assistant_groups"), 2)))
+        # 用户本轮：裁切窗口时清掉纯链接卡片 / 转发消息 / 纯图片消息（保留最近 N 组，默认 3）。
+        self.trim_link_cards = _as_bool(cfg.get("trim_link_cards"), True)
+        self.trim_forward_messages = _as_bool(cfg.get("trim_forward_messages"), True)
+        self.trim_image_messages = _as_bool(cfg.get("trim_image_messages"), True)
+        self.trim_image_keep_groups = _bounded_int(
+            "trim_image_keep_groups", cfg.get("trim_image_keep_groups"), 3
+        )
+        self.trim_sticker_messages = _as_bool(cfg.get("trim_sticker_messages"), True)
+        # v36（用户 m39593 图4）：裁切细节优化（队首清理/安全补位/顶部跳过项），默认开。
+        self.trim_optimizations = _as_bool(cfg.get("trim_optimizations"), True)
 
         # 用户 m13250 第 5 条：设置里撤掉了「记录请求上下文」开关——
         # 请求快照本来就要一直记（跟请求记录一一对应，条数由 trace_keep 管）。
@@ -1998,6 +2236,7 @@ class MultiDecisionPlugin(BasePlugin):
         self.patch_gate = PatchGate(self.ctx, logger=logger)
         self._final_presets = None
         self._remove_final_guard = None
+        self._remove_spawn_early_guard = None
         self.engine = DecisionEngine(self)
         self.window = None
         self.request_log = None
@@ -2122,18 +2361,40 @@ class MultiDecisionPlugin(BasePlugin):
         self._window_log = None
         self.stats = None
 
+    def _migrate_core_img_quality(self, data_dir):
+        """用户本轮：图片质量默认 95 → 90，一次性把框架配置里的 95 改过来。
+
+        框架自己的 DEFAULT_QUALITY 还是 95，首次启动会把 95 写进 system_config.json；
+        插件设置页按 90 标默认值，所以这里迁移一次。改完落一个
+        core_img_quality_v90.flag 标记：之后用户自己再选 95 也不会被改回去。
+        框架读取时每次都是 get_config("bot_config.image_compression") 取同一份字典，
+        就地改完立刻生效，save_config() 只是把它写回磁盘。
+        """
+        try:
+            marker = os.path.join(str(data_dir), "core_img_quality_v90.flag")
+            if os.path.exists(marker):
+                return
+            ic = None
+            try:
+                ic = self.ctx.config.get_config("bot_config.image_compression", None)
+            except Exception:
+                logger.warning("[multi-decision] 读框架图片压缩配置失败（图片质量迁移跳过）")
+            if isinstance(ic, dict):
+                if "quality" not in ic or ic.get("quality") == 95:
+                    ic["quality"] = 90
+                    self.ctx.config.save_config()
+                    logger.info("[multi-decision] 图片质量默认值已从 95 改为 90（一次性迁移）")
+                os.makedirs(str(data_dir), exist_ok=True)
+                with open(marker, "w", encoding="utf-8") as fh:
+                    fh.write(str(int(time.time())))
+        except Exception:
+            logger.warning("[multi-decision] 图片质量默认值迁移失败（已忽略）", exc_info=True)
+
     async def initialize(self):
         # 用户 m18831：把 OpenAI SDK 的重试日志接进宿主日志；只开 INFO，
         # 避免 DEBUG 的 Request options 把整段 base64 请求体写进 log.log。
         if usage_probe.register_openai_retry_logging() is not None:
             logger.info("[multi-decision] 已把 openai._base_client 重试日志接入宿主日志（INFO）")
-        # 用户 m19024、m19406：回复 / 决策 / JEV 模型请求的 provider 超时统一按
-        # 「看门狗 - 30 秒」现算；设置页保存插件配置会重新 initialize()，所以看门狗
-        # 一改这里就跟着重算并落盘。
-        try:
-            self.sync_provider_timeout()
-        except Exception:
-            logger.warning("[multi-decision] 同步模型请求超时失败（已忽略）", exc_info=True)
         try:
             data_dir = self.ctx.get_plugin_data_dir()
         except Exception:
@@ -2150,6 +2411,31 @@ class MultiDecisionPlugin(BasePlugin):
 
                 data_dir = os.path.join(tempfile.gettempdir(), PLUGIN_ID, "data")
         self._data_dir = data_dir
+        # 用户本轮：框架图片质量默认 95 → 90，只在首次启动迁移一次。
+        self._migrate_core_img_quality(data_dir)
+        # 用户 m00001：模型用量探针（全局 monkey-patch，记录其他插件的真实 token）。
+        # v3.5.2：客户端缓存后，若先取模型客户端再装探针，已缓存客户端可能绕过探针；
+        # 这里提前到任何模型客户端创建之前（下面的超时同步会取客户端），同时先设好
+        # _data_dir 让探针账本仍落在插件数据目录。
+        # 用户 m24700 第 ⑤ 条：探针走准入层，宿主换结构时跳过并留一条 warning。
+        try:
+            self.patch_gate.install(
+                "usage_probe",
+                "用量探针",
+                lambda: usage_probe.install(
+                    self, enabled=self.usage_probe_enabled).get("installed", False),
+                requires=lambda: "" if usage_probe.available() else "认不出宿主客户端基类",
+                min_host="3.0.0",
+            )
+        except Exception:
+            logger.exception("[multi-decision] 安装模型用量探针失败（已忽略）")
+        # 用户 m19024、m19406：回复 / 决策 / JEV 模型请求的 provider 超时统一按
+        # 「看门狗 - 30 秒」现算；设置页保存插件配置会重新 initialize()，所以看门狗
+        # 一改这里就跟着重算并落盘。
+        try:
+            self.sync_provider_timeout()
+        except Exception:
+            logger.warning("[multi-decision] 同步模型请求超时失败（已忽略）", exc_info=True)
         # 会话登记在布局初始化前就会写盘；必须先识别是否为首次安装。
         prompt_generation = PromptLayouts.install_generation(data_dir)
         # bot 自己的名字：设置里没填就自动用当前人格名兜底，真正跑起来以后
@@ -2360,6 +2646,7 @@ class MultiDecisionPlugin(BasePlugin):
         # 插件只能按 QQ 号显示；这里把问适配器要到的真名存下来，重启后也还在。
         self.nick_names = NickNames(data_dir)
         self.engine.nick_names = self.nick_names
+        self.tool_definitions = ToolDefinitions(data_dir)
         self.prompt_layouts = PromptLayouts(self, data_dir, generation=prompt_generation)
         self.engine.store = self.store
         self.engine.overrides = self.overrides
@@ -2385,6 +2672,19 @@ class MultiDecisionPlugin(BasePlugin):
 
             self.patch_gate.install("subagent_final", "子代理末轮禁用工具", install_final, min_host="3.5.0")
 
+        # 用户本轮（图3）：受管回复步若已输出正文且仅成功调用 spawn_agent，直接以 is_final=True
+        # 结束本轮，省掉多余的 Step 2（<msg/>），并同步恢复 reply_trim 状态。
+        def install_spawn_early():
+            self._remove_spawn_early_guard = install_spawn_early_guard(
+                lambda: bool(self.enabled),
+                on_early_finish=lambda ev, st: (
+                    self.engine.finalize_early_reply_trim(ev, st)
+                    if self.engine is not None else None
+                ),
+            )
+
+        self.patch_gate.install("spawn_early_finish", "派发子代理后跳过空回轮", install_spawn_early, min_host="3.5.0")
+
         try:
             self.engine.start_silent_loop()
         except Exception:
@@ -2394,20 +2694,6 @@ class MultiDecisionPlugin(BasePlugin):
             self.engine.start_buffer_loop()
         except Exception:
             logger.exception("[multi-decision] 缓冲裁切巡检启动失败（已忽略）")
-
-        # 用户 m00001：模型用量探针（全局 monkey-patch，记录其他插件的真实 token）。
-        # 用户 m24700 第 ⑤ 条：探针走准入层，宿主换结构时跳过并留一条 warning。
-        try:
-            self.patch_gate.install(
-                "usage_probe",
-                "用量探针",
-                lambda: usage_probe.install(
-                    self, enabled=self.usage_probe_enabled).get("installed", False),
-                requires=lambda: "" if usage_probe.available() else "认不出宿主客户端基类",
-                min_host="3.0.0",
-            )
-        except Exception:
-            logger.exception("[multi-decision] 安装模型用量探针失败（已忽略）")
 
         # 用户 m19461 第 5 条：开机把已知私聊的昵称补一遍（历史里那些 QQ 号也能变成真名）
         try:
@@ -2514,6 +2800,12 @@ class MultiDecisionPlugin(BasePlugin):
                 self._remove_final_guard = None
             except Exception:
                 logger.exception("[multi-decision] 卸载子代理末轮保护失败")
+        if self._remove_spawn_early_guard is not None:
+            try:
+                self._remove_spawn_early_guard()
+                self._remove_spawn_early_guard = None
+            except Exception:
+                logger.exception("[multi-decision] 卸载派发子代理提前收尾守卫失败")
         try:
             if self.store is not None and self.engine is not None:
                 self.store.flush(self.engine._persist_data())
@@ -2801,10 +3093,10 @@ class MultiDecisionPlugin(BasePlugin):
         checked = bool(layouts.subagent_checked("reply", raw))
         native_avail = sorted(native) if checked else []
         picked = layouts.reply_tools_after_unlock(
-            ordinary + native_avail, locked, host_held, remember=True, persist_new=True)
+            ordinary + native_avail, locked, host_held, remember=True, persist_new=True, sid=raw)
         held = locked | disabled_names(self.ctx, raw, ordinary)
         chosen = set(ordinary if picked is None else picked)
-        native_off = set(layouts.native_off("reply"))
+        native_off = set(layouts.native_off("reply", raw))
         if checked:
             chosen |= {n for n in native if n not in native_off}
         else:
@@ -2820,7 +3112,7 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             logger.exception("[multi-decision] 回复链子代理派发校验接入失败（按原样继续）")
         withheld = set(candidates) - set(final)
-        withheld.update(set(layouts.reply_known_tools() or ()) - allow)
+        withheld.update(set(layouts.reply_known_tools(raw) or ()) - allow)
         layouts.finalize_reply_tool_text(request, normalize_sid(raw), final, withheld)
         layout_inventory(layouts).note(raw, candidates)
 
@@ -2956,8 +3248,14 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             logger.exception("[multi-decision] 轨迹记录（工具）异常（已吞掉）")
 
+    @on.after_xml_parse(priority=Priority.SYS_HIGH)
+    async def _on_reply_actions(self, event, actions):
+        # Later hooks may insert or replace chains before delivery.
+        event._mdp_reply_actions = actions
+
     @on.step_result(priority=Priority.SYS_HIGH)
     async def _on_reference_step(self, event, step_result):
+        event._mdp_reply_actions = ()
         blocked = remove_blocked_receipts(step_result)
         capture_sends(self.ctx, event, step_result)
         try:
@@ -3226,7 +3524,115 @@ class MultiDecisionPlugin(BasePlugin):
         if why:
             logger.debug("[multi-decision] %s", why, exc_info=True)
         return client
-    def _trace_client(self, event):
+    def _trace_session_candidates(self, event, session=None):
+        """轨迹用的候选会话：真会话优先，event.session 只作旧宿主兜底。"""
+        ordered = []
+        if session is not None:
+            ordered.append(session)
+        ctx = getattr(self, "ctx", None)
+        for owner in (ctx, event):
+            if owner is None:
+                continue
+            try:
+                stored = getattr(owner, "stored_session", None)
+            except Exception:
+                stored = None
+            if stored is not None:
+                ordered.append(stored)
+        try:
+            ev_session = getattr(event, "session", None)
+        except Exception:
+            ev_session = None
+        if ev_session is not None:
+            ordered.append(ev_session)
+        out = []
+        seen = set()
+        for one in ordered:
+            if id(one) in seen:
+                continue
+            seen.add(id(one))
+            out.append(one)
+        return out
+
+    def _trace_session(self, event, session=None):
+        """挑一个带真实 data 的会话；3.5.2 的 event.session 只有路由字段。"""
+        candidates = self._trace_session_candidates(event, session)
+        for one in candidates:
+            try:
+                data = getattr(one, "data", None)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("llm_model"):
+                return one
+        for one in candidates:
+            try:
+                data = getattr(one, "data", None)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data:
+                return one
+        return candidates[0] if candidates else None
+
+    async def _trace_stored_session(self, event):
+        """3.5.2：事件里的 session 只有路由信息，真会话要用 session_mgr 只读取。
+
+        BuildRequestStage 把带 data['llm_model'] 的会话放在流程 ctx.stored_session，
+        不会回写 event.session；这里和 DecisionEngine._reply_default 一样只读快照，
+        不新建会话、不拉取聊天内容。旧宿主没有这套接口就返回 None 走原兜底。
+        """
+        try:
+            ctx = getattr(self, "ctx", None)
+            mgr = (getattr(ctx, "session_mgr", None)
+                   or getattr(ctx, "session_manager", None))
+            load = getattr(mgr, "get_session", None)
+            if not callable(load):
+                return None
+            raw_sid = str(getattr(getattr(event, "session", None), "sid", "") or "").strip()
+            if not raw_sid:
+                return None
+            flags = ({"include_content": False}
+                     if compat.accepts_kwarg(load, "include_content") else {})
+            got = load(raw_sid, **flags)
+            if inspect.isawaitable(got):
+                got = await got
+            return got
+        except Exception:
+            logger.debug("[multi-decision] 轨迹读取会话快照失败（沿用事件会话）", exc_info=True)
+            return None
+
+    def _trace_needs_stored_session(self, event) -> bool:
+        """只在现有来源都拿不到模型时查会话快照，避免可避免的 DB 读取。"""
+        try:
+            group = list(getattr(event, "model_group", None) or [])
+        except Exception:
+            group = []
+        for one in group:
+            if getattr(one, "model", None) is not None:
+                return False
+        try:
+            ev_data = getattr(getattr(event, "session", None), "data", None)
+        except Exception:
+            ev_data = None
+        if isinstance(ev_data, dict) and ev_data.get("llm_model"):
+            return False
+        for owner in (getattr(self, "ctx", None), event):
+            if owner is None:
+                continue
+            try:
+                stored = getattr(owner, "stored_session", None)
+            except Exception:
+                stored = None
+            if stored is None:
+                continue
+            try:
+                data = getattr(stored, "data", None)
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("llm_model"):
+                return False
+        return True
+
+    def _trace_client(self, event, session=None):
         """这一轮真正拿去发请求的模型客户端（用户 m17729：身份要在请求阶段拿到）。
 
         框架的 LLMResponse 只有 token、没有模型身份，回复轮的轨迹于是全是空身份，
@@ -3240,6 +3646,9 @@ class MultiDecisionPlugin(BasePlugin):
         for one in group:
             if getattr(one, "model", None) is not None:
                 return one
+        # 3.5.2：event.session 只带路由信息，带 llm_model 的会在 session.data；
+        # 调用方已尽量异步取回 stored_session（旧宿主可直接用 event.session）。
+        trace_session = self._trace_session(event, session)
         # 3.2.1 起框架自己会按「会话覆盖 → 全局默认」解析（get_default_llm(session=)），
         # 直接问它最准；会话选的模型被删了它会抛错，那就退回下面那套手工顺序。
         try:
@@ -3247,14 +3656,15 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             has_session_llm = False
         if has_session_llm:
-            client = self._default_llm_client(getattr(event, "session", None))
+            client = self._default_llm_client(trace_session)
             if client is not None and getattr(client, "model", None) is not None:
                 return client
         # 3.2.0 起会话可以单独选模型：BuildRequestStage 的顺序是 event.model_group →
         # session.data["llm_model"] → 默认 LLM。这里跟着走一遍，否则会话选了自己的模型时，
         # 回复用量会被记到默认模型名下（价目页归属错）。
         try:
-            sid_model = (getattr(getattr(event, "session", None), "data", None) or {}).get("llm_model")
+            data = getattr(trace_session, "data", None) if trace_session is not None else None
+            sid_model = data.get("llm_model") if isinstance(data, dict) else None
         except Exception:
             sid_model = None
         if sid_model:
@@ -3280,13 +3690,13 @@ class MultiDecisionPlugin(BasePlugin):
         return None
 
 
-    def _trace_identity(self, event) -> dict:
+    def _trace_identity(self, event, session=None) -> dict:
         """请求阶段能拿到的真实模型身份（用户 m17729：记录时绑定当时的渠道）。
 
         回复轮的响应没有模型身份，只能在这里取：让账本行按 provider_id/model_id
         冻结当时渠道，后面删掉旧渠道、再挂一个同名新渠道，也不会把历史算过去。
         """
-        client = self._trace_client(event)
+        client = self._trace_client(event, session=session)
         model = getattr(client, "model", None) if client is not None else None
         if model is None:
             return {}
@@ -3322,7 +3732,10 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m30734：这里以前写成「开了 JEV 就给回复轮标 jev」，结果回复的 token
             # 全被算进 JEV 决策柱、普通决策反而归零。回复轮一律留空，JEV 只由决策轮
             # 自己按 decision_mode 标（见 state/tracer.py 的 decision()）。
-            hint = self._trace_identity(event) or {}
+            stored_session = None
+            if self._trace_needs_stored_session(event):
+                stored_session = await self._trace_stored_session(event)
+            hint = self._trace_identity(event, session=stored_session) or {}
             self.tracer.begin(event, request, trigger_at=trig, debounce=jit, decision=dec,
                               model_hint=str(hint.get("model_name") or "")[:80],
                               identity_hint=hint, mode="")
@@ -3434,6 +3847,13 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m20823 第 2 条：私聊的「决策模式」不跟全局走，默认关——私聊本来就
             # 该直接回，被决策接管等于每轮多一次调用还常常判成不回。群聊仍看全局。
             "advanced_enabled",
+            # 用户 m19146：私聊「回复模式」三选一，默认必回（决策 / JEV 都关）；
+            # JEV 跟决策模式一样给私聊单独的默认关闭，群聊与全局仍看全局值。
+            "jev_enabled",
+            # 用户 m31323：私聊不需要节奏模式，但消息防抖默认开启、默认等 10 秒；
+            # 群聊与全局仍用 jitter_enabled / jitter_seconds 的全局默认（关闭、7 秒）。
+            "jitter_enabled",
+            "jitter_seconds",
         }
     )
 
@@ -3494,7 +3914,11 @@ class MultiDecisionPlugin(BasePlugin):
 
     @staticmethod
     def _apply_provider_timeout(client, timeout: int) -> bool:
-        """把超时写进模型配置；返回是否真的改动了。"""
+        """把超时写进客户端自己的模型配置（内存生效）；返回是否真的改动了。
+
+        3.5.2 起客户端缓存的是 ModelInfo 深拷贝，这里改不到宿主的可写配置，
+        所以只用于每请求的会话覆盖；落盘由 _persist_provider_timeout 走宿主 API。
+        """
         model = getattr(client, "model", None)
         config = getattr(model, "model_config", None)
         if not isinstance(config, dict):
@@ -3503,6 +3927,94 @@ class MultiDecisionPlugin(BasePlugin):
             return False
         config["timeout"] = timeout
         return True
+
+    @staticmethod
+    def _model_type_name(model_type) -> str:
+        """把 ModelType 枚举或字符串统一成 update_model 接收的字符串。"""
+        value = getattr(model_type, "value", model_type)
+        return str(value or "").strip()
+
+    def _provider_model_identity(self, client, ref: str = ""):
+        """取客户端对应的 (provider_id, model_type, model_id)；认不出返回 None。"""
+        model = getattr(client, "model", None)
+        if model is None:
+            return None
+        provider_id = str(getattr(model, "provider_id", "") or "").strip()
+        model_id = str(getattr(model, "model_id", "") or "").strip()
+        model_type = getattr(model, "model_type", None)
+        if model_type is None:
+            model_type = getattr(client, "type", None)
+        # 旧宿主/测试桩的模型对象可能只有 model_config，至少用 ref 补出标识。
+        if (not provider_id or not model_id) and ref:
+            pid, sep, mid = str(ref).partition(":")
+            if sep and pid.strip() and mid.strip():
+                provider_id = provider_id or pid.strip()
+                model_id = model_id or mid.strip()
+        type_name = self._model_type_name(model_type)
+        if not provider_id or not model_id or not type_name:
+            return None
+        return provider_id, type_name, model_id
+
+    def _persist_provider_timeout(self, client, timeout: int, ref: str = ""):
+        """用宿主 ProviderManager.update_model 落盘并刷新缓存客户端。
+
+        返回 (handled, changed)：handled=True 表示宿主提供了可用的官方更新入口；
+        handled=False 时调用方回退到旧宿主「写 client.model + save_config」方式。
+        配置已经是目标值时不重复写，避免每次 initialize 都重写 system_config.json。
+        """
+        ctx = getattr(self, "ctx", None)
+        mgr = getattr(ctx, "provider_mgr", None) if ctx is not None else None
+        updater = getattr(mgr, "update_model", None)
+        if not callable(updater):
+            return False, False
+        identity = self._provider_model_identity(client, ref)
+        if identity is None:
+            return False, False
+        provider_id, model_type, model_id = identity
+        model = getattr(client, "model", None)
+        # 以宿主当前配置为准（get_model_info 可能直接引用内存配置，先深拷贝再改）。
+        config = None
+        getter = getattr(mgr, "get_model_info", None)
+        if callable(getter):
+            try:
+                info = getter(provider_id, model_id, model_type)
+            except Exception:
+                info = None
+            raw = getattr(info, "model_config", None) if info is not None else None
+            if isinstance(raw, dict):
+                config = copy.deepcopy(raw)
+        if config is None:
+            raw = getattr(model, "model_config", None)
+            if not isinstance(raw, dict):
+                return False, False
+            config = copy.deepcopy(raw)
+        if config.get("timeout") == timeout:
+            return True, False
+        config["timeout"] = timeout
+        try:
+            ok = updater(provider_id, model_type, model_id, config=config)
+        except Exception:
+            logger.warning(
+                "[multi-decision] 通过宿主更新模型超时失败，回退旧写入方式（%s）",
+                ref or model_id, exc_info=True)
+            return False, False
+        # 官方返回 False 表示模型/提供方没对上；None 视为已处理（兼容桩实现）。
+        if ok is not None and not ok:
+            return False, False
+        return True, True
+
+    @staticmethod
+    def _host_exposes_cached_clients(mgr) -> bool:
+        """宿主是否暴露 3.5.2 式缓存客户端（reload_model_clients / _model_clients）。"""
+        if mgr is None:
+            return False
+        try:
+            if callable(getattr(mgr, "reload_model_clients", None)):
+                return True
+            cache = getattr(mgr, "_model_clients", None)
+        except Exception:
+            return False
+        return isinstance(cache, dict)
 
     def apply_provider_timeout(self, client, sid: str = "") -> int:
         """按当前会话看门狗给一个模型客户端设超时（只改内存，不落盘）。"""
@@ -3562,32 +4074,60 @@ class MultiDecisionPlugin(BasePlugin):
         timeout = self.watchdog_provider_timeout(sid)
         refs = self._provider_timeout_refs(sid)
         ctx = getattr(self, "ctx", None)
-        clients = []
+        targets = []
+        seen = set()
         if ctx is not None:
             for ref in refs:
                 client = self._provider_client_for(ref)
-                if client is not None:
-                    clients.append(client)
+                if client is not None and id(client) not in seen:
+                    seen.add(id(client))
+                    targets.append((client, ref))
             if not refs:
                 try:
                     client = ctx.get_default_llm_client()
                 except Exception:
                     client = None
-                if client is not None:
-                    clients.append(client)
-        changed = False
-        for client in clients:
+                if client is not None and id(client) not in seen:
+                    seen.add(id(client))
+                    targets.append((client, ""))
+        legacy_changed = False
+        host_changed = False
+        mgr = getattr(ctx, "provider_mgr", None) if ctx is not None else None
+        cached_host = self._host_exposes_cached_clients(mgr)
+        unpersisted = []
+        for client, ref in targets:
+            if persist:
+                handled, applied = self._persist_provider_timeout(client, timeout, ref)
+                if handled:
+                    host_changed = host_changed or applied
+                    # update_model 会 reload 缓存客户端；这里再兜底同步一次运行时副本。
+                    try:
+                        self._apply_provider_timeout(client, timeout)
+                    except Exception:
+                        logger.debug("[multi-decision] 同步模型超时要写运行时配置失败（已忽略）", exc_info=True)
+                    continue
+                if cached_host:
+                    unpersisted.append(ref or "<默认模型>")
             try:
-                changed = self._apply_provider_timeout(client, timeout) or changed
+                legacy_changed = self._apply_provider_timeout(client, timeout) or legacy_changed
             except Exception:
                 logger.debug("[multi-decision] 同步模型超时要写模型配置失败（已忽略）", exc_info=True)
-        if changed and persist:
+        save_failed = False
+        if persist and legacy_changed:
             try:
                 self.ctx.config.save_config()
             except Exception:
+                save_failed = True
                 logger.warning("[multi-decision] 模型超时已改内存，写 system_config.json 失败", exc_info=True)
-            else:
-                logger.info("[multi-decision] 回复 / 决策 / JEV 模型请求超时已同步为 %s 秒（按看门狗 - 30 秒）", timeout)
+        synced = host_changed or (legacy_changed and not save_failed)
+        if persist and cached_host and unpersisted:
+            # 3.5.2 缓存客户端是深拷贝：回退路径只改到运行时副本，save_config 写的是旧配置。
+            logger.warning(
+                "[multi-decision] 模型超时未能落盘：宿主使用缓存模型客户端，update_model 未成功；"
+                "仅运行时内存生效，system_config.json 仍是旧配置（%s）",
+                ", ".join(unpersisted))
+        elif persist and synced:
+            logger.info("[multi-decision] 回复 / 决策 / JEV 模型请求超时已同步为 %s 秒（按看门狗 - 30 秒）", timeout)
         return timeout
 
     def sync_reply_provider_timeout(self, sid: str = "", persist: bool = True) -> int:
@@ -3851,6 +4391,8 @@ class MultiDecisionPlugin(BasePlugin):
             # v3.91（用户 m05749）：会话卡要挂「进阶」胶囊，所以这里得给有效值——
             # 原来这份摘要只列了左栏用得到的老键，进阶开关不在里面，胶囊就一直不出现。
             "advanced_enabled": bool(self.eff("advanced_enabled", sid)),
+            # 用户 m22098：私聊卡片右下角要按实际回复模式显示必回 / 决策 / JEV。
+            "jev_enabled": bool(self.eff("jev_enabled", sid)),
             "rest_silent_enabled": self.eff("rest_silent_enabled", sid),
             "rest_silent_minutes": self.eff("rest_silent_minutes", sid),
             # 只算「真正改过配置」的项：session_enabled 是那个开关本身，关一下开关
@@ -4177,10 +4719,8 @@ class MultiDecisionPlugin(BasePlugin):
     async def api_ui_schema(self):
         """设置页用的字段定义（用户 m10096）。
 
-        KiraAI 的「配置插件」抽屉按插件根目录的 schema.json 渲染：只要有键就
-        弹一个表单出来。本插件所有配置都由自己的设置页（/settings）管，那个
-        抽屉纯属重复入口，还能改出设置页看不见的值。所以根 schema.json 置空
-        （抽屉显示「无需配置」），字段定义搬到 ui_schema.json，只给设置页用。
+        The host dialog only shows a read-only WebUI pointer. The editable
+        settings are defined in ui_schema.json and served here for /settings.
         """
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_schema.json")
         try:
@@ -4212,6 +4752,33 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": True, "plugins": plugins}
+
+    @_api("GET", "/plugin-icon")
+    async def api_plugin_icon(self, id: str = ""):
+        """通用返回已安装插件的图标文件（供插件命名与价目页展示）。"""
+        from fastapi import Response
+
+        p = self._plugin_icon_path(id)
+        if p is None:
+            return Response(status_code=404, content=b"")
+        try:
+            blob = p.read_bytes()
+        except (OSError, PermissionError):
+            return Response(status_code=404, content=b"")
+        ext = p.suffix.lower()
+        mime = {
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+        }.get(ext, "application/octet-stream")
+        return Response(
+            content=blob,
+            media_type=mime,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @_api("POST", "/probe-names")
     async def api_probe_names(self, names: str = "", payload: dict = None):
@@ -4318,7 +4885,7 @@ class MultiDecisionPlugin(BasePlugin):
         except Exception:
             return base
 
-    def decision_options(self, sid: str = ""):
+    def decision_options(self, sid: str = "", *, tools_sid=None):
         """把当前配置摊成 DecisionOptions（每轮现读，改完立即生效）。
 
         用户 m02159 图3：提示词页「工具说明」段里勾的工具才是真正注入、也允许模型调用的
@@ -4332,7 +4899,8 @@ class MultiDecisionPlugin(BasePlugin):
             logger.exception("[multi-decision] 读决策配置失败，按默认值继续")
             opt = options_from_config(lambda k, d=None: d)
         try:
-            picked = self.prompt_layouts.selected_tools()
+            # tools_sid 只在提示词页预览时传：全局页借真实会话当样本，但勾选必须读页面自己的作用域。
+            picked = self.prompt_layouts.selected_tools(sid if tools_sid is None else tools_sid)
             if picked is not None:
                 opt.tools = picked
         except Exception:
@@ -4614,10 +5182,10 @@ class MultiDecisionPlugin(BasePlugin):
         # persona 字段了，这里不再去取人格原文——人格段由提示词布局（prompt_layouts）负责。
         persona = ""
         tools = dp.pick_tools(opt.tools)
-        help_text = dp.tools_help(tools)
+        help_text = ""
         if tools:
             help_text = (TOOL_HEAD % {"rounds": max(1, opt.tool_rounds),
-                                      "calls": max(1, int(getattr(opt, "tool_calls_per_turn", 5) or 5))}) + "\n" + help_text
+                                      "calls": max(1, int(getattr(opt, "tool_calls_per_turn", 5) or 5))})
         ident = self._decision_identity()
         parts = dp.build_system(opt, persona, help_text, ident, sid)
         msgs = self._decision_messages(sid)
@@ -4637,14 +5205,23 @@ class MultiDecisionPlugin(BasePlugin):
 
     async def _layout_with_reminders(self, kind, sid, **kwargs):
         data = await self.prompt_layouts.payload(kind, sid, **kwargs)
+        # G1（v20）：提示词页高频切页/保存后重算；提醒来源与候选要扫插件 hook，
+        # 是纯只读计算，丢线程执行，不阻塞事件循环。
+        context_sid = data.get("context_sid")
+        reminder_sources = await asyncio.to_thread(self._reminders.sources, context_sid)
+        reminder_candidates = (await asyncio.to_thread(self._reminders.candidates)
+                               if kind != "jev" else [])
         return dict(data, **self._final_preset_settings(),
-                    reminder_sources=self._reminders.sources(data.get("context_sid")),
-                    reminder_candidates=self._reminders.candidates() if kind != "jev" else [])
+                    reminder_sources=reminder_sources,
+                    reminder_candidates=reminder_candidates)
 
     @_api("GET", "/prompt-layout")
-    async def api_prompt_layout(self, kind: str = "decision", sid: str = ""):
+    async def api_prompt_layout(self, kind: str = "decision", sid: str = "", light: str = ""):
         try:
-            return await self._layout_with_reminders(kind, str(sid or "").strip())
+            # 设置页首屏只要布局骨架：light=1 跳过整份 system 组装与工具 schema 视图，
+            # 右栏预览随后由 /prompt-preview 补上；带工具定义的那页仍然拿完整数据。
+            is_light = str(light or "").strip().lower() in ("1", "true", "yes", "on")
+            return await self._layout_with_reminders(kind, str(sid or "").strip(), light=is_light)
         except (ValueError, TypeError) as exc:
             return {"ok": False, "code": "INVALID_LAYOUT", "error": str(exc)}
 
@@ -4660,7 +5237,12 @@ class MultiDecisionPlugin(BasePlugin):
     async def api_sync_prompt_defaults(self, body: dict):
         """用户 m23323：把框架这一刻的默认提示词重新抄一份到本地（覆盖），装配就只读这份。"""
         try:
-            sid = str((body or {}).get("sid") or "")
+            sid = str((body or {}).get("sid") or "").strip()
+            try:
+                # 群聊全局 "" / 私聊全局 pm:* 没有现成会话：借一个真实会话（私聊就挑私聊）当样本。
+                sid = self.prompt_layouts.preview_context_sid(sid) or sid
+            except Exception:
+                logger.debug("[multi-decision] 解析默认提示词同步会话失败", exc_info=True)
             if not sid:
                 sid = self._decision_pick_sid()
             info = await self.prompt_layouts.sync_defaults(sid)
@@ -4703,6 +5285,20 @@ class MultiDecisionPlugin(BasePlugin):
             logger.exception("[multi-decision] 保存模块提示词失败，保留原配置")
             return {"ok": False, "code": "SAVE_FAILED", "error": str(exc)}
 
+    @_api("POST", "/prompt-layout-label")
+    async def api_save_prompt_module_label(self, body: dict):
+        try:
+            kind = body.get("kind", "decision")
+            sid = str(body.get("sid") or "").strip()
+            return self.prompt_layouts.rename_module(
+                kind, sid, body.get("id"), body.get("label"), body.get("expected_revision")
+            )
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "code": "INVALID_LABEL", "error": str(exc)}
+        except OSError as exc:
+            logger.exception("[multi-decision] 自动保存提示词模块名称失败，保留原配置")
+            return {"ok": False, "code": "SAVE_FAILED", "error": str(exc)}
+
     @_api("POST", "/prompt-notice")
     async def api_prompt_notice_dismiss(self, body: dict):
         """2026-11-08（J）：关掉「默认提示词更新了」那条提示。
@@ -4721,9 +5317,15 @@ class MultiDecisionPlugin(BasePlugin):
             logger.exception("[multi-decision] 关闭默认稿更新提示失败")
             return {"ok": False, "code": "SAVE_FAILED", "error": str(exc)}
 
+    @_api("POST", "/tool-definition")
+    async def api_tool_definition(self, body: dict):
+        """Custom tool definitions are retired; reject every write without touching disk."""
+        return {"ok": False, "code": "TOOL_DEFINITION_LOCKED",
+                "error": "工具定义固定使用 KiraAI 原定义，不允许修改"}
+
     @_api("POST", "/prompt-tools")
     async def api_prompt_tools(self, body: dict):
-        """提示词页「工具说明」段里的勾选（用户 m02159 图3）：勾了才注入、才允许模型调用。
+        """提示词页「工具定义」两列勾选：各自控制允许模型调用的工具。
 
         用户 m11103：kind=decision 写决策链那份，kind=reply 写回复链那份；
         不带 kind 按决策链处理（老页面发的就是这个）。
@@ -4739,15 +5341,22 @@ class MultiDecisionPlugin(BasePlugin):
             from .state.request_tool_catalog import resolve_scope
             ctx = getattr(self, "ctx", None)
             sid = str(body.get("sid") or "").strip()
-            raw = await resolve_scope(ctx, sid)
+            # 提示词作用域键（"" / "pm:*" / "pm:<id>" / "dm:*"）不一定就是会话 sid：
+            # 先借一个真实会话当上下文（群聊全局 / 私聊全局自动挑样本），拿不到再退回原 sid。
+            # 排除清单仍按原作用域查，避免把某个会话的勾选当成整页的。
+            try:
+                context_sid = self.prompt_layouts.preview_context_sid(sid) or sid
+            except Exception:
+                context_sid = sid
+            raw = await resolve_scope(ctx, context_sid)
             held = excludes(ctx, raw, guard, excluded_ids=self.prompt_layouts.subagent_excluded_ids(kind, sid))
             kept = [n for n in wanted if n not in held]
             if kind == "reply":
                 names = self.prompt_layouts.set_reply_tools(
                     kept, available=body.get("available") or [],
-                    native_off=body.get("native_off"))
+                    native_off=body.get("native_off"), sid=sid)
             else:
-                names = self.prompt_layouts.set_tools(kept, native_off=body.get("native_off"))
+                names = self.prompt_layouts.set_tools(kept, native_off=body.get("native_off"), sid=sid)
             return {"ok": True, "kind": kind, "names": names,
                     "layout_revision": self.prompt_layouts.revision()}
         except (ValueError, TypeError) as exc:
@@ -5117,10 +5726,12 @@ class MultiDecisionPlugin(BasePlugin):
             got = await self.jev_phase.decide(
                 sid, self._decision_messages(sid), opt,
                 normal_opt=None, allow_transfer=False)
+            self._annotate_test_result("jev", sid, got, getattr(opt, "api_model", ""),
+                                       getattr(opt, "model", ""))
         except Exception as exc:
             logger.exception("[multi-decision] JEV 测试失败")
             return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "result": {}}
-        return {"ok": True, "result": got}
+        return {"ok": True, "result": got, "model_label": got.get("model_label", "")}
 
     @_api("GET", "/jev-api-models")
     async def api_jev_api_models(self, base: str = "", id: str = "", protocol: str = ""):
@@ -5210,12 +5821,14 @@ class MultiDecisionPlugin(BasePlugin):
         try:
             # 用户 m01977：测试窗只喂纯文字，图也一并去掉——窗口里已经没有图了，
             # 再单独挂一份只会跟页面上显示的内容对不上。
+            opt = self.decision_options(sid)
             got = await self.decision_phase.decide(
-                sid, self._decision_messages(sid), self.decision_options(sid), images=[])
+                sid, self._decision_messages(sid), opt, images=[])
+            self._annotate_test_result("decision", sid, got, getattr(opt, "model", ""))
         except Exception as exc:
             logger.exception("[multi-decision] 决策测试失败")
             return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "result": {}}
-        return {"ok": True, "result": got}
+        return {"ok": True, "result": got, "model_label": got.get("model_label", "")}
 
     @_api("POST", "/reply-test")
     async def api_reply_test(self, sid: str = ""):
@@ -5278,7 +5891,55 @@ class MultiDecisionPlugin(BasePlugin):
             "system_chars": len(system_text),
             "sid": sid,
         }
-        return {"ok": True, "result": result}
+        model_candidates = []
+        for client in clients:
+            model_obj = getattr(client, "model", None)
+            for attr in ("model_name", "model_id", "name"):
+                value = getattr(model_obj if model_obj is not None else client, attr, "")
+                if value:
+                    model_candidates.append(str(value))
+        self._annotate_test_result("reply", sid, result, *model_candidates)
+        return {"ok": True, "result": result, "model_label": result.get("model_label", "")}
+
+    @_api("GET", "/prompt-test-last")
+    async def api_prompt_test_last(self, kind: str = "decision", sid: str = ""):
+        """最近一次试跑结果（prompt_test_last.json，与 prompt_layouts.json 分开存）。"""
+        try:
+            entry = _prompt_test_last_entry(getattr(self, "_data_dir", ""), kind or "decision", sid)
+            saved = entry.get("result") if entry else None
+            return {"ok": True, "result": saved,
+                    "saved_at": float(entry.get("saved_at") or 0.0) if entry else 0.0,
+                    "kind": str((entry or {}).get("kind") or kind or "decision"),
+                    "sid": str((entry or {}).get("sid") or _prompt_test_scope_sid(sid))}
+        except Exception as exc:
+            logger.exception("[multi-decision] 读取最近试跑结果失败")
+            return {"ok": False, "error": str(exc), "result": None}
+
+    @_api("POST", "/prompt-test-last/clear")
+    async def api_prompt_test_last_clear(self, kind: str = "", sid: str = "", body=None):
+        """清掉某一作用域的最近试跑结果。kind/sid 可走 query 或 JSON body。"""
+        body = body if isinstance(body, dict) else {}
+        scope_kind = str(kind or body.get("kind") or "decision")
+        scope_sid = str(sid or body.get("sid") or "")
+        try:
+            _prompt_test_last_clear(getattr(self, "_data_dir", ""), scope_kind, scope_sid)
+            return {"ok": True}
+        except Exception as exc:
+            logger.exception("[multi-decision] 清空最近试跑结果失败")
+            return {"ok": False, "error": str(exc)}
+
+    @_api("DELETE", "/prompt-test-last")
+    async def api_prompt_test_last_delete(self, kind: str = "", sid: str = "", body=None):
+        """DELETE 别名：与 POST /prompt-test-last/clear 同一语义。"""
+        body = body if isinstance(body, dict) else {}
+        scope_kind = str(kind or body.get("kind") or "decision")
+        scope_sid = str(sid or body.get("sid") or "")
+        try:
+            _prompt_test_last_clear(getattr(self, "_data_dir", ""), scope_kind, scope_sid)
+            return {"ok": True}
+        except Exception as exc:
+            logger.exception("[multi-decision] 清空最近试跑结果失败")
+            return {"ok": False, "error": str(exc)}
 
     # 注意：/decisions 这个路由老早被「消息日志」占了（下面那个 api_decisions），
     # 同名再挂一个只会被后注册的盖掉——日志里能看到 /decisions 注册了两遍。
@@ -5447,6 +6108,11 @@ class MultiDecisionPlugin(BasePlugin):
         # 同上：内存状态里没有、但用户手动设过覆盖或别名的会话也要列出来（v2.32）
         try:
             known = {str(s.get("sid") or "") for s in sessions}
+            # 用户图 2：overrides.json 里存的是老前缀的 sid（webchat:dm:admin），
+            # 内存里的状态已经是新前缀（dm:admin）。只按精确字符串去重就会补出
+            # 第二个「私聊 admin」，左栏/私聊提示词顶部出现两个同名会话。
+            # 这里按 _merge_sid_key 归一后的 key 一起去重（跟左栏合并同一套口径）。
+            known_keys = {_merge_sid_key(s) for s in known if s}
             for src in (
                 (self.overrides.all() if self.overrides else {}),
                 (self.aliases.all() if self.aliases else {}),
@@ -5454,7 +6120,8 @@ class MultiDecisionPlugin(BasePlugin):
             ):
                 for sid in (src or {}):
                     sid = str(sid or "")
-                    if not sid or sid in known or self._is_hidden(sid):
+                    key = _merge_sid_key(sid)
+                    if not sid or sid in known or key in known_keys or self._is_hidden(sid):
                         continue
                     sessions.append(
                         {
@@ -5467,6 +6134,7 @@ class MultiDecisionPlugin(BasePlugin):
                         }
                     )
                     known.add(sid)
+                    known_keys.add(key)
         except Exception:
             logger.exception("[multi-decision] 补回覆盖/别名会话失败")
         sessions.sort(key=lambda s: s.get("total_messages", 0), reverse=True)
@@ -5476,7 +6144,7 @@ class MultiDecisionPlugin(BasePlugin):
         # _recent24() 的 20 秒缓存。设置页冷开一次实测 1.9 秒，同步读盘卡在事件
         # 循环里，同页另外七八个请求一起排队——用户感觉就是「进设置卡很久」。
         # 现在吃缓存；下面会就地改 groups / privates，所以先深拷一层。
-        today = dict(self._recent24() or {})
+        today = dict(await asyncio.to_thread(self._recent24) or {})
         for _k in ("groups", "privates"):
             if isinstance(today.get(_k), dict):
                 today[_k] = dict(today[_k])
@@ -5581,7 +6249,7 @@ class MultiDecisionPlugin(BasePlugin):
         # v3.19 起换成滚动窗口，顺带带上每轮平均用时（「请求平均用时」卡片）
         try:
             if self.tracer is not None:
-                today["tokens"] = self.tracer.recent_totals(24)
+                today["tokens"] = await asyncio.to_thread(self.tracer.recent_totals, 24)
         except Exception:
             logger.debug("[multi-decision] 取今日 token 失败", exc_info=True)
         # 最近 24 小时花费：上面那批 token 乘用户手填的单价（用户 m02080 第 4 条）
@@ -5969,9 +6637,38 @@ class MultiDecisionPlugin(BasePlugin):
                 return
             for original in _quote_owner_rows(rec):
                 item = original if isinstance(original, dict) else {"content": getattr(original, "content", "")}
+                # 连发合并行不是单条原消息：跳过，交由原生消息或更早的未合并记录兜底。
+                if isinstance(item, dict) and isinstance(item.get("burst_members"), list) and len(item["burst_members"]) > 1:
+                    continue
                 # Only the explicit/outer owner may match; a nested quoted id never does.
                 mid = display_message_id(item, text_of_content=content_text)
                 if mid not in left:
+                    continue
+                if item.get("_skipped_row"):
+                    # skipped 记录带自己的 mid 与完整 text（如 [Json card {...}]）、name/ts。
+                    raw_txt = ""
+                    for key in ("text", "content", "raw"):
+                        value = item.get(key)
+                        raw_txt = value if isinstance(value, str) else content_text(value)
+                        if raw_txt:
+                            break
+                    body = str(raw_txt or "").strip()
+                    if "] | " in body and body.lstrip().startswith("["):
+                        body = body.split("] | ", 1)[1].strip()
+                    who = str(item.get("name") or item.get("sender") or "").strip()
+                    ts = ""
+                    try:
+                        stamp = float(item.get("ts") or 0.0)
+                        if stamp > 0:
+                            ts = time.strftime("%H:%M", time.localtime(stamp))
+                    except (TypeError, ValueError, OSError, OverflowError):
+                        ts = ""
+                    display = {"own_media_known": False, "own_media": [],
+                               "unassigned_media": [], "direct_reply": None,
+                               "source": "skipped", "own_body": body}
+                    out[mid] = {"who": who, "ts": ts, "body": body,
+                                "media": [], "display": display}
+                    left.discard(mid)
                     continue
                 txt = ""
                 for key in ("text", "content", "raw"):
@@ -6064,6 +6761,14 @@ class MultiDecisionPlugin(BasePlugin):
                 if not left:
                     break
                 absorb(rec)
+        # 当前窗口的 skipped 也参与回查：被挡下的消息可能还没落进任何快照。
+        if left and self.window is not None:
+            try:
+                live_skipped = self.window.skipped_of(sid)
+            except Exception:
+                live_skipped = []
+            if live_skipped:
+                absorb({"skipped": live_skipped})
         for mid in want:
             if mid not in out and mid in native_rows:
                 who, ts = native_meta(mid)
@@ -6109,6 +6814,9 @@ class MultiDecisionPlugin(BasePlugin):
                         "display": {"own_media_known": True, "own_media": _ready,
                                     "unassigned_media": [], "direct_reply": None,
                                     "source": "media_index"}}
+        for _item in out.values():
+            if isinstance(_item, dict) and not str(_item.get("body") or "").strip():
+                _item["body_missing"] = True
         return {"ok": True, "items": out}
 
 
@@ -6123,8 +6831,26 @@ class MultiDecisionPlugin(BasePlugin):
         mid = str(mid or "").strip()
         if not sid or not mid:
             return {"ok": False, "detail": "缺少 sid 或 mid"}
+        def window_skip_hit():
+            if self.window is None:
+                return None
+            try:
+                rows = self.window.skipped_of(sid)
+            except Exception:
+                return None
+            for item in rows or []:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("mid") or item.get("message_id") or "").strip() == mid:
+                    try:
+                        stamp = float(item.get("ts") or 0.0)
+                    except (TypeError, ValueError):
+                        stamp = 0.0
+                    return {"ok": True, "found": True, "name": "", "in_window": True,
+                            "snap_id": "", "ts": stamp, "scanned": 0}
+            return None
         if self.request_log is None:
-            return {"ok": True, "found": False, "scanned": 0}
+            return window_skip_hit() or {"ok": True, "found": False, "scanned": 0}
         key = (str(sid), mid)
         cache = getattr(self, "_quote_where_cache", None)
         if cache is None:
@@ -6185,6 +6911,11 @@ class MultiDecisionPlugin(BasePlugin):
             return {"ok": True, "found": False, "scanned": scanned}
 
         got = await asyncio.to_thread(scan)
+        if not got.get("found"):
+            live_hit = window_skip_hit()
+            if live_hit is not None:
+                live_hit["scanned"] = got.get("scanned", 0)
+                got = live_hit
         got["sig"] = sig
         cache[key] = got
         if len(cache) > 512:
@@ -6237,10 +6968,6 @@ class MultiDecisionPlugin(BasePlugin):
                                  original_media_for_mid=original_media_for_mid,
                                  burst_media_for_mid=burst_media_for_mid,
                                  media_by_digest=media_cache_by_digest)
-        # 只用同会话组装和同事件续步核对当前窗口，不改变窗口本体。
-        messages = await asyncio.to_thread(
-            project_display_rows, messages, sid=sid, window=self.window,
-            request_log=self.request_log)
         pending = project_items(pending, raw_sid, native_rows, public_media=public_media,
                                 text_of_content=content_text, forward_display_proof_for_mid=forward_display_proof_for_mid,
                                 forward_proof_items=pending,
@@ -6248,6 +6975,30 @@ class MultiDecisionPlugin(BasePlugin):
                                 original_media_for_mid=original_media_for_mid,
                                 burst_media_for_mid=burst_media_for_mid,
                                 media_by_digest=media_cache_by_digest)
+        # 实时窗原文/编号按当前窗口状态实时算（与回复/决策快照同一套编号），
+        # 不再借最近一条请求记录对齐；待发接在窗口后面一起编号，不再各自从 1 起。
+        _msg_count = len(messages)
+        _pend_count = len(pending)
+        _display_rows = await asyncio.to_thread(
+            project_display_rows, [*messages, *pending], sid=sid, window=self.window,
+            request_log=self.request_log)
+        # live_rows 可能多返回 tool_media 附件行（只插在窗口段里，_live_extra=True）。
+        # 待发仍是最末尾 _pend_count 行；不能因为多出附件行就把整份投影扔掉。
+        _split = _split_window_display_rows(_display_rows, _msg_count, _pend_count)
+        if _split is not None:
+            messages, pending = _split
+        _folded_mids = {
+            str(_m).strip()
+            for _r in messages if isinstance(_r, dict)
+            and isinstance(_r.get("burst_members"), list) and len(_r["burst_members"]) > 1
+            for _m in _r["burst_members"][1:]
+            if str(_m).strip()
+        }
+        if _folded_mids and pending:
+            pending = [
+                _p for _p in pending
+                if str(display_message_id(_p, text_of_content=content_text) or "").strip() not in _folded_mids
+            ]
         # 用户 m17018 图2：跳过记录不随窗口裁切清理，窗口早就翻过去的老消息会一直挂在
         # 页面底部（用户看到「未进入上下文」里躺着两条早就不在窗口里的视频）。
         # 只留还在窗口时间范围内的那些——窗口裁掉之后它们也该跟着消失。
@@ -6257,11 +7008,69 @@ class MultiDecisionPlugin(BasePlugin):
         # 时间序列里找第一个比它晚的位置。以前按 after_mid（挡下那一刻窗口的最后一条），
         # 文件到达时对应消息还在待发，锚点就落到更早的历史消息后面（用户 m13127 图1/图3）。
         # 被拉黑的消息本体也在这里标成虚线，跟快照走同一套（用户 m32048 第 4 条）。
-        skipped = self._apply_skips(skipped, [*messages, *pending], time.time(), full=True)
+        now_ts = time.time()
+        # Keep an untouched copy of the skip rows so the read-only pretty view
+        # below re-applies skips against pristine data.
+        skipped_base = [dict(x) if isinstance(x, dict) else x for x in skipped]
+        skipped_for_live = [dict(x) if isinstance(x, dict) else x for x in skipped_base]
+        skipped = self._apply_skips(skipped_for_live, [*messages, *pending], now_ts, full=True)
         if source == "live" and hasattr(self.window, "mark_reference_rows"):
             messages = self.window.mark_reference_rows(sid, messages)
             pending = self.window.mark_reference_rows(sid, pending)
-        return {
+        pretty_messages = None
+        pretty_pending = None
+        pretty_skipped = None
+        pending_out = self._reminders.rows(sid, pending)
+        has_stored_burst = bool((getattr(self.window, "_burst_plans", {}) or {}).get(sid))
+        _burst_merge_fn = getattr(self.window, "burst_merge_enabled", None)
+        _burst_merge_on = bool(callable(_burst_merge_fn) and _burst_merge_fn(sid))
+        if source == "live" and (_burst_merge_on or has_stored_burst):
+            try:
+                p_raw = _forward_media_attach(
+                    self.window.messages_of(sid, merge_bursts=True), raw_sid)
+                has_msg_burst_diff = (
+                    len(p_raw) != len(messages)
+                    or any(
+                        (isinstance(r, dict) and isinstance(r.get("burst_members"), list)
+                         and len(r["burst_members"]) > 1)
+                        or ("这组连发图片还有" in str((r or {}).get("raw_original") or ""))
+                        for r in p_raw
+                    )
+                )
+                has_pend_burst_diff = False
+                if _burst_merge_on and pending_out:
+                    from .window.burst_images import merge_pending_image_bursts
+                    pend_merged, has_pend_burst_diff = merge_pending_image_bursts(pending_out)
+                    if has_pend_burst_diff:
+                        pretty_pending = pend_merged
+                if has_msg_burst_diff:
+                    from .window.record_view import _pretty_bursts
+                    p_proj = project_items(
+                        p_raw, raw_sid, native_rows, public_media=public_media,
+                        text_of_content=content_text,
+                        forward_display_proof_for_mid=forward_display_proof_for_mid,
+                        forward_proof_items=original_messages,
+                        forward_media_for_mid=forward_media_for_mid,
+                        original_media_for_mid=original_media_for_mid,
+                        burst_media_for_mid=burst_media_for_mid,
+                        media_by_digest=media_cache_by_digest,
+                    )
+                    # Backfill hidden images for single unmerged folded rows as well.
+                    _pretty_bursts({"messages": [], "incoming_messages": []}, [], raw_sid, p_proj)
+                    if hasattr(self.window, "mark_reference_rows"):
+                        p_proj = self.window.mark_reference_rows(sid, p_proj)
+                    p_proj = self._reminders.rows(sid, p_proj)
+                    pretty_messages = p_proj
+                if has_msg_burst_diff or has_pend_burst_diff:
+                    pretty_skipped = self._apply_skips(
+                        [dict(x) if isinstance(x, dict) else x for x in skipped_base],
+                        [*(pretty_messages if pretty_messages is not None else messages),
+                         *(pretty_pending if pretty_pending is not None else pending_out)],
+                        now_ts, full=True,
+                    )
+            except Exception:
+                logger.exception("[multi-decision] live window pretty_messages build failed")
+        resp = {
             "ok": True,
             "sid": sid,
             "size": len(messages),
@@ -6277,7 +7086,7 @@ class MultiDecisionPlugin(BasePlugin):
             "source": source,
             "observations": window_observations.live(self.window, sid, messages + pending, self.request_log),
             "last_ts": last_ts,
-            "pending": self._reminders.rows(sid, pending),
+            "pending": pending_out,
             # 用户 m5411：被「文件/视频不进上下文」挡下来的消息，页面单独一组画虚线框，
             # 只给界面看，不进窗口、不进待发、不参与条数统计。
             "skipped": skipped,
@@ -6293,6 +7102,19 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m13254：窗口页要按黑名单折叠，名单跟着窗口一起回来，别等第二个接口。
             "ublk": self._window_ublk(sid),
         }
+        try:
+            resp["plugin_titles"] = self._plugin_titles_for_record(resp)
+        except Exception:
+            logger.debug("[multi-decision] 解析实时窗注入插件显示名失败", exc_info=True)
+            resp["plugin_titles"] = {}
+        if pretty_messages is not None:
+            # Optional read-only beautified burst view; only sent when it differs.
+            resp["pretty_messages"] = pretty_messages
+        if pretty_pending is not None:
+            resp["pretty_pending"] = pretty_pending
+        if pretty_skipped is not None:
+            resp["pretty_skipped"] = pretty_skipped
+        return resp
 
     def _last_decision_of(self, sid: str) -> dict:
         """最近一次进阶决策的结论：内存里有就用内存的，热重载后用盘上快照顶上。
@@ -6873,6 +7695,50 @@ class MultiDecisionPlugin(BasePlugin):
             return raw.split(":", 1)[1].strip() or raw
         return raw
 
+    def _test_model_label(self, *candidates) -> str:
+        """试跑结果用的可读模型名：解析 pid:mid，绝不把裸 hash 当展示名。"""
+        hash_like = re.compile(r"^[0-9a-fA-F]{6,}:[0-9a-fA-F]{6,}$")
+        seen = set()
+        for raw in candidates:
+            raw = str(raw or "").strip()
+            if not raw or raw in seen:
+                continue
+            seen.add(raw)
+            resolved = raw
+            try:
+                if self.tracer is not None:
+                    resolved = self.tracer.model_name_of(raw) or raw
+            except Exception:
+                resolved = raw
+            for value in (resolved, raw):
+                label = self._display_model_name(value).strip()
+                if label and not hash_like.match(label):
+                    return label
+        return "未知模型"
+
+    def _annotate_test_result(self, kind: str, sid: str, result: dict, *model_candidates) -> dict:
+        """补 model_label，并把最近一次结果写入独立的 prompt_test_last.json。"""
+        if not isinstance(result, dict):
+            return result
+        candidates = []
+        for key in ("model_label", "model_name", "model_ref", "model"):
+            val = result.get(key)
+            if val:
+                candidates.append(val)
+        for item in (result.get("usage") or [])[:4] if isinstance(result.get("usage"), list) else []:
+            if isinstance(item, dict):
+                for key in ("model_name", "model"):
+                    val = item.get(key)
+                    if val:
+                        candidates.append(val)
+        candidates.extend(model_candidates or ())
+        result["model_label"] = self._test_model_label(*candidates)
+        try:
+            _prompt_test_last_save(getattr(self, "_data_dir", ""), kind, sid, result)
+        except Exception:
+            logger.debug("[multi-decision] 保存最近试跑结果失败", exc_info=True)
+        return result
+
     def _model_canon(self, name: str) -> str:
         """账本里的模型 key → 模型名（用户 m04493）。取不到就原样返回。"""
         raw = str(name or "").strip()
@@ -7083,6 +7949,8 @@ class MultiDecisionPlugin(BasePlugin):
             price = record["price"] or {}
             rows.append({
                 **record, "source_model": str(stat.get("source_model") or name),
+                # 用户图 3：按真实模块拆调用次数 / 缓存命中（老字段照旧保留）
+                **_kind_usage_breakdown(stat),
                 **{k: stat.get(k, 0) for k in ("input", "output", "cached", "rounds",
                                                "decision_rounds", "reply_rounds", "calls")},
                 "model_name": self._display_model_name(str(stat.get("model_name") or name)),
@@ -7203,6 +8071,9 @@ class MultiDecisionPlugin(BasePlugin):
                     "decision_rounds": int(stat.get("decision_rounds") or 0),
                     "reply_rounds": int(stat.get("reply_rounds") or 0),
                     "calls": int(stat.get("calls") or 0),
+                    # 用户图 3：按真实模块拆出来的调用次数与缓存命中量
+                    # （决策 / 回复分开；老字段一律保留，前端可回落）
+                    **_kind_usage_breakdown(stat),
                     # 用户 m14599：这一行是哪个插件调的、各调了几次（名字走覆盖名）。
                     "plugins": (self._row_plugins(stat, name, plug_parts)
                                 + subagent_pricing.model_rows(stat, name, plug_parts)),
@@ -7279,30 +8150,192 @@ class MultiDecisionPlugin(BasePlugin):
         """插件 id → 给人看的名字（用户本轮第 ④ 条）。
 
         先读宿主 PluginInfo 的 locales.zh.display_name（manifest 里那份中文名），
-        没有再退回 display_name，都没有（或插件没装 / 读不到）就用 id 本身。
+        没有再退回 display_name；拿不到、或拿到的就是 id 本身时，再去插件自己的
+        根目录翻 manifest.json（locales.zh.display_name → display_name → name），
+        最后才退回 id 本身。
         """
         pid = str(plugin_id or "").strip()
         if not pid:
             return ""
+        name = ""
         try:
             mgr = getattr(self.ctx, "plugin_mgr", None)
             getter = getattr(mgr, "get_plugin_info", None)
-            if not callable(getter):
-                return pid
-            info = getter(pid)
-            if info is None:
-                return pid
-            locales = getattr(info, "locales", None)
-            if isinstance(locales, dict):
-                zh = locales.get("zh")
-                if isinstance(zh, dict):
-                    name = str(zh.get("display_name") or "").strip()
-                    if name:
-                        return name
-            name = str(getattr(info, "display_name", "") or "").strip()
-            return name or pid
+            if callable(getter):
+                info = getter(pid)
+                if info is not None:
+                    locales = getattr(info, "locales", None)
+                    if isinstance(locales, dict):
+                        zh = locales.get("zh")
+                        if isinstance(zh, dict):
+                            name = str(zh.get("display_name") or "").strip()
+                    if not name:
+                        name = str(getattr(info, "display_name", "") or "").strip()
         except Exception:
-            return pid
+            name = ""
+        if name and name != pid:
+            return name
+        for root in self._plugin_root_dirs(pid):
+            try:
+                manifest_path = root / "manifest.json"
+                if not manifest_path.is_file():
+                    continue
+                data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                got = ""
+                locales = data.get("locales")
+                if isinstance(locales, dict):
+                    zh = locales.get("zh")
+                    if isinstance(zh, dict):
+                        got = str(zh.get("display_name") or "").strip()
+                if not got:
+                    got = str(data.get("display_name") or "").strip()
+                if not got:
+                    got = str(data.get("name") or "").strip()
+                if got:
+                    return got
+            except (OSError, PermissionError, ValueError):
+                continue
+            except Exception:
+                logger.debug("[multi-decision] 读插件 manifest 取显示名失败（已忽略）", exc_info=True)
+                continue
+        return name or pid
+
+    def _plugin_root_dirs(self, plugin_id: str) -> list:
+        """插件 id → 候选根目录（路径穿越过滤 + 跳过 builtin_plugins，只留真实目录）。"""
+        pid = str(plugin_id or "").strip()
+        if not pid or "/" in pid or "\\" in pid or ".." in pid:
+            return []
+        out = []
+        seen = set()
+
+        def _push(raw):
+            if not raw:
+                return
+            try:
+                root = Path(str(raw)).expanduser().resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                return
+            try:
+                if not root.is_dir():
+                    return
+            except OSError:
+                return
+            if "builtin_plugins" in root.parts:
+                return
+            key = str(root)
+            if key in seen:
+                return
+            seen.add(key)
+            out.append(root)
+
+        try:
+            mgr = getattr(self.ctx, "plugin_mgr", None)
+            getter = getattr(mgr, "get_plugin_info", None)
+            info = getter(pid) if callable(getter) else None
+        except Exception:
+            info = None
+        if info is not None:
+            for attr in ("path", "dir"):
+                try:
+                    _push(getattr(info, attr, None))
+                except Exception:
+                    pass
+        try:
+            cfg = self._global_config_path()
+            if cfg is not None:
+                # data/config/plugins/<id>.json → 上溯两级到 data/，再进 data/plugins/<id>
+                base = Path(cfg).parents[2] / "plugins"
+                if "builtin_plugins" not in base.parts:
+                    _push(base / pid)
+        except (AttributeError, IndexError, OSError, ValueError, TypeError):
+            pass
+        return out
+
+    @staticmethod
+    def _icon_in_roots(roots: list, raw):
+        """把 PluginInfo.icon / manifest 的 icon|logo 字段解析成插件根目录内的真实文件。"""
+        if raw is None:
+            return None
+        try:
+            text = str(raw).strip()
+        except Exception:
+            return None
+        if not text or "\x00" in text:
+            return None
+        for root in roots or []:
+            try:
+                cand = Path(text)
+                if not cand.is_absolute():
+                    cand = root / cand
+                target = cand.resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            # 必须严格落在插件根目录内（防目录穿越 / 符号链接逃逸）
+            if root not in target.parents:
+                continue
+            try:
+                if target.is_file():
+                    return target
+            except OSError:
+                continue
+        return None
+
+    def _plugin_icon_path(self, plugin_id: str):
+        """插件 id → 图标文件路径（找不到返回 None）。
+
+        顺序：宿主已解析好的 PluginInfo.icon → manifest.json 的 icon / logo →
+        插件根目录下的 icon.svg / icon.png / icon.webp / logo.svg / logo.png。
+        每一步都要求文件真实存在且落在插件根目录内。
+        """
+        pid = str(plugin_id or "").strip()
+        if not pid or "/" in pid or "\\" in pid or ".." in pid:
+            return None
+        roots = self._plugin_root_dirs(pid)
+        if not roots:
+            return None
+        try:
+            mgr = getattr(self.ctx, "plugin_mgr", None)
+            getter = getattr(mgr, "get_plugin_info", None)
+            info = getter(pid) if callable(getter) else None
+        except Exception:
+            info = None
+        raw_icon = None
+        if info is not None:
+            try:
+                raw_icon = getattr(info, "icon", None)
+            except Exception:
+                raw_icon = None
+        hit = self._icon_in_roots(roots, raw_icon)
+        if hit is not None:
+            return hit
+        for root in roots:
+            try:
+                manifest_path = root / "manifest.json"
+                if not manifest_path.is_file():
+                    continue
+                data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, PermissionError, ValueError):
+                continue
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            hit = self._icon_in_roots(roots, data.get("icon"))
+            if hit is None:
+                hit = self._icon_in_roots(roots, data.get("logo"))
+            if hit is not None:
+                return hit
+        for root in roots:
+            for filename in ("icon.svg", "icon.png", "icon.webp", "logo.svg", "logo.png"):
+                try:
+                    cand = root / filename
+                    if cand.is_file():
+                        return cand
+                except OSError:
+                    continue
+        return None
 
     def _probe_plugin_name(self, plugin_id: str) -> str:
         """探针柱子上的插件名：先看用户覆盖，再看插件自己的名字。"""
@@ -7337,17 +8370,27 @@ class MultiDecisionPlugin(BasePlugin):
                         if str(kind) in ("llm", "embed", "rerank"):
                             bucket.add(str(kind))
             names = getattr(self, "probe_plugin_names", None)
+            from urllib.parse import quote
+
+            me = str(getattr(self, "plugin_id", "") or PLUGIN_ID)
             for pid in sorted(kinds):
                 auto = self._plugin_display_name(pid) or pid
                 override = ""
                 if isinstance(names, dict):
                     override = str(names.get(pid) or "").strip()
+                icon_url = ""
+                try:
+                    if self._plugin_icon_path(pid) is not None:
+                        icon_url = f"/api/plugin/{quote(me)}/plugin-icon?id={quote(pid)}"
+                except Exception:
+                    icon_url = ""
                 out.append({
                     "plugin_id": pid,
                     "plugin_name": override or auto,
                     "auto_name": auto,
                     "override": override,
                     "kinds": [k for k in ("llm", "embed", "rerank") if k in kinds[pid]],
+                    "icon_url": icon_url,
                 })
         except Exception:
             logger.debug("[multi-decision] 读探针插件清单失败（已忽略）", exc_info=True)
@@ -7422,7 +8465,9 @@ class MultiDecisionPlugin(BasePlugin):
         try:
             if not usage_probe.is_installed():
                 return out
-            end = time.time()
+            # iter_records 的区间是 [start, end)；Windows 的 time.time() 同一时钟滴答会
+            # 返回相同值，刚写入且 ts 恰好等于 end 的调用会被漏掉，上界放宽 1 毫秒把它带上。
+            end = time.time() + 0.001
             start = end - max(1, int(span)) * 3600
             ledger_keys = None
             for row in usage_probe.iter_records(start, end):
@@ -8147,7 +9192,7 @@ class MultiDecisionPlugin(BasePlugin):
         """固定缓存（用户 m17864）：昵称、提示词来源、模型名三份一次性缓存。
 
         统计昵称、提示词来源、模型名、表情图与示例 gif 五份一次性缓存的条数与文件占用；
-        用户 m18476 起也提供「清理 30 天前 / 清理全部」。任何一份读失败都按 0 算，不能拖垮缓存页。
+        用户 m18476 起也提供「清理 7 天前 / 清理全部」。任何一份读失败都按 0 算，不能拖垮缓存页。
         """
         count = 0
         size = 0
@@ -8220,7 +9265,7 @@ class MultiDecisionPlugin(BasePlugin):
                  limit_dm=0, limit_key_dm: str = "", limit_fixed: bool = False,
                  days_fixed: bool = False,
                  global_only: bool = False, sub: str = "",
-                 clear_days: int = 30):
+                 clear_days: int = 7):
             size = int(size or 0)
             out.append({
                 "key": key,
@@ -8241,7 +9286,8 @@ class MultiDecisionPlugin(BasePlugin):
                 "days_key": days_key,
                 "per_session": bool(per_session),
                 "clearable": bool(clearable),
-                "session_clearable": bool(clearable and key == "requests"),
+                "session_clearable": bool(clearable and not global_only
+                                          and key in _CACHE_SESSION_CLEARABLE),
                 "limit_fixed": bool(limit_fixed),
                 # 用户 m20145 第 3 条：派生缓存的天数只有全局值，单会话视图画只读。
                 "days_fixed": bool(days_fixed),
@@ -8250,8 +9296,9 @@ class MultiDecisionPlugin(BasePlugin):
                 "global_only": bool(global_only),
                 # 用户 m14353：数量那一格下面补一行小字（转发图片用它报「N 张图」）。
                 "sub": str(sub or ""),
-                # 用户 m19026：每类缓存「清理 N 天前」统一按 30 天。
-                "clear_days": int(clear_days if clear_days is not None else 30),
+                # 用户 m19026：每类缓存「清理 N 天前」统一按同一个天数。
+                # 用户本轮：手动清理从 30 天改成 7 天前（自动保留天数 *_keep_days 不变）。
+                "clear_days": int(clear_days if clear_days is not None else 7),
             })
 
         # 图片缓存：上限 / 天数由媒体缓存自己那三条管，按张数算
@@ -8301,7 +9348,7 @@ class MultiDecisionPlugin(BasePlugin):
              limit_key_dm="derived_cache_limit_dm",
              days=self.derived_cache_keep_days,
              days_key="derived_cache_keep_days",
-             clear_days=30, global_only=True,
+             clear_days=7, global_only=True,
              limit_fixed=bool(sid), days_fixed=bool(sid),
              sub="" if sid else "未归属 {:,} 张".format(d_unknown))
 
@@ -8374,13 +9421,16 @@ class MultiDecisionPlugin(BasePlugin):
 
 
         lc_count, lc_bytes = 0, 0
-        for cache in (self.link_titles, self.github_repos):
-            try:
-                st = cache.stats()
-                lc_count += int(st.get("count") or 0)
-                lc_bytes += int(st.get("bytes") or 0)
-            except Exception:
-                logger.debug("[multi-decision] 统计链接卡片缓存失败（已忽略）", exc_info=True)
+        # 链接卡片 / GitHub 卡片按 URL 全局共享，没有会话归属：只在全局视图计入
+        # 「其他缓存」；单群视图只算能按会话归属的推文图与重试记录，统计与清理同口径。
+        if not sid:
+            for cache in (self.link_titles, self.github_repos):
+                try:
+                    st = cache.stats()
+                    lc_count += int(st.get("count") or 0)
+                    lc_bytes += int(st.get("bytes") or 0)
+                except Exception:
+                    logger.debug("[multi-decision] 统计链接卡片缓存失败（已忽略）", exc_info=True)
         other_count = int(media.get("other_count") or 0)
         other_bytes = int(media.get("other_bytes") or 0)
         retry_stats = {"count": 0, "events": 0, "bytes": 0}
@@ -8445,15 +9495,17 @@ class MultiDecisionPlugin(BasePlugin):
             logger.debug("[multi-decision] 统计其他插件用量账本失败（已忽略）", exc_info=True)
         _row("ledger", "用量账本", "条",
              "每轮请求和 token 的流水，价目页的花费、token、命中率都读它。",
-             led_count + pu_count, led_bytes + pu_bytes, clear_days=30)
+             led_count + pu_count, led_bytes + pu_bytes, clear_days=7,
+             global_only=True)
 
         # 固定缓存（用户 m17864）：昵称、提示词来源、模型名三份一次性缓存，
-        # 合计成一行；用户 m18476 要求提供 30 天前与全部清理，不会自动清理。
+        # 合计成一行；用户 m18476 要求提供按期清理与全部清理，不会自动清理。
+        # 用户本轮：按期那一档是清 7 天前。
         if not sid:
             fx_count, fx_bytes = self._fixed_cache_stats()
             _row("fixed_cache", "固定缓存", "项",
                  "昵称、提示词来源、模型名、表情与示例素材等一次性缓存。",
-                 fx_count, fx_bytes, clear_days=30, global_only=True)
+                 fx_count, fx_bytes, clear_days=7, global_only=True)
 
         return out
 
@@ -8817,7 +9869,7 @@ class MultiDecisionPlugin(BasePlugin):
                     or sid.rsplit(":", 1)[-1] in (".", "..")):
                 return {"ok": False, "detail": "会话编号无效，未清理"}
             sid = normalize_sid(sid)
-            if kind != "requests":
+            if kind not in _CACHE_SESSION_CLEARABLE:
                 return {"ok": False, "detail": "此项不能按会话清理，请切回全局设置"}
         elif scope != "global" or sid != "":
             return {"ok": False, "detail": "清理范围不明确，请刷新页面后重新确认"}
@@ -8868,10 +9920,36 @@ class MultiDecisionPlugin(BasePlugin):
         def _clear_one(name: str) -> int:
             nonlocal skipped
             if scope == "session":
-                n, skipped = self.request_log.clear_session_snapshots(sid, cutoff)
-                if self._window_log:
-                    n += self._window_log.purge_session(sid, cutoff=cutoff, strict=True)
-                return n
+                if name == "requests":
+                    n, skipped = self.request_log.clear_session_snapshots(sid, cutoff)
+                    if self._window_log:
+                        n += self._window_log.purge_session(sid, cutoff=cutoff, strict=True)
+                    return n
+                if name == "media":
+                    if not self.window:
+                        return 0
+                    # 只清这个会话的聊天图（含归档 / 派生副本）；转发图与推文图归各自的行。
+                    out = self.window.purge_media_cache(
+                        sid, cutoff, kinds=("chat", "derived", "archive"))
+                    return int((out or {}).get("removed") or 0)
+                if name == "media_other":
+                    n = 0
+                    cache = _media_cache_root()
+                    if cache:
+                        n += int(clear_other_media_session(cache, sid, cutoff))
+                    if self.retry_history:
+                        n += int(self.retry_history.clear_session(sid, cutoff))
+                    return n
+                if name == "forward_cache":
+                    return int(forward_media_clear(cutoff, sid=sid))
+                if name == "logs":
+                    n = 0
+                    if self._log:
+                        n += int(self._log.purge_session(sid, cutoff=cutoff, strict=True))
+                    if self.stats:
+                        n += int(self.stats.clear_stats_session(sid, cutoff))
+                    return n
+                return 0
             if name == "media":
                 out = (self.window.clear_media_cache_before(cutoff)
                        if cutoff is not None else self.window.clear_media_cache())
@@ -9066,7 +10144,7 @@ class MultiDecisionPlugin(BasePlugin):
         is_dm = self._is_dm_sid(sid)
         cleaned = {}
         if str(merge).strip().lower() in ("1", "true", "yes", "on"):
-            dm_decision = is_dm and "advanced_enabled" in data
+            dm_decision = is_dm and ("advanced_enabled" in data or "jev_enabled" in data)
             try:
                 previous = self.overrides.get(sid)
             except Exception:
@@ -9088,6 +10166,10 @@ class MultiDecisionPlugin(BasePlugin):
             if key not in PER_SESSION_KEYS:
                 continue
             base = self.eff(key) if key in _MODEL_DEFAULTS else getattr(self, key, None)
+            # 用户 m22098：私聊决策 / JEV 默认都不跟随全局，判重基准要用私聊默认值；
+            # 等于默认的显式 false 不落覆盖，免得切回必回后仍被算作「独立配置」。
+            if is_dm and key in ("advanced_enabled", "jev_enabled"):
+                base = bool(getattr(self, key + "_dm", False))
             try:
                 coerced = _coerce(key, value, base)
             except Exception:
@@ -9096,9 +10178,8 @@ class MultiDecisionPlugin(BasePlugin):
             # Only null restores inheritance when a global value is nonempty.
             if isinstance(coerced, str) and not coerced.strip() and key not in _MODEL_DEFAULTS:
                 continue
-            # 私聊决策继承的是 advanced_enabled_dm，不是普通全局开关。
-            # 显式开、关都保留，只有 null 才表示恢复继承。
-            if coerced != base or (is_dm and key == "advanced_enabled"):
+            # 私聊决策继承的是 advanced_enabled_dm / jev_enabled_dm；与默认值相同就不落覆盖。
+            if coerced != base:
                 cleaned[key] = coerced
         # 用户 m06706：「决策模式」和「JEV 决策」只能开一个。前端已经互斥，这里再兜一次
         # 直接打接口 / 手改配置的情况——同一份提交里两个都开就拒绝；只开了一个、
@@ -9108,9 +10189,15 @@ class MultiDecisionPlugin(BasePlugin):
             return {"ok": False, "code": "MODE_CONFLICT",
                     "detail": "「决策模式」和「JEV 决策」只能开一个"}
         if req_jev is True and self.eff("advanced_enabled", sid):
-            cleaned["advanced_enabled"] = False
+            if is_dm and not bool(getattr(self, "advanced_enabled_dm", False)):
+                cleaned.pop("advanced_enabled", None)
+            else:
+                cleaned["advanced_enabled"] = False
         if req_adv is True and self.eff("jev_enabled", sid):
-            cleaned["jev_enabled"] = False
+            if is_dm and not bool(getattr(self, "jev_enabled_dm", False)):
+                cleaned.pop("jev_enabled", None)
+            else:
+                cleaned["jev_enabled"] = False
         was_enabled = self.eff("session_enabled", sid) is not False
         result = self.overrides.set(sid, cleaned)
         if not getattr(self.overrides, "last_save_ok", True):
@@ -9655,6 +10742,13 @@ class MultiDecisionPlugin(BasePlugin):
         if sid in cache:
             return cache[sid]
         key = ""
+        # 3.5.2 起 Session.session_id 是 peer_id 的弃用别名，读它会打 DeprecationWarning；
+        # 新对象先读 peer_id，旧宿主/旧对象没有 peer_id 再退回 session_id。
+        def _peer_of(item):
+            peer = getattr(item, "peer_id", None)
+            if peer is None or peer == "":
+                peer = getattr(item, "session_id", "")
+            return str(peer or "")
         # 一、记忆服务自己列会话（部署版上下文里没有 session_manager，只有 session_mgr）
         mh = getattr(self.ctx, "message_history", None)
         if mh is not None:
@@ -9663,7 +10757,7 @@ class MultiDecisionPlugin(BasePlugin):
                 if inspect.isawaitable(got):
                     got = await got
                 for item in got or []:
-                    cand = str(getattr(item, "session_id", "") or "")
+                    cand = _peer_of(item)
                     if cand == sid or cand.endswith(":" + sid):
                         key = cand
                         break
@@ -9683,7 +10777,7 @@ class MultiDecisionPlugin(BasePlugin):
                         got = await got
                     for item in got or []:
                         if (str(getattr(item, "session_type", "")) + ":"
-                                + str(getattr(item, "session_id", ""))) == sid:
+                                + _peer_of(item)) == sid:
                             key = str(getattr(item, "sid", "") or "")
                             break
                 except Exception:
@@ -9987,6 +11081,26 @@ class MultiDecisionPlugin(BasePlugin):
                 if not _chan and str(it.get("decision_backend") or "") == "custom":
                     _chan = "自定义接口"
                 it["model_channel"] = _chan
+                # 用户 m07898：主模型失败切备用时，把这一轮每个模型的真实报错带出去，
+                # 记录页「决策理由」的悬停才看得出为什么换。模型 key 翻成真名（不露内部
+                # key），错误文本压成一行并截断，避免记录列表变大。
+                _merrs = []
+                for _me in (it.get("model_errors") or []):
+                    if not isinstance(_me, dict):
+                        continue
+                    _mk = str(_me.get("model") or "")
+                    if not _mk or _mk in ("fast", "default"):
+                        _mk = fast_label or _mk
+                    _mtxt = models_only.get(_mk) or labels.get(_mk) or _mk
+                    _mch = channels.get(_mk) or ""
+                    if not _mch and _mk.startswith("custom:"):
+                        _mch = self._custom_api_label(_mk.partition(":")[2])
+                    _merr = " ".join(str(_me.get("error") or "").split())[:300]
+                    if not _mtxt and not _merr:
+                        continue
+                    _merrs.append({"model": _mtxt, "provider": _mch,
+                                   "via": str(_me.get("via") or ""), "error": _merr})
+                it["model_errors"] = _merrs
                 in_tok = int(it.get("input_tokens") or 0)
                 cac = int(it.get("cached_tokens") or 0)
                 it["tokens"] = {
@@ -11071,6 +12185,47 @@ class MultiDecisionPlugin(BasePlugin):
                 owner["trims_after"].append(dict(cut))
 
 
+    def _request_detail_cache_key(self, sid: str, name: str):
+        """详情缓存的失效键：文件路径 + mtime_ns + size + 当前 read_round 实现身份。"""
+        log = getattr(self, "request_log", None)
+        if log is None:
+            return None
+        try:
+            from pathlib import Path
+            safe_name = Path(str(name)).name
+            if safe_name != str(name) or not safe_name.endswith(".json"):
+                return None
+            folder = Path(log.dir) / _safe_sid(sid)
+            st = (folder / safe_name).stat()
+            reader = getattr(log, "read_round", None)
+            reader_id = id(getattr(reader, "__func__", reader))
+            return (str(folder), safe_name, int(st.st_mtime_ns), int(st.st_size), reader_id)
+        except Exception:
+            return None
+
+    def _request_detail_cache_get(self, key):
+        if key is None:
+            return None
+        cache = getattr(self, "_request_detail_cache", None)
+        if not isinstance(cache, dict) or key not in cache:
+            return None
+        ts, value = cache.pop(key)
+        if time.monotonic() - ts > 180.0:
+            return None
+        cache[key] = (ts, value)
+        return value
+
+    def _request_detail_cache_put(self, key, result):
+        if key is None or not isinstance(result, dict) or not result.get("ok"):
+            return
+        cache = getattr(self, "_request_detail_cache", None)
+        if not isinstance(cache, dict):
+            cache = self._request_detail_cache = {}
+        cache.pop(key, None)
+        cache[key] = (time.monotonic(), result)
+        while len(cache) > 10:
+            cache.pop(next(iter(cache)))
+
     @_api("GET", "/request")
     async def api_request_detail(self, sid: str, name: str):
         """一轮的完整上下文（模型实际看到的内容）+ 这一轮的调用轨迹。"""
@@ -11078,6 +12233,10 @@ class MultiDecisionPlugin(BasePlugin):
         # v4.76（用户 m05225）：这些同步计算原本全压在事件循环上（实测 1.8–2.6 秒），
         # 期间 5 秒轮询（/window、/decision-rounds、/windows）与 /quote-lookup 一起排队，
         # 看着就像「点一下要等几秒」。拆成 head / 原生消息 / tail 三段，同步段统统丢进线程。
+        cache_key = self._request_detail_cache_key(sid, name)
+        cached = self._request_detail_cache_get(cache_key)
+        if cached is not None:
+            return cached
         try:
             stage = await asyncio.to_thread(self._request_detail_head, sid, name)
             if not stage.get("ok"):
@@ -11085,12 +12244,24 @@ class MultiDecisionPlugin(BasePlugin):
             # 用户 m53816：子代理流程是独立的一条记录，详情只给它自己的过程——
             # 不读原生消息库，也不走回复轮那套投影。
             if stage.get("flow_only"):
-                return {"ok": True, "record": stage["rec"], "trace": None}
+                rec_flow = stage["rec"]
+                try:
+                    rec_flow["plugin_titles"] = self._plugin_titles_for_record(rec_flow)
+                except Exception:
+                    rec_flow["plugin_titles"] = {}
+                return {"ok": True, "record": rec_flow, "trace": None}
             owner_rows = await asyncio.to_thread(read_native_rows, stage["raw_sid"], stage["owner_ids"])
             # 只等 0.6 秒：转发内容取不到不该让整页卡三秒，剩下的丢后台（v4.76）。
-            if await self._refresh_forward_display_proofs(stage["raw_sid"], owner_rows, budget=0.6):
+            pending_proof = await self._refresh_forward_display_proofs(stage["raw_sid"], owner_rows, budget=0.6)
+            if pending_proof:
                 self._spawn_forward_proof_refresh(stage["raw_sid"], owner_rows)
-            return await asyncio.to_thread(self._request_detail_tail, stage, owner_rows)
+            result = await asyncio.to_thread(self._request_detail_tail, stage, owner_rows)
+            # v25 G3：纯读取结果按文件版本缓存在内存里，重复点开/刷新直接返回；
+            # 有转发内容还在后台补抓时不缓存，下一次读会自然拿到补齐后的投影。
+            # 缓存只在内存，不写盘，不改变任何记录或用户数据。
+            if not pending_proof:
+                self._request_detail_cache_put(cache_key, result)
+            return result
         except Exception as exc:
             logger.exception("[multi-decision] 读单轮快照失败 %s/%s", sid, name)
             return {"ok": False, "detail": "%s: %s" % (type(exc).__name__, exc)}
@@ -11450,22 +12621,108 @@ class MultiDecisionPlugin(BasePlugin):
         翻几天前的快照时窗口早就翻过去了。
         """
         out = self._skip_rows_at(rows, items, ts, full=full)
-        bl_mids = {str(r.get("mid") or "") for r in out
-                   if str(r.get("reason") or "") == "blacklist"}
-        bl_mids.discard("")
+        # G8（v20）：通知字段向后兼容透传；旧记录缺字段统一补空串。
+        out = [dict(r,
+                    notice_type=str(r.get("notice_type") or ""),
+                    notice_sub_type=str(r.get("notice_sub_type") or ""),
+                    notice_label=str(r.get("notice_label") or ""),
+                    notice_detail=str(r.get("notice_detail") or ""))
+               for r in out if isinstance(r, dict)]
+        bl_rows = {}
+        for r in out:
+            if str(r.get("reason") or "") != "blacklist":
+                continue
+            mid = str(r.get("mid") or "")
+            if mid and mid not in bl_rows:
+                bl_rows[mid] = r
         marked = set()
-        if bl_mids:
+        if bl_rows:
             for it in items or []:
                 if not isinstance(it, dict):
                     continue
                 mid = display_message_id(it, text_of_content=content_text)
-                if mid and mid in bl_mids:
+                row = bl_rows.get(mid) if mid else None
+                if row is not None:
                     it["skip"] = True
                     it["skip_reason"] = "blacklist"
+                    # 实时窗的历史消息没有 ts，跳过卡左列会空；补上跳过记录的时间。
+                    # 跳过行可能只有 raw 的 [HH:MM]，用同一参考时刻折算后再写回。
+                    if not it.get("ts"):
+                        skip_ts = row.get("ts") or (_skip_stamp_of(row, ts) if ts else 0.0)
+                        if not skip_ts and ts:
+                            skip_ts = _skip_stamp_of(it, ts)
+                        if skip_ts:
+                            it["ts"] = skip_ts
                     marked.add(mid)
         return [r for r in out
                 if str(r.get("reason") or "") != "blacklist"
                 or str(r.get("mid") or "") not in marked]
+
+    def _plugin_titles_for_record(self, rec):
+        """收集注入段里出现的插件 ID，换成插件商店的中文显示名（只读展示，不改记录原文）。"""
+        if not isinstance(rec, dict):
+            return {}
+        generic = {"dynamic_tail", "pm-seg-head", "message", "system", "plugin", "framework", "user",
+                   "role", "persona", "tools", "format", "identity", "memory", "accounts",
+                   "sessions", "chat_env", "time", "reply", "decision"}
+        found = {}
+
+        def add(raw):
+            text = str(raw or "").strip()
+            if not text or len(text) > 160:
+                return
+            text = re.sub(r"^#{1,6}[ \t]+", "", text).strip()
+            base = text.split(":", 1)[0].strip()
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,}$", base):
+                return
+            if base.lower() in generic:
+                return
+            # 只接受像插件 ID 的短串，避免把普通文案标题也拿去查插件。
+            if "-" not in base and "_" not in base and not base.lower().endswith("plugin"):
+                return
+            found.setdefault(base.lower(), base)
+
+        def add_part(p):
+            if not isinstance(p, dict):
+                return
+            add(p.get("source"))
+            add(p.get("name"))
+            txt = p.get("text")
+            if isinstance(txt, str) and len(txt) <= 300000:
+                for m in re.finditer(r"(?m)^[ \t]*#{1,6}[ \t]+([^\r\n]{1,160})", txt):
+                    add(m.group(1))
+
+        def walk(seq):
+            if not isinstance(seq, list):
+                return
+            for item in seq:
+                if isinstance(item, dict):
+                    add_part(item)
+                    if isinstance(item.get("parts"), list):
+                        for sub in item["parts"]:
+                            add_part(sub)
+
+        walk(rec.get("observations"))
+        walk(rec.get("user_prompt_parts"))
+        ri = rec.get("request_input")
+        if isinstance(ri, dict):
+            walk(ri.get("user_prompt_parts"))
+        snap = rec.get("request_snapshot")
+        if isinstance(snap, dict):
+            walk(snap.get("observations"))
+        titles = {}
+        for key, original in found.items():
+            try:
+                name = self._plugin_display_name(original)
+                if (not name or name.lower() == original.lower()) and original.lower() != original:
+                    alt = self._plugin_display_name(original.lower())
+                    if alt and alt.lower() != original.lower():
+                        name = alt
+                if name and name.strip() and name.strip().lower() != original.lower():
+                    titles[key] = name.strip()
+            except Exception:
+                continue
+        return titles
 
     def _request_detail_tail(self, stage: dict, owner_rows) -> dict:
         """原生消息到手后，把快照 / 窗口 / 回复一起投影出来。"""
@@ -11635,7 +12892,13 @@ class MultiDecisionPlugin(BasePlugin):
         _attach_snapshot_decision_timing(rec, trace, window_timing=window_timing)
         _attach_snapshot_context_timing(rec, getattr(self, "window", None), sid,
                                         bot_name=who, raw_sid=raw_sid)
-        return {"ok": True, "record": self._reminders.snapshot(sid, rec), "trace": trace}
+        record = self._reminders.snapshot(sid, rec)
+        try:
+            record["plugin_titles"] = self._plugin_titles_for_record(record)
+        except Exception:
+            logger.debug("[multi-decision] 解析注入插件显示名失败", exc_info=True)
+            record["plugin_titles"] = {}
+        return {"ok": True, "record": record, "trace": trace}
 
     def _trace_of(self, sid: str, data: dict):
         """找这一轮对应的轨迹：优先 event_id，旧记录按时间就近。"""

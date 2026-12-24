@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -77,6 +77,16 @@ _LLM_CALL = contextvars.ContextVar("mdp_probe_llm_call", default=None)
 _EMBED_SLOT = contextvars.ContextVar("mdp_probe_embed_slot", default=None)
 _RERANK_SLOT = contextvars.ContextVar("mdp_probe_rerank_slot", default=None)
 _REGISTRY_CACHE: Dict[str, Any] = {"at": 0.0, "map": {}}
+
+# 宿主 3.5.2 起把模型客户端按 (provider, type, model) 缓存，并在客户端实例上给每个
+# 公开协程/异步生成器方法套一层实例级 guard。实例属性会遮住类级补丁，所以探针除了
+# 包装类方法，还要包住实例上已有的 wrapper。每个包装器带着自己的 active 状态：
+# uninstall 后旧包装器（包括被宿主 guard 闭包攥着的旧函数）立刻退化成直通，不再
+# 往已经停掉的队列里写，也不会让下一次 install 漏记或双算。
+_MDP_PROBE_GLOBALS_MARK = object()
+_MISSING = object()
+_STATE: Dict[str, Any] = {"active": False}
+_PLUGIN: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +269,122 @@ def _is_own_class(cls) -> bool:
     return _plugin_of_module(module) == PLUGIN_ID
 
 
+def _state_live(state) -> bool:
+    try:
+        return isinstance(state, dict) and bool(state.get("active"))
+    except Exception:
+        return False
+
+
+def _probe_wrapper_state(fn):
+    """返回探针包装器自己的状态对象；不是探针包装器（或只是 @wraps 拷贝了属性）返回 None。"""
+    if fn is None:
+        return None
+    try:
+        func = getattr(fn, "__func__", fn)
+        if not callable(func) or not getattr(func, "_mdp_probe", False):
+            return None
+        globals_ = getattr(func, "__globals__", None)
+        # 宿主 guard / 其他插件用 @wraps 包在探针外面时，会把 _mdp_probe 等属性
+        # 一起拷过去；只有真正定义在探针模块里的函数才带这个模块级标记。
+        if not isinstance(globals_, dict) or "_MDP_PROBE_GLOBALS_MARK" not in globals_:
+            return None
+        state = getattr(func, "_mdp_probe_state", None)
+        return state if isinstance(state, dict) else None
+    except Exception:
+        return None
+
+
+def _probe_states_in_chain(fn) -> List[Tuple[Any, dict]]:
+    """沿 __wrapped__ / _mdp_orig 找出链上所有真正的探针包装器及其状态。"""
+    found: List[Tuple[Any, dict]] = []
+    seen = set()
+    node = fn
+    hops = 0
+    while node is not None and hops < 64:
+        hops += 1
+        marker = id(node)
+        if marker in seen:
+            break
+        seen.add(marker)
+        state = _probe_wrapper_state(node)
+        if state is not None:
+            found.append((node, state))
+        nxt = None
+        try:
+            nxt = getattr(node, "__wrapped__", None)
+        except Exception:
+            nxt = None
+        if nxt is None:
+            try:
+                func = getattr(node, "__func__", None)
+                nxt = getattr(func, "__wrapped__", None) if func is not None else None
+            except Exception:
+                nxt = None
+        if nxt is None and state is not None:
+            try:
+                nxt = getattr(node, "_mdp_orig", None)
+            except Exception:
+                nxt = None
+            if nxt is None:
+                try:
+                    func = getattr(node, "__func__", None)
+                    nxt = getattr(func, "_mdp_orig", None) if func is not None else None
+                except Exception:
+                    nxt = None
+        if nxt is None or nxt is node:
+            break
+        node = nxt
+    return found
+
+
+def _deactivate_foreign_states(fn) -> None:
+    """别的模块副本（重载前）或已失效的探针包装器退出记录，避免和当前探针双算。"""
+    for _node, state in _probe_states_in_chain(fn):
+        if state is not _STATE:
+            try:
+                state["active"] = False
+            except Exception:
+                pass
+
+
+def _covered_by_probe(fn) -> bool:
+    for _node, state in _probe_states_in_chain(fn):
+        if state is _STATE and _state_live(state):
+            return True
+    return False
+
+
+def _is_own_probe_wrapper(fn) -> bool:
+    return _probe_wrapper_state(fn) is _STATE
+
+
+def _copy_callable_meta(wrapper, orig) -> None:
+    for name in ("__name__", "__qualname__", "__doc__"):
+        try:
+            value = getattr(orig, name, None)
+            if value is not None:
+                setattr(wrapper, name, value)
+        except Exception:
+            pass
+    try:
+        wrapper.__wrapped__ = orig
+    except Exception:
+        pass
+
+
+def _tag_wrapper(wrapper, orig, state=None):
+    state = _STATE if state is None else state
+    try:
+        wrapper._mdp_probe = True
+        wrapper._mdp_orig = orig
+        wrapper._mdp_probe_state = state
+        _copy_callable_meta(wrapper, orig)
+    except Exception:
+        pass
+    return wrapper
+
+
 # ---------------------------------------------------------------------------
 # 账本：后台线程 + 按月轮转
 # ---------------------------------------------------------------------------
@@ -433,11 +559,12 @@ def _start_writer() -> None:
 
 
 def _enqueue(rec: dict) -> None:
-    if _DATA_DIR is None:
-        return
-    if _WRITER is None or not _WRITER.is_alive():
-        _start_writer()
-    _QUEUE.put_nowait(rec)
+    with _LOCK:
+        if _DATA_DIR is None or not _state_live(_STATE):
+            return
+        if _WRITER is None or not _WRITER.is_alive():
+            _start_writer()
+        _QUEUE.put_nowait(rec)
 
 
 def flush(timeout: float = 2.0) -> bool:
@@ -543,7 +670,7 @@ def _safe_record(client, kind, started, resp=None, ok=True, nested=False,
                  usage=None, chars=None, tokens=None, model=None) -> None:
     """所有记录逻辑的唯一入口：任何异常都只记 debug，绝不影响原调用。"""
     try:
-        if nested or not _ENABLED:
+        if nested or not _ENABLED or not _state_live(_STATE):
             return
         plugin = _caller_plugin()
         if plugin == PLUGIN_ID:
@@ -614,125 +741,259 @@ def _inside_client(call):
         _DEPTH.reset(depth)
 
 
-def _make_chat_wrapper(orig):
-    async def wrapper(self, *args, **kwargs):
-        nested = _DEPTH.get() > 0
-        call = _llm_call()
-        started = time.perf_counter()
+def _native_stream_of(orig) -> bool:
+    """Only the parser using these helpers reads usage on non-empty choices and
+    flushes pending counts after EOF. A legacy provider can coexist with it.
+
+    Instance wrappers sit outside a host guard, so walk __wrapped__ down to the
+    real client method instead of only looking at the outermost globals."""
+    seen = set()
+    node = orig
+    hops = 0
+    while node is not None and hops < 32:
+        hops += 1
+        marker = id(node)
+        if marker in seen:
+            break
+        seen.add(marker)
         try:
-            with _inside_client(call):
-                resp = await orig(self, *args, **kwargs)
-        except BaseException:
-            _record_quietly(self, "llm", started, ok=False, nested=nested)
-            raise
-        if nested:
-            _merge_response(call.counts, resp)
-            return resp
-        if _ENABLED:
+            func = getattr(node, "__func__", node)
+            provider = getattr(func, "__globals__", None) or {}
+            if (provider.get("__name__") == "core.provider.openai_compatible"
+                    and callable(provider.get("extract_openai_usage"))
+                    and callable(getattr(provider.get("TokenUsage"), "merge", None))):
+                return True
+        except Exception:
+            pass
+        try:
+            nxt = getattr(node, "__wrapped__", None)
+        except Exception:
+            nxt = None
+        if nxt is None:
             try:
-                request = args[0] if args else kwargs.get("request")
-                if observe_response(request, self, resp, started):
-                    return resp  # native telemetry owns this call, not the invoking plugin
+                nxt = getattr(node, "_mdp_orig", None)
+            except Exception:
+                nxt = None
+        if nxt is None or nxt is node:
+            break
+        node = nxt
+    return False
+
+
+async def _run_chat(client, invoke, args, kwargs, state):
+    if not _state_live(state):
+        return await invoke()
+    nested = _DEPTH.get() > 0
+    call = _llm_call()
+    started = time.perf_counter()
+    try:
+        with _inside_client(call):
+            resp = await invoke()
+    except BaseException:
+        _record_quietly(client, "llm", started, ok=False, nested=nested)
+        raise
+    if nested:
+        _merge_response(call.counts, resp)
+        return resp
+    if _ENABLED:
+        try:
+            request = args[0] if args else kwargs.get("request")
+            if observe_response(request, client, resp, started):
+                return resp  # native telemetry owns this call, not the invoking plugin
+        except Exception:
+            logger.debug("[multi-decision] 子代理请求归属不可用", exc_info=True)
+    _record_quietly(client, "llm", started, resp=resp, usage=call.counts)
+    return resp
+
+
+def _make_chat_wrapper(orig, state=None):
+    state = _STATE if state is None else state
+
+    async def wrapper(self, *args, **kwargs):
+        async def invoke():
+            return await orig(self, *args, **kwargs)
+
+        return await _run_chat(self, invoke, args, kwargs, state)
+
+    return wrapper
+
+
+def _make_instance_chat_wrapper(orig, client, state=None):
+    state = _STATE if state is None else state
+
+    async def wrapper(*args, **kwargs):
+        async def invoke():
+            return await orig(*args, **kwargs)
+
+        return await _run_chat(client, invoke, args, kwargs, state)
+
+    return wrapper
+
+
+async def _iter_stream(client, open_stream, args, kwargs, state, native):
+    if not _state_live(state):
+        stream = open_stream()
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await _close_stream_quietly(stream)
+        return
+    nested = _DEPTH.get() > 0
+    call = _llm_call(native)
+    started = time.perf_counter()
+    request = args[0] if args else kwargs.get("request")
+    ok = True
+    stream = None
+    try:
+        stream = open_stream().__aiter__()
+        while True:
+            # Do not leak the client depth into the consumer between chunks.
+            with _inside_client(call):
+                try:
+                    chunk = await stream.__anext__()
+                except StopAsyncIteration:
+                    stream = None
+                    break
+            if _merge_usage(call.counts, _field_of(chunk, "usage")):
+                call.choice_reported = True
+            yield chunk
+    except GeneratorExit:
+        raise
+    except BaseException:
+        ok = False
+        raise
+    finally:
+        if stream is not None:
+            await _close_stream_quietly(stream)
+        if not nested and _ENABLED and _state_live(state):
+            # The executor computes response_time_ms only after EOF. Leave
+            # the native row unconfirmed rather than guessing its signature.
+            try:
+                child = subagent_for_request(request)
             except Exception:
                 logger.debug("[multi-decision] 子代理请求归属不可用", exc_info=True)
-        _record_quietly(self, "llm", started, resp=resp, usage=call.counts)
-        return resp
-
-    return wrapper
-
-
-def _make_stream_wrapper(orig):
-    # Only the parser using these helpers reads usage on non-empty choices and
-    # flushes pending counts after EOF. A legacy provider can coexist with it.
-    provider = getattr(orig, "__globals__", {})
-    native = (provider.get("__name__") == "core.provider.openai_compatible"
-              and callable(provider.get("extract_openai_usage"))
-              and callable(getattr(provider.get("TokenUsage"), "merge", None)))
-
-    async def wrapper(self, *args, **kwargs):
-        nested = _DEPTH.get() > 0
-        call = _llm_call(native)
-        started = time.perf_counter()
-        request = args[0] if args else kwargs.get("request")
-        ok = True
-        stream = None
-        try:
-            stream = orig(self, *args, **kwargs).__aiter__()
-            while True:
-                # Do not leak the client depth into the consumer between chunks.
-                with _inside_client(call):
-                    try:
-                        chunk = await stream.__anext__()
-                    except StopAsyncIteration:
-                        stream = None
-                        break
-                if _merge_usage(call.counts, _field_of(chunk, "usage")):
-                    call.choice_reported = True
-                yield chunk
-        except GeneratorExit:
-            raise
-        except BaseException:
-            ok = False
-            raise
-        finally:
-            if stream is not None:
-                await _close_stream_quietly(stream)
-            if not nested and _ENABLED:
-                # The executor computes response_time_ms only after EOF. Leave
-                # the native row unconfirmed rather than guessing its signature.
+                child = None
+            if child is None:
+                _record_quietly(client, "llm", started, ok=ok, usage=call.counts)
+            else:
+                # 用户 m35627 图4：流式子代理也记精确用量，别再退回时间窗估算。
                 try:
-                    child = subagent_for_request(request)
+                    observe_stream(child, client, call.counts, started)
                 except Exception:
-                    logger.debug("[multi-decision] 子代理请求归属不可用", exc_info=True)
-                    child = None
-                if child is None:
-                    _record_quietly(self, "llm", started, ok=ok, usage=call.counts)
-                else:
-                    # 用户 m35627 图4：流式子代理也记精确用量，别再退回时间窗估算。
-                    try:
-                        observe_stream(child, self, call.counts, started)
-                    except Exception:
-                        logger.debug("[multi-decision] 流式子代理用量归属不可用", exc_info=True)
+                    logger.debug("[multi-decision] 流式子代理用量归属不可用", exc_info=True)
+
+
+def _make_stream_wrapper(orig, state=None):
+    state = _STATE if state is None else state
+    native = _native_stream_of(orig)
+
+    async def wrapper(self, *args, **kwargs):
+        inner = _iter_stream(
+            self, lambda: orig(self, *args, **kwargs), args, kwargs, state, native)
+        async with aclosing(inner) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     return wrapper
 
 
-def _make_embed_wrapper(orig):
-    async def wrapper(self, *args, **kwargs):
-        started = time.perf_counter()
-        chars = _embed_chars(args, kwargs)
-        slot = {"tokens": None, "chars": chars}
-        token = _EMBED_SLOT.set(slot)
-        try:
-            result = await orig(self, *args, **kwargs)
-        except BaseException:
-            _record_quietly(self, "embed", started, ok=False, chars=chars)
-            raise
-        finally:
-            _EMBED_SLOT.reset(token)
-        _record_quietly(self, "embed", started, ok=True, chars=chars,
-                     tokens=slot.get("tokens"))
-        return result
+def _make_instance_stream_wrapper(orig, client, state=None):
+    state = _STATE if state is None else state
+    native = _native_stream_of(orig)
+
+    async def wrapper(*args, **kwargs):
+        inner = _iter_stream(
+            client, lambda: orig(*args, **kwargs), args, kwargs, state, native)
+        async with aclosing(inner) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     return wrapper
 
 
-def _make_rerank_wrapper(orig):
+async def _run_embed(client, invoke, args, kwargs, state):
+    if not _state_live(state):
+        return await invoke()
+    started = time.perf_counter()
+    chars = _embed_chars(args, kwargs)
+    slot = {"tokens": None, "chars": chars}
+    token = _EMBED_SLOT.set(slot)
+    try:
+        result = await invoke()
+    except BaseException:
+        _record_quietly(client, "embed", started, ok=False, chars=chars)
+        raise
+    finally:
+        _EMBED_SLOT.reset(token)
+    _record_quietly(client, "embed", started, ok=True, chars=chars,
+                    tokens=slot.get("tokens"))
+    return result
+
+
+def _make_embed_wrapper(orig, state=None):
+    state = _STATE if state is None else state
+
     async def wrapper(self, *args, **kwargs):
-        started = time.perf_counter()
-        chars = _rerank_chars(args, kwargs)
-        slot = {"tokens": None, "chars": chars}
-        token = _RERANK_SLOT.set(slot)
-        try:
-            result = await orig(self, *args, **kwargs)
-        except BaseException:
-            _record_quietly(self, "rerank", started, ok=False, chars=chars)
-            raise
-        finally:
-            _RERANK_SLOT.reset(token)
-        _record_quietly(self, "rerank", started, ok=True, chars=chars,
-                     tokens=slot.get("tokens"))
-        return result
+        async def invoke():
+            return await orig(self, *args, **kwargs)
+
+        return await _run_embed(self, invoke, args, kwargs, state)
+
+    return wrapper
+
+
+def _make_instance_embed_wrapper(orig, client, state=None):
+    state = _STATE if state is None else state
+
+    async def wrapper(*args, **kwargs):
+        async def invoke():
+            return await orig(*args, **kwargs)
+
+        return await _run_embed(client, invoke, args, kwargs, state)
+
+    return wrapper
+
+
+async def _run_rerank(client, invoke, args, kwargs, state):
+    if not _state_live(state):
+        return await invoke()
+    started = time.perf_counter()
+    chars = _rerank_chars(args, kwargs)
+    slot = {"tokens": None, "chars": chars}
+    token = _RERANK_SLOT.set(slot)
+    try:
+        result = await invoke()
+    except BaseException:
+        _record_quietly(client, "rerank", started, ok=False, chars=chars)
+        raise
+    finally:
+        _RERANK_SLOT.reset(token)
+    _record_quietly(client, "rerank", started, ok=True, chars=chars,
+                    tokens=slot.get("tokens"))
+    return result
+
+
+def _make_rerank_wrapper(orig, state=None):
+    state = _STATE if state is None else state
+
+    async def wrapper(self, *args, **kwargs):
+        async def invoke():
+            return await orig(self, *args, **kwargs)
+
+        return await _run_rerank(self, invoke, args, kwargs, state)
+
+    return wrapper
+
+
+def _make_instance_rerank_wrapper(orig, client, state=None):
+    state = _STATE if state is None else state
+
+    async def wrapper(*args, **kwargs):
+        async def invoke():
+            return await orig(*args, **kwargs)
+
+        return await _run_rerank(client, invoke, args, kwargs, state)
 
     return wrapper
 
@@ -763,6 +1024,19 @@ def _record_embed_sdk(resp, args, kwargs) -> None:
                  tokens=(inp, 0, 0), model=str(model or ""))
 
 
+def _patch_target_base(target, attr):
+    """取类级补丁该包住的方法：已在探针里就跳过，旧副本的探针包装器先停用并拆掉。"""
+    try:
+        orig = getattr(target, attr, None)
+    except Exception:
+        return None, False
+    if orig is None or not callable(orig):
+        return None, False
+    if _covered_by_probe(orig):
+        return None, False
+    return _unwrap_probe_for_replace(orig), True
+
+
 def _install_openai_patch() -> bool:
     try:
         import openai  # noqa: F401
@@ -770,11 +1044,14 @@ def _install_openai_patch() -> bool:
     except Exception:
         logger.debug("[multi-decision] 用量探针跳过 openai 嵌入补丁（导入失败）")
         return False
-    orig = getattr(AsyncEmbeddings, "create", None)
-    if orig is None or getattr(orig, "_mdp_probe", False):
+    orig, ok = _patch_target_base(AsyncEmbeddings, "create")
+    if not ok:
         return False
+    state = _STATE
 
     async def wrapper(self, *args, **kwargs):
+        if not _state_live(state):
+            return await orig(self, *args, **kwargs)
         resp = await orig(self, *args, **kwargs)
         try:
             _record_embed_sdk(resp, args, kwargs)
@@ -782,8 +1059,7 @@ def _install_openai_patch() -> bool:
             logger.debug("[multi-decision] 用量探针记录嵌入失败（已忽略）", exc_info=True)
         return resp
 
-    wrapper._mdp_probe = True
-    wrapper._mdp_orig = orig
+    _tag_wrapper(wrapper, orig, state)
     try:
         AsyncEmbeddings.create = wrapper
     except Exception:
@@ -921,11 +1197,14 @@ def _install_chat_patch() -> bool:
     except Exception:
         logger.debug("[multi-decision] 用量探针跳过 openai 对话补丁（导入失败）")
         return False
-    orig = getattr(AsyncCompletions, "create", None)
-    if orig is None or getattr(orig, "_mdp_probe", False):
+    orig, ok = _patch_target_base(AsyncCompletions, "create")
+    if not ok:
         return False
+    state = _STATE
 
     async def wrapper(self, *args, **kwargs):
+        if not _state_live(state):
+            return await orig(self, *args, **kwargs)
         if kwargs.get("stream"):
             call = _LLM_CALL.get()
             if _DEPTH.get() <= 0 or (call and call.native_stream):
@@ -956,8 +1235,7 @@ def _install_chat_patch() -> bool:
             logger.debug("[multi-decision] 用量探针记录对话失败（已忽略）", exc_info=True)
         return resp
 
-    wrapper._mdp_probe = True
-    wrapper._mdp_orig = orig
+    _tag_wrapper(wrapper, orig, state)
     try:
         AsyncCompletions.create = wrapper
     except Exception:
@@ -1035,11 +1313,14 @@ def _install_httpx_patch() -> bool:
     except Exception:
         logger.debug("[multi-decision] 用量探针跳过 httpx 排序补丁（导入失败）")
         return False
-    orig = getattr(httpx.AsyncClient, "send", None)
-    if orig is None or getattr(orig, "_mdp_probe", False):
+    orig, ok = _patch_target_base(httpx.AsyncClient, "send")
+    if not ok:
         return False
+    state = _STATE
 
     async def wrapper(self, request, *args, **kwargs):
+        if not _state_live(state):
+            return await orig(self, request, *args, **kwargs)
         resp = await orig(self, request, *args, **kwargs)
         try:
             _record_rerank_http(request, resp)
@@ -1047,8 +1328,7 @@ def _install_httpx_patch() -> bool:
             logger.debug("[multi-decision] 用量探针记录排序失败（已忽略）", exc_info=True)
         return resp
 
-    wrapper._mdp_probe = True
-    wrapper._mdp_orig = orig
+    _tag_wrapper(wrapper, orig, state)
     try:
         httpx.AsyncClient.send = wrapper
     except Exception:
@@ -1085,20 +1365,44 @@ def _target_key(cls, attr) -> str:
     return (module + "." + qual + "." + attr).strip(".")
 
 
+def _unwrap_probe_for_replace(orig):
+    """把旧探针包装器停用并退回它包着的方法；不是探针包装器时原样返回。"""
+    base = orig
+    if _probe_wrapper_state(base) is not None:
+        _deactivate_foreign_states(base)
+        for _ in range(8):
+            if _probe_wrapper_state(base) is None:
+                break
+            nxt = None
+            try:
+                nxt = getattr(base, "_mdp_orig", None)
+            except Exception:
+                nxt = None
+            if nxt is None:
+                try:
+                    nxt = getattr(base, "__wrapped__", None)
+                except Exception:
+                    nxt = None
+            if nxt is None or nxt is base:
+                break
+            base = nxt
+    _deactivate_foreign_states(base)
+    return base
+
+
 def _wrap_method(cls, attr, kind, factory) -> bool:
     try:
         orig = cls.__dict__.get(attr)
     except Exception:
         return False
-    if orig is None or not callable(orig) or getattr(orig, "_mdp_probe", False):
+    if orig is None or not callable(orig):
         return False
+    if _covered_by_probe(orig):
+        return False
+    orig = _unwrap_probe_for_replace(orig)
     try:
         wrapper = factory(orig)
-        wrapper._mdp_probe = True
-        wrapper._mdp_orig = orig
-        wrapper.__name__ = getattr(orig, "__name__", attr)
-        wrapper.__qualname__ = getattr(orig, "__qualname__", attr)
-        wrapper.__doc__ = getattr(orig, "__doc__", None)
+        _tag_wrapper(wrapper, orig, _STATE)
         setattr(cls, attr, wrapper)
     except Exception:
         logger.debug("[multi-decision] 用量探针包装 %s.%s 失败（已忽略）"
@@ -1151,6 +1455,174 @@ def _wrap_rerank_classes() -> int:
     return count
 
 
+def _own_vars(obj):
+    try:
+        data = object.__getattribute__(obj, "__dict__")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _candidate_managers() -> List[Any]:
+    candidates: List[Any] = []
+    seen = set()
+
+    def add(obj):
+        if obj is None:
+            return
+        try:
+            marker = id(obj)
+        except Exception:
+            return
+        if marker in seen:
+            return
+        seen.add(marker)
+        candidates.append(obj)
+
+    plugin = _PLUGIN
+    if plugin is not None:
+        try:
+            ctx = getattr(plugin, "ctx", None)
+        except Exception:
+            ctx = None
+        if ctx is not None:
+            for attr in ("provider_mgr", "provider_manager"):
+                try:
+                    add(getattr(ctx, attr, None))
+                except Exception:
+                    pass
+        for attr in ("_provider_mgr", "provider_mgr"):
+            try:
+                add(getattr(plugin, attr, None))
+            except Exception:
+                pass
+    # 宿主单例：不强行 import，已经加载时直接取 _instance；老宿主/假宿主没有就跳过。
+    try:
+        mod = sys.modules.get("core.provider.provider_manager")
+    except Exception:
+        mod = None
+    if mod is not None:
+        try:
+            cls = getattr(mod, "ProviderManager", None)
+            if isinstance(cls, type):
+                add(getattr(cls, "_instance", None))
+        except Exception:
+            pass
+    return candidates
+
+
+def _iter_cached_clients() -> List[Any]:
+    """宿主 3.5.2 的 ProviderManager._model_clients：取一份快照，找不到就当空。
+
+    写线程 30 秒 rescan 与宿主事件循环没有共享锁：快照恰好撞上缓存增删时按空
+    跳过，下一轮再补；安装后新建的客户端由类级补丁经宿主 guard 捕获，不依赖这轮
+    扫描，所以这里只做有界重试之外的尽力而为，不引入额外锁。
+    """
+    clients: List[Any] = []
+    seen = set()
+    for manager in _candidate_managers():
+        try:
+            cache = getattr(manager, "_model_clients", None)
+        except Exception:
+            cache = None
+        if cache is None:
+            continue
+        try:
+            values = list(cache.values())
+        except Exception:
+            try:
+                values = list(cache)
+            except Exception:
+                continue
+        for client in values:
+            try:
+                marker = id(client)
+            except Exception:
+                continue
+            if client is None or marker in seen:
+                continue
+            seen.add(marker)
+            clients.append(client)
+    return clients
+
+
+def _client_kind(client):
+    for name, kind in (("LLMModelClient", "llm"),
+                       ("EmbeddingModelClient", "embed"),
+                       ("RerankModelClient", "rerank")):
+        try:
+            base = compat.client_base(name)
+            if base is not None and isinstance(client, base):
+                return kind
+        except Exception:
+            continue
+    return None
+
+
+def _instance_factories(kind):
+    if kind == "llm":
+        return (("chat", _make_instance_chat_wrapper),
+                ("chat_stream", _make_instance_stream_wrapper))
+    if kind == "embed":
+        return (("embed", _make_instance_embed_wrapper),)
+    if kind == "rerank":
+        return (("rerank", _make_instance_rerank_wrapper),)
+    return ()
+
+
+def _wrap_instance_client(client) -> int:
+    """给缓存里的客户端实例方法补探针（实例级 guard 会遮住类级补丁）。"""
+    try:
+        if _is_own_class(type(client)):
+            return 0
+    except Exception:
+        return 0
+    kind = _client_kind(client)
+    if kind is None:
+        return 0
+    namespace = _own_vars(client)
+    if namespace is None:
+        return 0
+    count = 0
+    for attr, factory in _instance_factories(kind):
+        try:
+            current_raw = namespace.get(attr, _MISSING)
+            if current_raw is _MISSING or not callable(current_raw):
+                # 没有实例级 wrapper 时类级补丁已经覆盖，不在实例上新增遮罩。
+                continue
+            if _covered_by_probe(current_raw):
+                continue
+            _deactivate_foreign_states(current_raw)
+            orig_callable = getattr(client, attr)
+            if not callable(orig_callable):
+                continue
+            wrapper = factory(orig_callable, client, _STATE)
+            _tag_wrapper(wrapper, orig_callable, _STATE)
+            setattr(client, attr, wrapper)
+        except Exception:
+            logger.debug("[multi-decision] 用量探针包装缓存客户端 %s.%s 失败（已忽略）"
+                         % (getattr(type(client), "__name__", "?"), attr), exc_info=True)
+            continue
+        _ORIGINALS.append((client, attr, current_raw))
+        _WRAPPED[_instance_target_key(client, attr)] = kind
+        count += 1
+    return count
+
+
+def _instance_target_key(client, attr) -> str:
+    """缓存客户端实例包装的状态键；带模型键区分同类不同模型，且天然幂等。"""
+    base = _target_key(type(client), attr)
+    model_key, _name = _model_of(client)
+    return base + "#instance" + ((":" + model_key) if model_key else "")
+
+
+def _wrap_cached_clients() -> int:
+    count = 0
+    for client in _iter_cached_clients():
+        count += _wrap_instance_client(client)
+    return count
+
+
 def _wrap_all() -> int:
     count = 0
     count += _wrap_llm_classes()
@@ -1162,6 +1634,7 @@ def _wrap_all() -> int:
         count += 1
     if _install_httpx_patch():
         count += 1
+    count += _wrap_cached_clients()
     return count
 
 
@@ -1230,16 +1703,21 @@ def register_openai_retry_logging():
 
 
 def install(plugin=None, data_dir=None, enabled=True) -> Dict[str, Any]:
-    """装探针。幂等：重复调用只补扫新子类，不会套娃。"""
-    global _INSTALLED, _DATA_DIR, _ENABLED
+    """装探针。幂等：重复调用只补扫新子类/新缓存客户端，不会套娃。"""
+    global _INSTALLED, _DATA_DIR, _ENABLED, _PLUGIN
     with _LOCK:
         _ENABLED = bool(enabled)
+        if plugin is not None:
+            _PLUGIN = plugin
         if data_dir is not None:
             _DATA_DIR = Path(data_dir)
         elif _DATA_DIR is None:
             _DATA_DIR = _resolve_data_dir(plugin)
         if _DATA_DIR is None:
             logger.warning("[multi-decision] 用量探针拿不到数据目录，只包不记")
+        # 先把状态标成 active，再补包装类/实例/传输层；重装时这也会把此前同一模块
+        # 留下、被宿主 guard 攥着的旧包装器一起唤回，避免缓存客户端漏记。
+        _STATE["active"] = True
         _start_writer()
         if _INSTALLED:
             _wrap_all()
@@ -1250,20 +1728,28 @@ def install(plugin=None, data_dir=None, enabled=True) -> Dict[str, Any]:
 
 
 def uninstall() -> None:
-    """还原所有原方法，并把队列里剩下的记录写完。"""
-    global _INSTALLED, _WRITER, _WRITER_STOP
+    """还原所有原方法，并把队列里剩下的记录写完。
+
+    先停用本代状态：被宿主实例 guard 闭包攥着、拆不下来的旧探针包装器也会立刻
+    退化成直通，不再往停掉的队列里写；再把类/实例/传输层补丁逐个还原。
+    """
+    global _INSTALLED, _WRITER, _WRITER_STOP, _PLUGIN
     with _LOCK:
-        for cls, attr, orig in reversed(_ORIGINALS):
+        _STATE["active"] = False
+        for target, attr, orig in reversed(_ORIGINALS):
             try:
-                current = getattr(cls, attr, None)
-                if current is not None and getattr(current, "_mdp_probe", False):
-                    setattr(cls, attr, orig)
+                current = getattr(target, attr, None)
+                if current is not None and _is_own_probe_wrapper(current):
+                    setattr(target, attr, orig)
             except Exception:
+                label = target if isinstance(target, type) else type(target)
                 logger.debug("[multi-decision] 用量探针还原 %s.%s 失败（已忽略）"
-                             % (getattr(cls, "__name__", "?"), attr), exc_info=True)
+                             % (getattr(label, "__name__", "?"), attr),
+                             exc_info=True)
         _ORIGINALS.clear()
         _WRAPPED.clear()
         _INSTALLED = False
+        _PLUGIN = None
         stop = _WRITER_STOP
         writer = _WRITER
         _WRITER = None

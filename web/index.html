@@ -78,8 +78,8 @@
 })();
 </script>
 <style>
-:root{--bg:#f6f8fc;--card:#fff;--line:#e3e9f3;--text:#1f2937;--muted:#6b7280;--accent:#3b82f6;--reload:#7c3aed;--reload-soft:rgba(124,58,237,.10);--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;--soft:rgba(127,127,127,.08);}
-html[data-theme="dark"]{--bg:#0f172a;--card:#16213a;--line:#26344f;--text:#e5edff;--muted:#93a4c4;--accent:#60a5fa;--reload:#a78bfa;--reload-soft:rgba(167,139,250,.16);--ok:#34d399;--warn:#fbbf24;--bad:#f87171;--soft:rgba(255,255,255,.06);}
+:root{--bg:#f6f8fc;--card:#fff;--line:#e3e9f3;--thumbsplit:rgba(59,130,246,.46);--text:#1f2937;--muted:#6b7280;--accent:#3b82f6;--reload:#7c3aed;--reload-soft:rgba(124,58,237,.10);--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;--soft:rgba(127,127,127,.08);}
+html[data-theme="dark"]{--bg:#0f172a;--card:#16213a;--line:#26344f;--thumbsplit:rgba(96,165,250,.58);--text:#e5edff;--muted:#93a4c4;--accent:#60a5fa;--reload:#a78bfa;--reload-soft:rgba(167,139,250,.16);--ok:#34d399;--warn:#fbbf24;--bad:#f87171;--soft:rgba(255,255,255,.06);}
 html[data-theme="dark"] .list .it:hover{background:rgba(255,255,255,.10);}
 *{box-sizing:border-box;}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
@@ -286,8 +286,8 @@ html[data-theme="dark"] .tag.flow{background:rgba(99,102,241,.2);color:#a5b4fc;b
 /* v3.62（用户 m18059 第 6 条）：右栏的 grid item 默认 min-width:auto，走势图柱子一多就被撑宽
    （容器跟着内容长，永远滚不动）。压成 0，让 .trend 在自己的框里横向滚动。 */
 .split > *{min-width:0;}
-.list{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:auto;
-  max-height:calc(100vh - 24px);position:sticky;top:12px;}
+/* 用户 m34560：左侧会话列表随内容完整展开，不再自己限高和吸顶滚动；窄屏限高规则仍在下方的媒体查询里。 */
+.list{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:auto;}
 /* 用户 m03397：夜间模式下系统那根白底灰块的滚动条太扎眼。换成细的、内缩的圆头，
    轨道透明，跟卡片同色；白天模式保持系统默认。注意不能写 scrollbar-width:thin，
    Chromium 一旦看到它就会忽略 ::-webkit-scrollbar，等于没做（settings 页踩过）。 */
@@ -315,7 +315,7 @@ html[data-theme="dark"]::-webkit-scrollbar-thumb:hover{background:rgba(255,255,2
    它是唯一还看得见的运行指示，所以必须常显、悬停给具体状态。 */
 .list .it .stripe{position:absolute;left:0;top:0;bottom:0;width:3px;border-radius:3px 0 0 3px;
   background:transparent;transition:background .2s,opacity .2s;}
-.list .it.active .stripe{background:#3b82f6;}
+.list .it.active .stripe:not(.ok):not(.wait):not(.bad){background:#3b82f6;}
 .list .it.off .stripe{background:#c4cad5;}
 .list .it .stripe.ok{background:#10b981;animation:stripePulse 1.6s ease-in-out infinite;}
 .list .it .stripe.wait{background:#3b82f6;}
@@ -397,9 +397,12 @@ html[data-theme="dark"] .list .it .cfg.st .chip.on.hi-dec{background:rgba(167,13
 /* 用户 m08226 第 2 条：关着的标签也要有底，不然一排虚线框在浅色卡片上像漏画的。
    倒计时胶囊的数字用等宽，秒数往下减的时候宽度不跳。 */
 .list .it .cfg.st .chip.off{color:var(--muted);opacity:.85;}
+/* v5.00（用户 图1）：私聊第三行的「窗口 20/80」是中性实底胶囊，塞进状态行后不能跟着变成
+   虚线灰框（plain 只认非 off 的，关掉的「窗口关」照旧是灰虚线）。 */
+.list .it .cfg.st .chip.plain:not(.off){border-style:none;background:var(--soft);color:var(--text);opacity:1;}
 .list .it .cfg.st .chip[data-eta]{font-variant-numeric:tabular-nums;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;}
 .list .it .row2{display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;margin-top:7px;min-height:16px;}
-.list .it .row2 .st{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
+.list .it .row2 .st,.list .it .cfg .st{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
 .list .it .row2 .subagent-time{max-width:100%;overflow-wrap:anywhere;color:var(--ok);font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;}
 .list .it .row2 .subagent-time:empty{display:none;}
 .list .it .row2 .hint{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--text);}
@@ -538,7 +541,7 @@ html[data-theme="dark"] .sumout{border-color:rgba(167,139,250,.34);background:rg
 .mgrp > .mc.skip .mc-bd{padding-top:4px;}
 .skip-ph{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:22px;}
 .skip-ph .skip-icon{flex:none;font-size:12px;line-height:1;opacity:.9;}
-.skip-ph .skip-t{flex:1 1 auto;min-width:0;font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.skip-ph .skip-t{flex:0 1 auto;min-width:0;font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .skip-ph .chb{flex:none;}
 .skip-ph .mini{flex:none;font-size:11px;line-height:16px;padding:0 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);cursor:pointer;}
 .skip-ph .mini:hover{border-color:var(--accent);color:var(--accent);}
@@ -561,6 +564,52 @@ html[data-theme="dark"] .sumout{border-color:rgba(167,139,250,.34);background:rg
 .context-fold > summary .mgrp-hd{padding:4px 0;flex:1;min-width:0;grid-template-columns:26px minmax(0,1fr);}
 .context-fold > summary .gh-info{min-width:0;}
 .context-fold[open] > summary .gh-nm{white-space:normal;overflow-wrap:anywhere;}
+/* 图8：记录详情 ①–⑥ 统一成整条可点的卡片行（与工具定义同一副样子）。 */
+.record-sec-fold{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:8px 0;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.04);}
+.record-sec-fold > summary{display:flex;align-items:center;gap:7px;min-height:38px;padding:0 12px;list-style:none;cursor:pointer;font-size:12.5px;color:var(--text);}
+.record-sec-fold > summary::-webkit-details-marker{display:none;}
+.record-sec-fold > summary::before{content:"▸";flex:none;color:var(--muted);font-size:11px;line-height:1;}
+.record-sec-fold[open] > summary::before{content:"▾";}
+.record-sec-fold > summary:hover{background:var(--soft);}
+.record-sec-fold > summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}
+.record-sec-fold .record-sec-title{font-weight:600;flex:none;white-space:nowrap;}
+.record-sec-fold > summary .dim{flex:0 1 auto;min-width:0;font-weight:400;font-size:11.5px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere;}
+.record-sec-fold > summary .tk{flex:none;}
+.record-sec-fold > summary .context-action{flex:none;margin-left:auto;font-weight:500;font-size:11.5px;color:var(--accent);}
+.record-sec-fold > .scroll{padding:8px 12px 12px;border-top:1px solid var(--line);max-height:62vh;overflow:auto;}
+.record-tool-call + .record-tool-call{border-top:1px dashed var(--line);margin-top:8px;padding-top:8px;}
+.record-tool-call-hd{font-size:12px;font-weight:600;margin:2px 0 4px;}
+.record-tool-call-hd .dim{font-weight:400;color:var(--muted);}
+.record-tool-call .context-sources{display:block;font-size:11.5px;color:var(--muted);line-height:1.6;}
+.record-tool-call pre.rawblk{margin:6px 0 0;max-height:44vh;overflow:auto;}
+.record-tool-defs{display:flex;flex-direction:column;gap:5px;margin-top:6px;}
+.record-tool-def{background:var(--soft);border:1px solid var(--line);border-radius:7px;overflow:hidden;}
+.record-tool-def > summary{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:5px 8px;cursor:pointer;list-style:none;font-size:12px;color:var(--text);}
+.record-tool-def > summary::-webkit-details-marker{display:none;}
+.record-tool-def > summary::before{content:"▸";flex:none;color:var(--muted);font-size:10px;line-height:1;}
+.record-tool-def[open] > summary::before{content:"▾";}
+.rtd-name{font-weight:600;color:var(--accent);word-break:break-word;}
+.rtd-chars{flex:none;font-size:10.5px;line-height:15px;color:var(--muted);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:0 6px;}
+.rtd-psum{min-width:0;font-size:11px;color:var(--muted);overflow-wrap:anywhere;}
+.rtd-strict{flex:none;font-size:10px;line-height:15px;border-radius:999px;padding:0 6px;color:#7c3aed;border:1px solid rgba(124,58,237,.35);background:rgba(124,58,237,.08);}
+.rtd-body{padding:6px 9px 8px;border-top:1px solid var(--line);}
+.rtd-desc{font-size:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word;margin-bottom:5px;}
+.rtd-params{display:flex;flex-direction:column;gap:4px;}
+.rtd-param{border:1px solid var(--line);border-radius:6px;background:var(--card);padding:4px 6px;}
+.rtd-param-hd{display:flex;align-items:center;gap:5px;flex-wrap:wrap;}
+.rtd-pname{font-family:ui-monospace,Consolas,monospace;font-weight:600;font-size:11.5px;color:var(--text);}
+.rtd-type{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;line-height:15px;border-radius:5px;padding:0 5px;color:#0369a1;background:rgba(14,165,233,.10);border:1px solid rgba(14,165,233,.28);}
+.rtd-req{font-size:10px;line-height:15px;border-radius:999px;padding:0 5px;}
+.rtd-req.on{color:#b91c1c;background:rgba(229,72,77,.10);border:1px solid rgba(229,72,77,.32);font-weight:600;}
+.rtd-req.off{color:var(--muted);background:var(--soft);border:1px solid var(--line);}
+.rtd-pdesc{font-size:11.5px;line-height:1.55;color:var(--muted);word-break:break-word;margin-top:2px;}
+.rtd-penum{font-size:11px;line-height:1.5;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;}
+.rtd-empty{font-size:11.5px;color:var(--muted);}
+.record-tool-raw{margin-top:6px;}
+.record-tool-raw > summary{cursor:pointer;color:var(--accent);font-size:11.5px;line-height:18px;list-style:none;}
+.record-tool-raw > summary::-webkit-details-marker{display:none;}
+.record-tool-raw > summary::before{content:"▸ ";font-size:10px;}
+.record-tool-raw[open] > summary::before{content:"▾ ";}
 .context-fold > .mc.seg .mc-hd,.context-fold > .mc.seg .segname,.context-fold > .mc.seg .segbox{overflow-wrap:anywhere;min-width:0;}
 .mc.seg pre.rawtxt,.mc.skip pre.rawtxt{white-space:pre-wrap;overflow-wrap:anywhere;max-height:none;margin:0;}
 .mc.skip .skip-ph .chb{max-width:100%;white-space:normal;overflow-wrap:anywhere;}
@@ -665,6 +714,18 @@ html[data-theme="dark"] .mgrp.blk{border-color:rgba(203,213,225,.45);}
    跟正文区分开——这些消息收到了但没发给模型，①②③ 里都找不到它们。 */
 .hint.skipnote{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0 2px;}
 .hint.skipnote b{font-weight:600;color:var(--muted);}
+/* v25 G6：底部「未进入上下文」只留纯文本，文字左缘与上方 ①–⑥ 标题一致（隐形的 ▸ 占位保留同样的缩进）；不再有卡片/气泡。 */
+.record-skip-head{display:flex;align-items:center;gap:7px;min-height:30px;margin:8px 0 2px;padding:0 12px;font-size:12.5px;color:var(--text);}
+.record-skip-head::before{content:"▸";visibility:hidden;flex:none;font-size:11px;line-height:1;}
+.record-skip-head .record-sec-title{font-weight:600;flex:none;white-space:nowrap;}
+/* 下面跳过条目的占位标题与上面同一左缘：用同样的隐形 ▸ + 7px 间距占位，图标叠在箭头那一格，不把标题往右推。 */
+.record-skip-list{display:flex;flex-direction:column;gap:2px;}
+.record-skip-list .mgrp > .mc.skip{display:block;padding:2px 12px 3px;}
+.record-skip-list .mgrp > .mc.skip > .mc-hd{display:none;}
+.record-skip-list .mgrp > .mc.skip > .mc-bd{padding:2px 0 0;}
+.record-skip-list .skip-ph{gap:7px;position:relative;}
+.record-skip-list .skip-ph::before{content:"▸";visibility:hidden;flex:none;font-size:11px;line-height:1;}
+.record-skip-list .skip-ph .skip-icon{position:absolute;left:0;top:50%;transform:translateY(-50%);width:11px;text-align:center;font-style:normal;}
 .hint.skipnote .skiphit{padding:1px 7px;border:1px dashed var(--muted);border-radius:6px;
   background:var(--soft);color:var(--muted);font-size:11.5px;max-width:100%;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;}
@@ -1323,8 +1384,19 @@ html[data-theme="dark"] .mc-bd .at{background:rgba(59,130,246,.26);color:#93c5fd
     /* 图片缩略图：点开看原图 */
     .mc-bd .thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:7px;}
     .mc-bd .thumb{display:block;width:78px;height:78px;border:1px solid var(--line);border-radius:8px;
-      overflow:hidden;background:var(--soft);cursor:zoom-in;}
+      position:relative;overflow:hidden;background:var(--soft);cursor:zoom-in;}
+    .mc-bd .thumb .tnum{position:absolute;left:4px;top:4px;z-index:2;padding:0 5px;border-radius:6px;
+      background:rgba(15,23,42,.72);color:#fff;font-size:10px;line-height:15px;pointer-events:none;
+      letter-spacing:.1px;}
     .mc-bd .thumb img{width:100%;height:100%;object-fit:cover;display:block;}
+    /* 用户 m45240：连发折叠没进上下文的那几张，美化档也画出来，虚线描边 + 标签标明。 */
+    .mc-bd .thumb.notctx{position:relative;border:1px dashed rgba(245,158,11,.85);}
+    .mc-bd .thumb.notctx .notctxtag{position:absolute;left:0;right:0;bottom:0;font-size:10px;
+      line-height:14px;text-align:center;color:#fff;background:rgba(180,83,9,.82);
+      letter-spacing:.2px;pointer-events:none;}
+    /* Merged burst divider between images from separate original messages. */
+    .mc-bd .thumbsplit{flex:0 0 auto;width:3px;align-self:stretch;min-height:70px;
+      margin:4px 5px;border-radius:999px;background:var(--thumbsplit,rgba(59,130,246,.46));}
     /* 被引用的那张图（用户 m01522 图1/图5）：画在引用块内部，别再浮到卡片外面 */
     .mc-bd .quote .thumbs{margin:3px 0 4px;}
     .mc-bd .quote .thumb{width:96px;height:96px;border-radius:6px;}
@@ -1489,12 +1561,39 @@ html[data-theme="dark"] .jx .j-b{color:#f9a8d4;}
 .tres-fold[open] summary:before{content:"\25BE ";}
 .tres-fold > .tres-body.full{margin-top:3px;max-height:420px;}
 .tres-fold .tres-prev{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.65;color:var(--text);}
-.tres-fold .tres-fold-open,.tres-fold .tres-fold-close{margin-left:6px;}
+.tres-fold .tres-fold-open,.tres-fold .tres-fold-close{margin-left:0;}
 .tres-fold .tres-fold-close{display:none;}
 .tres-fold[open] .tres-fold-open{display:none;}
 .tres-fold[open] .tres-fold-close{display:inline;}
-.tres-fold[open] .tres-prev{display:none;}
+.tres-fold > .tres-prev{display:block;margin-top:3px;}
+.tres-fold[open] > .tres-prev{display:none;}
 .tres-empty{color:var(--muted);font-size:11.5px;font-style:italic;}
+/* v20 G3：spawn_agent 派发卡与委派回执卡。 */
+.spawn-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;}
+.spawn-badge{flex:none;font-size:10px;line-height:15px;padding:0 6px;border-radius:999px;color:#7c3aed;background:rgba(124,58,237,.10);border:1px solid rgba(124,58,237,.28);}
+.spawn-title{font-weight:600;font-size:12px;color:var(--text);word-break:break-word;min-width:0;}
+.spawn-preset{flex:none;font-size:10.5px;line-height:15px;padding:0 6px;border-radius:999px;color:#0369a1;background:rgba(14,165,233,.10);border:1px solid rgba(14,165,233,.28);}
+.spawn-id{margin-left:auto;font-size:10.5px;line-height:15px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;word-break:break-all;}
+.spawn-status{flex:none;font-size:10.5px;line-height:15px;padding:0 6px;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:var(--soft);}
+.spawn-status.running{color:#047857;border-color:rgba(16,185,129,.38);background:rgba(16,185,129,.10);}
+.spawn-status.done{color:#047857;border-color:rgba(16,185,129,.38);background:rgba(16,185,129,.10);}
+.spawn-status.queued{color:#1d4ed8;border-color:rgba(59,130,246,.38);background:rgba(59,130,246,.10);}
+.spawn-status.error{color:#b91c1c;border-color:rgba(229,72,77,.38);background:rgba(229,72,77,.10);}
+.spawn-status.stopped{color:var(--muted);border-style:dashed;}
+.spawn-task{margin-top:4px;font-size:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word;color:var(--text);}
+.spawn-task-fold{margin-top:4px;}
+.spawn-task-fold > summary,.spawn-extra > summary,.spawn-detail > summary{cursor:pointer;color:var(--accent);font-size:11px;line-height:18px;list-style:none;}
+.spawn-task-fold > summary::-webkit-details-marker,.spawn-extra > summary::-webkit-details-marker,.spawn-detail > summary::-webkit-details-marker{display:none;}
+.spawn-task-fold > summary::before,.spawn-extra > summary::before,.spawn-detail > summary::before{content:"▸ ";}
+.spawn-task-fold[open] > summary::before,.spawn-extra[open] > summary::before,.spawn-detail[open] > summary::before{content:"▾ ";}
+.spawn-task-fold > .spawn-task{max-height:220px;overflow:auto;background:var(--soft);border-radius:5px;padding:5px 7px;margin-top:3px;}
+.spawn-task-k{color:var(--muted);flex:none;font-size:11px;margin-right:6px;}
+.spawn-task-v{color:var(--text);word-break:break-word;}
+.spawn-kv{display:grid;gap:2px;background:var(--soft);border-radius:5px;padding:5px 7px;margin-top:3px;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.55;}
+.spawn-kv-row{display:grid;grid-template-columns:max-content 1fr;gap:8px;min-width:0;}
+.spawn-kv-row .k{color:var(--muted);white-space:nowrap;}
+.spawn-kv-row .v{color:var(--text);word-break:break-word;min-width:0;}
+.spawn-error{margin-top:4px;color:#b91c1c;font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;}
 html[data-theme="dark"] .tj-k{color:#c4b5fd;}
 html[data-theme="dark"] .tj-s{color:#5eead4;}
 html[data-theme="dark"] .tj-n{color:#fcd34d;}
@@ -1542,6 +1641,12 @@ tr.round-detail .mini{font-size:11.5px;padding:2px 9px;border-radius:999px;borde
   color:var(--muted);cursor:pointer;background:var(--card);}
 tr.round-detail .mini:hover{color:var(--accent);border-color:var(--accent);}
 tr.round-detail .mini .tag{margin-right:6px;}
+.record-tools{border:1px solid var(--line);border-radius:8px;overflow:hidden;}
+.record-tools > * + *{border-top:1px solid var(--line);}
+.record-tools .context-count{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums;}
+.record-tools .rawblk{max-height:42vh;overflow:auto;overflow-wrap:anywhere;font-size:12px;
+  border:0;border-top:1px solid var(--line);border-radius:0;background:var(--soft);}
+.record-tools .rawblk:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}
 /* 子代理流程详情：整页一条时间轴，任务节点 + 每轮带 agent 轨迹同款数据行（用户 m1521） */
 .flow-tl{position:relative;margin:10px 0 4px;padding-left:20px;border-left:2px solid var(--line);}
 .flow-node{position:relative;margin:0 0 12px;}

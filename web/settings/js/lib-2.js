@@ -52,8 +52,35 @@
       "宿主输出格式无法安全拆分：" + esc(detail) +
       "。已拆分的布局会跳过无法识别的格式块，不会补回整段；自写内容不受影响。</span></div>";
   }
+  // 用户 m7468：恢复默认后缺失的默认模块插在“前一个仍在布局里的默认模块”后面；
+  // 没有前一个就插到“后一个仍在布局里的默认模块”前面；都没有时退回普通推荐的位置规则。
+  function ppRestoreSlot(s, entry){
+    var defs = (s.defaultLayout && s.defaultLayout.modules) || [];
+    var list = (s.layout && s.layout.modules) || [];
+    var targetId = String((entry.module && entry.module.id) || "");
+    var order = typeof entry.restoreOrder === "number" ? entry.restoreOrder : -1;
+    if(order < 0){
+      for(var di = 0; di < defs.length; di++){ if(String(defs[di].id || "") === targetId){ order = di; break; } }
+    }
+    if(order < 0) return -1;
+    var prevAt = -1, prevOrder = -1, nextAt = -1, nextOrder = -1;
+    list.forEach(function(m, i){
+      var mid = String((m && m.id) || ""), o = -1;
+      for(var k = 0; k < defs.length; k++){ if(String(defs[k].id || "") === mid){ o = k; break; } }
+      if(o < 0) return;
+      if(o < order && o > prevOrder){ prevOrder = o; prevAt = i; }
+      if(o > order && (nextAt < 0 || o < nextOrder)){ nextOrder = o; nextAt = i; }
+    });
+    if(prevAt >= 0) return prevAt + 1;
+    if(nextAt >= 0) return nextAt;
+    return -1;
+  }
   // Resolve positions against real modules only. Adjacent accepted siblings stay in declaration order.
   function ppRecommendationSlot(s, entry){
+    if(entry && entry.restore){
+      var rs = ppRestoreSlot(s, entry);
+      if(rs >= 0) return rs;
+    }
     var list = s.layout.modules, ids = list.map(function(m){ return m.id; });
     var anchor = ids.indexOf(entry.after), at = anchor + 1;
     if(anchor < 0){
@@ -79,9 +106,9 @@
     return at;
   }
   function ppRecommendationHtml(s, entry){
-    var m = entry.module, label = esc(m.label || m.id);
+    var m = entry.module, label = esc(ppPrettyLabel(m.label || m.id));
     return "<div class='pm-modnotice pm-recommendation' data-pm-recommendation='" + esc(m.id) + "'>" +
-      "<div class='pm-recommendation-info'><strong>新增模块 · " + label + "</strong>" +
+      "<div class='pm-recommendation-info'><strong>" + (entry.restore ? "恢复默认模块 · " : "新增模块 · ") + label + "</strong>" +
       "<div>" + esc(entry.description || "") + "</div></div>" +
       "<div class='pm-recommendation-actions'>" + ppButton(s,"recommend-add","添加并启用") +
       "<button type='button' class='dmini' data-pm-kind='" + s.kind +
@@ -89,14 +116,131 @@
       ppButton(s,"recommend-ignore","忽略") + "</div>" +
       "<pre hidden>" + esc(m.content || "") + "</pre></div>";
   }
+  // G5：回复页把连续 >=2 个内置输出格式（含 Sticker Plus「表情包增强」）收进一个默认收起的
+  // 折叠小组「输出格式（message tag）」。format:input 与其他插件自定义格式不收；被拖散成孤立
+  // 单块的仍按普通单行渲染，扁平 modules 顺序与后端存储格式都不改。切展开 / 收起只改内存状态
+  // 与当前 DOM，不标脏、不保存、不写 prompt_layouts.json。
+  var PP_FORMAT_GROUP_PARTS = {struct:1, text:1, img:1, voice:1, emoji:1, poke:1, file:1, forward:1, sticker:1, rules:1, examples:1, sticker_plus:1};
+  function ppFormatGroupMember(s, module){
+    if(!s || s.kind !== "reply" || !module || typeof module !== "object") return false;
+    if(String(module.type || "") !== "framework") return false;
+    var suffix = ppFormatPart(module.key);
+    return !!suffix && Object.prototype.hasOwnProperty.call(PP_FORMAT_GROUP_PARTS, suffix);
+  }
+  function ppFormatGroupVisible(s, module){
+    return ppFormatGroupMember(s, module) && !ppModuleHidden(s, module);
+  }
+  function ppFormatGroupKey(modules, from, span){
+    var ids = [];
+    for(var i = from; i < from + span && i < modules.length; i++){
+      var m = modules[i] || {};
+      ids.push(String(m.id || ("#" + i)));
+    }
+    return ids.join("|");
+  }
+  function ppFormatGroupOpen(s, key){
+    return !!(s && key && s.formatGroupOpen && s.formatGroupOpen[key]);
+  }
+  function ppFormatGroupRange(s, modules, from, span){
+    var first = "", last = "";
+    for(var i = from; i < from + span && i < modules.length; i++){
+      var no = ppModuleNo(s, i);
+      if(!no) continue;
+      if(!first) first = no;
+      last = no;
+    }
+    if(!first) return "";
+    return first === last ? first : first + "\u2013" + last;
+  }
+  function ppFormatGroupHtml(s, modules, from, span){
+    var key = ppFormatGroupKey(modules, from, span), open = ppFormatGroupOpen(s, key);
+    var rows = [], enabled = 0, total = 0;
+    for(var i = from; i < from + span && i < modules.length; i++){
+      var m = modules[i];
+      if(!m) continue;
+      total++;
+      if(ppModuleEnabled(s, m) && !ppProviderOff(s, m)) enabled++;
+      rows.push(ppModuleHtml(s, m, i, {inGroup:true}));
+    }
+    var range = ppFormatGroupRange(s, modules, from, span);
+    var toggleLabel = (open ? "收起" : "展开") + "输出格式（message tag）";
+    // G2：左侧「已启 X / Y ▸」合并成与工具调用 / 子代理清单同款的 .pm-tools-btn 长按钮（右缘同竖线），
+    // 行尾最右「群组」胶囊复用 .pm-lock 样式；两颗按钮都只切换展开 / 收起，不跳转右栏预览。
+    return "<section class='pm-module pm-format-group" + (open ? " pm-format-open" : "") +
+      "' data-pm-module='" + from + "' data-pm-span='" + span + "' data-pm-format-key='" + esc(key) + "'>" +
+      "<div class='pm-module-head pm-format-group-head'>" +
+        "<span class='pm-idx'><span class='pm-grip' aria-hidden='true'>⠿</span><span class='pm-num'>" + esc(range) + "</span></span>" +
+        "<span class='pm-enabled pm-enabled-ghost' aria-hidden='true'></span>" +
+        "<div class='pm-head-main'><span class='pm-title pm-format-title'>输出格式（message tag）</span>" +
+          "<button type='button' class='pm-tools-btn pm-format-toggle' data-pm-format-toggle='1' aria-expanded='" + (open ? "true" : "false") +
+            "' aria-label='" + esc(toggleLabel) + "'>" +
+            "<span class='pm-tools-sum pm-format-stat'>已启 " + enabled + " / " + total + "</span>" +
+            "<span class='pm-tools-caret pm-format-caret' aria-hidden='true'>▸</span></button></div>" +
+        "<div class='pm-end'><span class='pm-acts'>" +
+          "<button type='button' class='pm-lock pm-format-groupbtn' data-pm-format-toggle='1' aria-expanded='" + (open ? "true" : "false") +
+            "' aria-label='" + esc(toggleLabel) + "'>群组</button>" +
+        "</span></div>" +
+      "</div>" +
+      "<div class='pm-format-items'" + (open ? "" : " hidden") + ">" + rows.join("") + "</div>" +
+    "</section>";
+  }
+  function ppToggleFormatGroup(btn){
+    if(!btn || !btn.closest) return false;
+    var sec = btn.closest("section.pm-format-group");
+    if(!sec) return false;
+    var key = String(sec.getAttribute("data-pm-format-key") || "");
+    var root = sec.closest("[data-pp-editor]");
+    var kind = root ? String(root.getAttribute("data-pp-editor") || "") : "";
+    var s = kind ? ppState(kind) : null;
+    var open = !(s ? ppFormatGroupOpen(s, key) : (sec.classList && sec.classList.contains("pm-format-open")));
+    if(s){
+      s.formatGroupOpen = s.formatGroupOpen || Object.create(null);
+      if(open) s.formatGroupOpen[key] = 1; else delete s.formatGroupOpen[key];
+    }
+    var panel = sec.querySelector(".pm-format-items");
+    if(panel) panel.hidden = !open;
+    if(sec.classList) sec.classList.toggle("pm-format-open", open);
+    // 两颗切换按钮（左侧「已启 X / Y ▸」与右侧「群组」）同步 aria 状态。
+    var toggles = [];
+    if(sec.querySelectorAll){
+      var found = sec.querySelectorAll("[data-pm-format-toggle='1']");
+      for(var ti = 0; ti < found.length; ti++) toggles.push(found[ti]);
+    }
+    if(toggles.indexOf(btn) < 0) toggles.unshift(btn);
+    for(var tj = 0; tj < toggles.length; tj++){
+      var tg = toggles[tj];
+      if(!tg || !tg.setAttribute) continue;
+      tg.setAttribute("aria-expanded", open ? "true" : "false");
+      tg.setAttribute("aria-label", (open ? "收起" : "展开") + "输出格式（message tag）");
+    }
+    var t = btn.querySelector ? btn.querySelector(".pm-format-toggle-t") : null;
+    if(t) t.textContent = open ? "收起" : "展开";
+    return true;
+  }
   function ppModuleListHtml(s){
     var cards = [];
     ppAvailableRecommendations(s, false).forEach(function(entry){
       var slot = ppRecommendationSlot(s, entry);
       cards[slot] = (cards[slot] || "") + ppRecommendationHtml(s, entry);
     });
-    var html = cards[0] || "";
-    s.layout.modules.forEach(function(m, i){ html += ppModuleHtml(s, m, i) + (cards[i + 1] || ""); });
+    var list = (s.layout && s.layout.modules) || [];
+    var html = cards[0] || "", i = 0;
+    while(i < list.length){
+      var m = list[i];
+      if(ppFormatGroupVisible(s, m)){
+        var j = i + 1;
+        while(j < list.length && ppFormatGroupVisible(s, list[j])) j++;
+        if(j - i >= 2){
+          html += ppFormatGroupHtml(s, list, i, j - i);
+          // 推荐卡仍按原槽位顺序放回；落在组内槽位的排在整组之后，不改布局数组。
+          for(var k = i + 1; k <= j; k++) html += cards[k] || "";
+          i = j;
+          continue;
+        }
+      }
+      html += ppModuleHtml(s, m, i) + (cards[i + 1] || "");
+      i++;
+    }
     return html;
   }
   function ppEditorInner(s, noBar){
@@ -151,6 +295,16 @@
     if(!ppCurrent(s)) return;
     var root = document.getElementById("pp-edit-" + s.kind);
     if(!root) return;
+    // G11：整树重画前记下外层左栏滚动位置（以及右栏滚动位置），重画后立刻同步放回。
+    // 以前 innerHTML 一换，浏览器滚动锚定 / 布局高度变化会把左栏跳回顶部；配上
+    // overflow-anchor:none 与同步恢复，展开工具清单、群组时不再突跳。
+    var leftHost = root.closest ? root.closest(".pp-left-body") : null;
+    var leftScroll = leftHost ? leftHost.scrollTop : 0;
+    var rightPane = root.closest ? root.closest(".pp-pane") : null;
+    var rightHost = rightPane ? rightPane.querySelector(".pp-right") : null;
+    var rightScroll = rightHost ? rightHost.scrollTop : 0;
+    var rightBlocks = rightPane ? rightPane.querySelector(".pp-blocks") : null;
+    var blocksScroll = rightBlocks ? rightBlocks.scrollTop : 0;
     var reference = root.querySelector("[data-pp-reference]");
     if(reference && typeof reference.open === "boolean") s.referenceOpen = reference.open;
     var focus = null, active = document.activeElement;
@@ -173,6 +327,10 @@
     }
     root.__pickerOwner = s;
     root.innerHTML = ppEditorInner(s, true);
+    // G11：立刻同步恢复滚动位置（等 rAF 太晚，中间会闪一帧跳位）。
+    if(leftHost && leftHost.scrollTop !== leftScroll) leftHost.scrollTop = leftScroll;
+    if(rightHost && rightHost.scrollTop !== rightScroll) rightHost.scrollTop = rightScroll;
+    if(rightBlocks && rightBlocks.scrollTop !== blocksScroll) rightBlocks.scrollTop = blocksScroll;
     openPickers.forEach(function(old){
       var btn = root.querySelector("#" + old.id);
       if(btn && ppToggleToolsPanel(btn)) btn.closest("section.pm-module").querySelector(".pm-tools-panel").scrollTop = old.top;
@@ -250,13 +408,12 @@
     var testBtn = document.getElementById(prefix + "-test");
     if(testBtn) testBtn.disabled = !s.loaded || s.dirty || s.saving;
   }
-  function ppCopy(kind, button){
-    var s = ppState(kind), text = s && s.preview ? String(s.preview.system || "") : "";
+  function ppCopyToClipboard(text, button, emptyTitle){
     // 用户 m15201：按钮改成图标了，反馈也换成图标（✓ / ✕）+ 悬浮说明，不再把文字塞进去撑宽。
     var old = button.textContent, oldTitle = button.getAttribute("title") || "";
     function done(ok){
       button.textContent = ok ? "\u2713" : "\u2715";
-      button.setAttribute("title", ok ? "已复制" : "没有可复制的预览");
+      button.setAttribute("title", ok ? "已复制" : (emptyTitle || "没有可复制的内容"));
       button.classList.toggle("ok", !!ok);
       setTimeout(function(){
         button.textContent = old;
@@ -281,6 +438,25 @@
       navigator.clipboard.writeText(text).then(function(){ done(true); }, fallback);
     }else fallback();
   }
+  function ppCopy(kind, button){
+    var s = ppState(kind), text = s && s.preview ? String(s.preview.system || "") : "";
+    ppCopyToClipboard(text, button, "没有可复制的预览");
+  }
+  // 用户 m7468：右栏单块「复制」复制的是这一段的提示词正文，不再新增模块副本。
+  function ppCopyBlock(button){
+    var blk = button && button.closest ? button.closest(".pp-blk") : null;
+    var text = "";
+    if(blk && blk.querySelector){
+      var edit = blk.querySelector(".pp-blk-edit");
+      if(edit) text = ppTrimBlank(edit.value || "");
+      else {
+        var pre = blk.querySelector(".pp-blk-pre");
+        if(pre) text = ppTrimBlank(pre.textContent || "");
+      }
+    }
+    text = String(text || "").replace(/^\s+|\s+$/g, "");
+    ppCopyToClipboard(text, button, "没有可复制的提示词正文");
+  }
   // 用户 m15486（G45）：每块正文首尾的空行不显示；模块拼装时由后端再统一隔一个空行。
   function ppTrimBlank(text){
     return String(text == null ? "" : text).replace(/\r\n?/g, "\n").replace(/^\n+/, "").replace(/\n+$/, "");
@@ -294,7 +470,8 @@
   function ppPromotableFramework(module, s){
     if(!module || module.type !== "framework" || ppInjected(s, module) || ppProviderOff(s, module)) return false;
     var key = String(module.key || "").split("#")[0];
-    if(key === "output") return true;
+    // 用户 m7468：注意事项（attention）也放开，跟输出要求一样在右侧直接改、保存时转自写模板。
+    if(key === "output" || key === "attention") return true;
     if(key.indexOf("format:") !== 0) return false;
     var suffix = key.slice(7);
     // 用户 m13081：结构 / 文本与引用跟示例、输入说明一样是固定内容，右栏只读。
@@ -392,20 +569,50 @@
     // 用户 m25676：后端预览会附带 all_parts（含未启用块），默认仍只显示启用块；
     // 打开「预览未启用」后才把其它未启用块也放进来。
     var source = Array.isArray(preview.all_parts) ? preview.all_parts : (preview.parts || []);
+    var rawIds = Object.create(null);
+    source.forEach(function(p){ if(p && p.id) rawIds[String(p.id)] = true; });
     // 用户 m28833：摘要关闭时，摘要任务块默认不出现；打开「预览未启用」后才出现，
     // 并补上未启用标记，跟其它被关掉的块一致。
-    return source.filter(function(p){ return ppPartVisible(s, p); }).map(function(p){
+    var items = source.filter(function(p){ return ppPartVisible(s, p); }).map(function(p){
       if(ppSummaryOff(s, p) && !p.inactive) return Object.assign({}, p, {inactive: true});
       return p;
     });
+    // 用户 m7468：新增的空白自写文本模块在后端预览里没有正文 part，右栏就看不到、也没法编辑。
+    // 这里按布局位置为“缺 part 的 text 模块”补一个空块；输入后草稿立即更新，预览回来再换成真 part。
+    var modules = (s && s.layout && s.layout.mode !== "text" && (s.layout.modules || [])) || [];
+    var synth = [];
+    modules.forEach(function(m, idx){
+      if(!m || String(m.type || "") !== "text") return;
+      var id = String(m.id || "");
+      if(!id || rawIds[id]) return;
+      if(typeof ppInjected === "function" && ppInjected(s, m)) return;
+      if(typeof ppModuleHidden === "function" && ppModuleHidden(s, m)) return;
+      var off = typeof ppModuleEnabled === "function" ? !ppModuleEnabled(s, m) : (m.enabled === false);
+      if(off && !s.showInactive) return;
+      var body = String(m.content || "");
+      synth.push({index: idx, part: {id: id, type: "text", label: String(m.label || ""),
+        name: String(m.label || ""), text: body, chars: body.length, inactive: off}});
+    });
+    synth.forEach(function(item){
+      var at = items.length;
+      for(var j = 0; j < items.length; j++){
+        var hit = ppPreviewModuleOf(s, items[j]);
+        if(hit.index >= 0 && hit.index > item.index){ at = j; break; }
+      }
+      items.splice(at, 0, item.part);
+    });
+    return items;
   }
   // 用户 m8779：逐块记「上次保存时的正文」，改过没存就在块头标「未保存」。
   function ppSnapBase(s){
     s.baseContent = Object.create(null);
+    // 2026-12-02：顺手记一份「上次保存时的模块名」，改名自动保存时用来判断是否需要发请求。
+    s.labelSaved = Object.create(null);
     var list = (s.layout && s.layout.modules) || [];
     for(var i = 0; i < list.length; i++){
       var m = list[i] || {};
       s.baseContent[String(m.id || ("#" + i))] = String(m.content || "");
+      s.labelSaved[String(m.id || ("#" + i))] = String(m.label || "");
     }
   }
   function ppModuleDirty(s, module, index){
@@ -455,7 +662,9 @@
     }
   }
   function ppPartLabel(s, module, p){
-    var m = module || p;
+    var m = module || p, typ = String(m.type || (p && p.type) || "");
+    // G2：工具调用与工具说明已合并回单个 tools 模块；历史残留的 tools_advice 也按工具调用展示。
+    if(typ === "tools" || typ === "tools_advice" || String((p && p.type) || "") === "tools_advice") return "工具调用";
     if(m.type === "dynamic" && m.label) return String(m.label);
     var format = m.type === "framework" && ppPluginFormat(s, m.key || m.name);
     var label = String((format && format.label) || p.label || p.name || "");
@@ -467,11 +676,8 @@
     return "<span class='" + cls + "' title='" + tip + "' aria-label='插件注入，" + tip + "'>插件注入</span>";
   }
   function ppDecisionExample(s, module, p){
-    // 预览尚未追上草稿时，不沿用上一次请求的姓名或示例。
-    if(s.kind !== "decision" || s.previewPending || s.previewError || !module ||
-       module.type !== "dynamic" || !module.enabled || !p.decision_example) return "";
-    if(module.content && module.content !== p.display_text) return "";
-    return "本会话示例：" + p.decision_example;
+    // 已移除「本会话示例」预览（卡片底部不再显示 本会话示例：{...}）。保留函数签名以免调用方报错。
+    return "";
   }
   function ppPrevBlocksHtml(s, parts){
     var html = [];
@@ -512,7 +718,7 @@
       // 用户 m8xxx：这块只进消息层、只在工具循环最后一步出现，标题里说清楚。
       if(String(p.type || "") === "final_hint") tags.push("<span class='pp-blk-tag dyn'>工具轮次 · 仅最后一步</span>");
       // 用户 m19862：工具段本身就是 {{tools}} 占位符，右侧块标题也补上令牌。
-      if(String(p.type || "") === "tools") tags.push("<span class='pm-token pp-blk-tok'>" + "{" + "{" + "tools" + "}" + "}" + "</span>");
+      if(String(p.type || "") === "tools" || String(p.type || "") === "tools_advice") tags.push("<span class='pm-token pp-blk-tok'>" + "{" + "{" + "tools" + "}" + "}" + "</span>");
       if(editable) tags.push("<span class='pp-blk-tag edt'>可编辑</span>");
       if(blockDirty) tags.push("<span class='pp-blk-tag dirty' data-ppb-unsaved>未保存</span>");
       // 用户 m08763：人格段不能改，说明从左侧行内挪到右侧这一块的标题栏。
@@ -533,11 +739,11 @@
         (isRt
           ? "<span class='pp-blk-rtinfo' data-ppb-rtinfo>" + esc(s.rtInfo || "") + "</span>"
           : "<span class='pp-blk-c' data-ppb-chars>" + chars + " 字符</span>") +
-        // 用户 m05290 图3/图1（A52）：块头补一颗「复制」——点的是布局里这一段，正文取预览里
-        // 真正会注入的那段；指不到布局里的模块（hit.index < 0）时置灰。点击仍走 [data-pm-action] 委托。
+        // 用户 m7468：块头「复制」直接复制这一段提示词正文到剪贴板，不再新增模块副本；
+        // 仍是固定段或不可复制时置灰。点击走 [data-pm-action] 委托（copyblock）。
         (injected || p.display_only === "provider_disabled" ? "" :
           "<button type='button' class='dmini pp-blk-copy' data-pm-kind='" + s.kind +
-            "' data-pm-action='dup' data-pm-index='" + hit.index + "'" +
+            "' data-pm-action='copyblock'" +
             (hit.index >= 0 && ppCopyableModule(module, s) ? "" : " disabled aria-label='复制（这一段不可复制）'") + ">复制</button>" +
           // 用户 m01358：每块标题行右侧补一颗保存按钮；只保存整份排序，不碰块正文编辑与折叠。
           "<button type='button' class='dmini pp-blk-save' data-pm-action='save' data-pm-kind='" + s.kind +
@@ -664,25 +870,32 @@
     // 只标脏、不自动保存；保存仍走顶栏的「保存此排序」或每块右侧的「保存」。
     ppChanged(s, false);
   }
-  // 用户 m20154 图2：右栏标题行分开统计正文字符数，以及固定段 / 动态段各占多少。
-  // 分母只算固定 + 动态；实时窗口是聊天记录、不是提示词正文，不计入。
+  // v17：把原来的“固定 / 动态”拆成 工具定义 / 系统部分 / 动态部分 三段。
+  // 工具定义是后端按实际选中的 tools schema 紧凑 JSON 算出的字符数，不是界面展示文本；
+  // 实时窗口仍是聊天记录、不是提示词正文，不计入。旧后端没有工具定义字段时保持旧文案。
   function ppPreviewPartChars(p){
     var n = Number(p && p.chars);
     if(isFinite(n) && n >= 0) return n;
     return String((p && p.text) || "").length;
   }
   function ppPreviewStats(preview, s){
-    var parts = (preview && preview.parts) || [], fixed = 0, dynamic = 0;
+    var parts = (preview && preview.parts) || [], system = 0, dynamic = 0;
     for(var i = 0; i < parts.length; i++){
       var p = parts[i] || {};
       if(s && ppPartHidden(s, p)) continue;
       if(String(p.type || "") === "realtime_marker" || String(p.name || "") === "realtime") continue;
       var n = ppPreviewPartChars(p);
-      if(p.dynamic) dynamic += n; else fixed += n;
+      if(p.dynamic) dynamic += n; else system += n;
     }
-    var total = fixed + dynamic;
-    return {fixed:fixed, dynamic:dynamic, total:total,
-      fixedPct: total ? fixed * 100 / total : 0,
+    var toolsKnown = !!(preview && preview.tool_definition_recorded === true);
+    var tools = toolsKnown ? Number(preview.tool_definition_chars) : 0;
+    if(!isFinite(tools) || tools < 0) tools = 0;
+    var total = system + dynamic + tools;
+    return {toolsKnown:toolsKnown, toolDefinition:tools, system:system, fixed:system,
+      dynamic:dynamic, total:total,
+      toolDefinitionPct: total ? tools * 100 / total : 0,
+      systemPct: total ? system * 100 / total : 0,
+      fixedPct: total ? system * 100 / total : 0,
       dynamicPct: total ? dynamic * 100 / total : 0};
   }
   function ppPctText(v){ return (Math.round(v * 10) / 10).toFixed(1) + "%"; }
@@ -691,8 +904,20 @@
     var el = document.getElementById(ppPrefix(s.kind) + "-prev-stats");
     if(!el) return;
     if(!s.preview){ ppSetText(el, ""); el.title = ""; return; }
-    var st = ppPreviewStats(s.preview, s);
-    ppSetText(el, ppNumText(st.total) + " 字符 · 固定 " + ppPctText(st.fixedPct) + " · 动态 " + ppPctText(st.dynamicPct));
+    var st = ppPreviewStats(s.preview, s), txt;
+    if(st.toolsKnown){
+      txt = ppNumText(st.total) + " 字符 · 工具定义 " + ppPctText(st.toolDefinitionPct) +
+        " · 系统部分 " + ppPctText(st.systemPct) + " · 动态部分 " + ppPctText(st.dynamicPct);
+      if(s.preview.tool_definition_complete === false){
+        var miss = Array.isArray(s.preview.tool_definition_missing) ? s.preview.tool_definition_missing : [];
+        el.title = "部分工具未取得定义，未计入以上占比" + (miss.length ? "：" + miss.join("、") : "");
+      }else el.title = "工具定义 " + ppNumText(st.toolDefinition) + " 字符 · 系统部分 " +
+        ppNumText(st.system) + " 字符 · 动态部分 " + ppNumText(st.dynamic) + " 字符";
+    }else{
+      txt = ppNumText(st.total) + " 字符 · 固定 " + ppPctText(st.fixedPct) + " · 动态 " + ppPctText(st.dynamicPct);
+      el.title = "";
+    }
+    ppSetText(el, txt);
   }
   function ppPaintPreview(s){
     if(!ppCurrent(s)) return;
@@ -724,7 +949,7 @@
     var excluded = ppPresetExcluded(s);
     Array.prototype.forEach.call(scope.querySelectorAll(selector), function(btn){
       var sum = btn.querySelector(".pm-tools-sum");
-      ppSetText(sum, presets ? "已注入 " + ppPresetCount(s) + " / " + (s.subagentChoices || []).length : ppToolSumText(s));
+      ppSetText(sum, presets ? "已选 " + ppPresetCount(s) + " / " + (s.subagentChoices || []).length : ppToolSumText(s));
       if(!presets && sum){
         var stale = ppToolStale(s);
         if(stale.length) sum.setAttribute("title", "另有 " + stale.length + " 个已勾的工具当前不可用：" + stale.join("、"));
@@ -735,7 +960,7 @@
       if(!panel) return;
       if(rebuild){
         var tmp = document.createElement("div"), top = panel.scrollTop;
-        tmp.innerHTML = presets ? ppPresetBox(s) : ppToolBox(s);
+        tmp.innerHTML = presets ? ppPresetBox(s) : ppQuickToolBox(s);
         if(tmp.firstElementChild){
           panel.innerHTML = tmp.firstElementChild.innerHTML;
           panel.scrollTop = top;
@@ -813,6 +1038,8 @@
       if(sourcesChanged || hintHidden !== ppDecisionHintHidden(s)) ppRenderEditor(s);
       ppPaintPreview(s); return preview;
     }).catch(function(err){
+      // G1：被 abort 的旧预览静默收场（切页签 / 离开页面造成的），不显示失败。
+      if(mdAbortIsAbort(err)){ if(seq === s.seq) s.previewPending = false; return null; }
       if(seq !== s.seq || edit !== s.editSeq) return null;
       s.previewPending = false; s.previewError = "预览失败（上次结果仅供参考）：" + err.message; ppPaintPreview(s); return null;
     });
@@ -843,9 +1070,114 @@
     if(sum) sum.textContent = "正文 " + chars + " 字符（可编辑）";
     var sel = head ? head.querySelector(".pm-src") : null;
     if(sel && sel.options && sel.selectedIndex >= 0){
-      sel.options[sel.selectedIndex].textContent = String(module.label || "自写文本") +
+      sel.options[sel.selectedIndex].textContent = ppPrettyLabel(String(module.label || "自写文本")) +
         "（" + (tweaked ? "自定义" : (defTpl ? "默认" : "自写")) + "）";
     }
+  }
+  // 2026-12-02：模块改名自动保存——只发 /prompt-layout-label 存这一个名字，
+  // 不点亮全局「保存全部改动」，也不重绘编辑器（免得把光标弄丢）。
+  function ppPatchPreviewLabel(s, index, label){
+    var pane = document.querySelector("[data-pp-prev='" + s.kind + "']");
+    if(!pane) return;
+    var blk = pane.querySelector("[data-ppb-midx='" + index + "']");
+    if(!blk) return;
+    var name = String(label == null ? "" : label).trim();
+    var shown = name || ("模块 " + (index + 1));
+    var head = blk.querySelector("[data-ppb-label]");
+    if(head) head.textContent = shown;
+    var ta = blk.querySelector("[data-ppb-field='content']");
+    if(ta) ta.setAttribute("aria-label", shown);
+  }
+  function ppCanAutoSaveLabel(s, module){
+    return !!(s && s.loaded && module && !ppInjected(s, module) && String(module.type || "") === "text"
+      && module.id && !s.inherited && s.labelSaved
+      && Object.prototype.hasOwnProperty.call(s.labelSaved, String(module.id)));
+  }
+  function ppCancelLabelTimers(s){
+    if(!s || !s.labelTimers) return;
+    Object.keys(s.labelTimers).forEach(function(mid){
+      clearTimeout(s.labelTimers[mid]);
+      delete s.labelTimers[mid];
+    });
+  }
+  function ppScheduleLabelSave(s, module, immediate, composing){
+    if(!ppCanAutoSaveLabel(s, module)) return false;
+    var mid = String(module.id || "");
+    var raw = String(module.label || "").trim().slice(0, 120);
+    if(!s.labelTimers) s.labelTimers = Object.create(null);
+    if(s.labelTimers[mid]){ clearTimeout(s.labelTimers[mid]); delete s.labelTimers[mid]; }
+    if(composing) return true;
+    if(!raw){
+      // 打字删空：先不打扰（不发请求、不报错、不点亮脏标记）；失焦/回车仍空才算问题。
+      if(immediate){
+        s.dirty = true; s.error = "模块名称不能为空（未自动保存）"; ppPaintStatus(s);
+      }
+      return true;
+    }
+    if(s.labelSaved && s.labelSaved[mid] === raw){
+      if(s.labelQueue && Object.prototype.hasOwnProperty.call(s.labelQueue, mid)) delete s.labelQueue[mid];
+      return true;
+    }
+    if(immediate){ ppQueueLabelSave(s, mid, raw); return true; }
+    s.labelTimers[mid] = setTimeout(function(){
+      if(s.labelTimers) delete s.labelTimers[mid];
+      ppQueueLabelSave(s, mid, raw);
+    }, 500);
+    return true;
+  }
+  function ppQueueLabelSave(s, mid, label){
+    if(!s.labelQueue) s.labelQueue = Object.create(null);
+    s.labelQueue[mid] = label;
+    ppDrainLabelQueue(s);
+  }
+  function ppDrainLabelQueue(s){
+    if(!s || !s.loaded || s.saving || s.labelSaving) return;
+    if(!s.labelQueue) return;
+    var keys = Object.keys(s.labelQueue);
+    if(!keys.length) return;
+    var mid = keys[0], label = s.labelQueue[mid];
+    delete s.labelQueue[mid];
+    if(s.labelSaved && s.labelSaved[mid] === label){ ppDrainLabelQueue(s); return; }
+    var list = (s.layout && s.layout.modules) || [], mod = null;
+    for(var i = 0; i < list.length; i++){
+      if(list[i] && String(list[i].id || "") === mid){ mod = list[i]; break; }
+    }
+    if(!mod || String(mod.type || "") !== "text"){ ppDrainLabelQueue(s); return; }
+    var reqLabel = label;
+    s.labelSaving = true;
+    var req = ppRequest("/prompt-layout-label",
+      {kind:s.kind, sid:s.sid, id:mid, label:reqLabel, expected_revision:s.revision});
+    var done = req.then(function(d){
+      if(!d || d.ok === false) throw new Error((d && d.error) || "模块名保存失败");
+      if(d.revision) s.revision = d.revision;
+      if(!s.labelSaved) s.labelSaved = Object.create(null);
+      s.labelSaved[mid] = String((d && d.label) || reqLabel);
+      var arr = (s.layout && s.layout.modules) || [], cur = null;
+      for(var j = 0; j < arr.length; j++){
+        if(arr[j] && String(arr[j].id || "") === mid){ cur = arr[j]; break; }
+      }
+      if(!s.saving && !s.error && !(s.labelQueue && Object.keys(s.labelQueue).length)
+         && cur && String(cur.label || "").trim() === s.labelSaved[mid]){
+        s.notice = "模块名已自动保存。";
+      }
+      ppPaintStatus(s);
+    }).catch(function(err){
+      var arr = (s.layout && s.layout.modules) || [], cur = null;
+      for(var j = 0; j < arr.length; j++){
+        if(arr[j] && String(arr[j].id || "") === mid){ cur = arr[j]; break; }
+      }
+      var curName = cur ? String(cur.label || "").trim().slice(0, 120) : "";
+      if(cur && curName !== String((s.labelSaved || {})[mid] || "")){
+        s.dirty = true;
+        s.error = "模块名自动保存失败（已保留在草稿）：" + ((err && err.message) || "未知错误");
+        ppPaintStatus(s);
+      }
+    }).then(function(){
+      s.labelSaving = false;
+      if(s.labelSavePromise === done) s.labelSavePromise = null;
+      ppDrainLabelQueue(s);
+    });
+    s.labelSavePromise = done;
   }
   function ppChanged(s, redraw){
     s.dirty = true; s.editSeq += 1; s.seq += 1; s.previewPending = true;
@@ -917,15 +1249,42 @@
     return true;
   }
 
-  function ppUpdateField(s, field, index, value){
+  // G1b：切换启用勾选时立即同步显式 .pm-off 类（等价旧的 :has(.pm-enabled input:not(:checked))，
+  // 不靠 :has() 在每次滚动重绘时扫描；保存重画后仍由 ppModuleHtml 直接带出）。
+  function ppPaintModuleOff(s, index, module){
+    try{
+      if(typeof document === "undefined" || !document.getElementById) return;
+      var root = document.getElementById("pp-edit-" + s.kind);
+      if(!root || !root.querySelectorAll) return;
+      var secs = root.querySelectorAll("section.pm-module[data-pm-module='" + index + "']");
+      for(var i = 0; i < secs.length; i++){
+        if(secs[i] && secs[i].classList) secs[i].classList.toggle("pm-off", !module.enabled);
+      }
+    }catch(e){}
+  }
+  function ppUpdateField(s, field, index, value, composing){
     if(!s.loaded) return;
     if(field === "text"){ s.layout.text = String(value); ppChanged(s,false); return; }
     var module = s.layout.modules[index];
     if(!module || (ppInjected(s, module) && field !== "enabled")) return;
     if(field === "enabled" && ppProviderOff(s, module)) return;
+    // 2026-12-02：已单独保存过的自写模块改名 → 只自动存这一个名字，
+    // 不点亮「保存全部改动」（不置 dirty、不递增 editSeq、不重绘编辑器）。
+    if(field === "label" && ppCanAutoSaveLabel(s, module)){
+      module.label = String(value);
+      ppPatchTweak(s, index);
+      ppPatchPreviewLabel(s, index, module.label);
+      ppScheduleLabelSave(s, module, false, !!composing);
+      s.seq += 1;
+      s.error = "";
+      if(!s.saving && s.notice === "模块名已自动保存。") s.notice = "";
+      ppPaintStatus(s);
+      ppScheduleStatePreview(s);
+      return;
+    }
     if(field === "content" && (module.type === "text" || module.type === "dynamic")) module.content = String(value);
     else if(field === "label") module.label = String(value);
-    else if(field === "enabled") module.enabled = !!value;
+    else if(field === "enabled"){ module.enabled = !!value; ppPaintModuleOff(s, index, module); }
     else if(field === "type"){
       var selected;
       try{ selected = JSON.parse(String(value)); }catch(e){ return; }
@@ -1037,18 +1396,20 @@
   function ppToolCount(s){ return ppToolPicked(s).length; }
   function ppToggleTool(s, name, on){
     var choice = (s.toolChoices || []).find(function(t){ return String(t.name || "") === name; });
-    // 用户 m9770：还没读到候选清单时也不能吞掉这次勾选，照常提交，由接口确认。
+    if(!choice && s.toolPage) return;
     if(choice && ppToolManaged(choice)) return;
     // 用户 m11792：子代理专用工具不允许勾（页面也不给勾选框，这里再挡一道）。
     if(choice && choice.subagent_excluded) return;
     var cur = (s.toolsSelected || []).map(String), ix = cur.indexOf(name);
     if(on && ix < 0) cur.push(name);
     if(!on && ix >= 0) cur.splice(ix, 1);
-    var hintHidden = ppDecisionHintHidden(s);
-    s.toolsSelected = cur;
-    ppPaintPicker(s, false, false);
-    if(hintHidden !== ppDecisionHintHidden(s)){
-      ppRenderEditor(s); ppPaintPreview(s);
+    if(!s.toolPage){
+      var hintHidden = ppDecisionHintHidden(s);
+      s.toolsSelected = cur;
+      ppPaintPicker(s, false, false);
+      if(hintHidden !== ppDecisionHintHidden(s)){
+        ppRenderEditor(s); ppPaintPreview(s);
+      }
     }
     // 用户 m11103：决策链和回复链各存各的，存的时候要带上这是哪一页。
     var available = (s.toolChoices || []).map(function(t){ return String(t.name || ""); });
@@ -1058,7 +1419,8 @@
       ? (s.toolChoices || []).filter(function(t){ return t.subagent_native && cur.indexOf(String(t.name || "")) < 0; })
           .map(function(t){ return String(t.name || ""); })
       : undefined;
-    return ppSavePicker(s, "/prompt-tools", {kind:s.kind, sid:s.contextSid || s.sid, names:cur,
+    // sid 跟其它提示词接口一致：群聊全局 ""、私聊全局 "pm:*"、单会话 scopeSid。
+    return ppSavePicker(s, "/prompt-tools", {kind:s.kind, sid:s.sid, names:cur,
       available:available, native_off:nativeOff}, "工具清单");
   }
   // 用户 m27528 第 5 条：比「正文有没有真改」——换行归一化后逐字比，
@@ -1074,6 +1436,7 @@
   }
   // Serialize within a page only. A late response must never refresh the other page's draft.
   function ppSavePicker(s, path, body, label){
+    if(s.toolPage) return ppSaveToolPick(s, path, body);
     s.error = ""; s.notice = "正在保存" + label + "…"; ppPaintStatus(s);
     function send(){ return ppRequest(path, body); }
     var write = s.pickerWrite ? s.pickerWrite.then(send, send) : send();
@@ -1171,8 +1534,8 @@
     var body = typeof text === "string" ? text : ppReferenceText(s, module);
     if(!body){ s.notice = "这一段现在是空的，先有正文再转。"; ppRenderEditor(s); ppPaintStatus(s); return Promise.resolve(false); }
     s.promoting = true;
-    // 用户 m28586 第 3 条：自动复制出来的名字固定成「原名·复制（自写）」。
-    var name = String(module.label || "这一段") + "·复制（自写）";
+    // 用户 m7468：自动复制出来的名字只保留「原名·复制」，不再补「（自写）」。
+    var name = ppPrettyLabel(module.label || "这一段") + "·复制";
     return ppRequest("/prompt-templates", {action:"save", name:name, content:body}).then(function(d){
       s.promoting = false;
       var item = (d && d.item) || {};
@@ -1232,14 +1595,14 @@
     // 副标题只写草稿状态，未保存与右侧状态合并到这里。
     return "<div class='dcard pp-prev' data-pp-prev='" + kind + "'>" +
       "<div class='pp-prev-h'><h4>提示词快照</h4><span class='pp-h4s' id='" + prefix + "-draft-state'>当前草稿 · 已保存</span>" +
-      "<span class='pp-prev-stats' id='" + prefix + "-prev-stats'></span>" +
+      // G6：字符与占比统计挪到底部「测试」一栏右侧（同一 id，ppPaintPreviewStats 照旧自动更新）。
       // 用户 m15020 第 1 条：状态文字放进标题行，卡片高度不再因它出现或消失而变。
       "<span class='pp-prev-status' id='" + prefix + "-prev-status' role='status' aria-live='polite'></span>" +
       "<span class='pp-prev-btns'>" +
       "<button type='button' class='dmini pp-save-all' id='" + prefix + "-save-all' data-pm-kind='" + kind +
         "' data-pm-action='save' data-pm-save='all'>保存全部改动</button>" +
       "<button type='button' class='dmini' id='" + prefix + "-inherit' data-pm-kind='" + kind +
-        "' data-pm-action='inherit' title='把这一页恢复成默认提示词'>全部恢复默认</button>" +
+        "' data-pm-action='inherit' title='只恢复默认模板，自定义模块不动；改动需再保存'>全部恢复默认</button>" +
       "<button type='button' class='dmini' id='" + prefix + "-show-inactive' data-pm-kind='" + kind +
         "' data-pm-action='show-inactive' aria-pressed='false' title='在右侧显示未启用的提示词'>预览未启用</button>" +
       "<span class='pp-prev-acts'>" +
@@ -1253,26 +1616,58 @@
       "<div class='pm-warning' id='" + prefix + "-prev-warnings' role='status'></div>" +
       // 用户 m08755 第 5 条：JEV 页也要「测试」，用实时窗那份真实聊天记录试跑。
       (kind === "decision" || kind === "jev" || kind === "reply"
-        ? "<div class='pm-toolbar'><button class='dbtn ghost' id='" + prefix + "-test' type='button' disabled>测试</button>" +
-          "<span class='dtip' style='margin:0'>只测已保存的提示词，真调一次" +
-          (kind === "jev" ? " JEV 判断" : (kind === "reply" ? "回复模型" : "决策模型")) +
-          (kind === "decision" ? "。" : (kind === "jev" ? "，不写记录、不发言、不转交。" : "，不写记录、不发言。")) +
-          "</span>" +
-          // 用户 m13960 图11：结果不再堆在页面下面，右边加一颗「测试结果」，点开居中弹窗看。
-          "<button class='dbtn ghost pp-test-open' id='" + prefix + "-test-result' type='button' hidden>测试结果</button>" +
-          "</div>" +
-          "<div class='pp-test pp-test-modal' id='" + prefix + "-test-box' hidden role='dialog' aria-modal='true' aria-label='测试结果'>" +
-          "<div class='pp-test-card'>" +
-          "<div class='pp-test-head'><h4>试跑结果</h4>" +
-          "<button class='dmini' id='" + prefix + "-test-close' type='button' aria-label='关闭测试结果'>关闭</button>" +
-          "<button class='dmini' id='" + prefix + "-test-clear' type='button' hidden>清空结果</button></div>" +
-          "<div class='pp-test-meta' id='" + prefix + "-test-meta'></div>" +
-          "<div class='pp-test-body' id='" + prefix + "-test-out'></div></div></div>"
+        ? "<div class='pm-toolbar pp-testbar'><button class='dbtn ghost' id='" + prefix + "-test' type='button' disabled>测试</button>" +
+          // 用户 m7468：测试结果紧挨测试常驻；保留上次结果缓存，还没测过时置灰。
+          "<button class='dbtn ghost pp-test-open' id='" + prefix + "-test-result' type='button' disabled title='还没有测试结果'>测试结果</button>" +
+          ppTestTipHtml(kind) +
+          "<span class='pp-prev-stats' id='" + prefix + "-prev-stats'></span>" +
+          "</div>"
         : "") + "</div>";
+  }
+  // G6：底部说明只写短句，完整含义收进 title / aria-label，不再把统计挤到换行。
+  function ppTestTipHtml(kind){
+    var shortTip = "只测已保存的提示词，真调一次" + (kind === "jev" ? " JEV 判断" : (kind === "reply" ? "回复模型" : "决策模型")) + "。";
+    var fullTip = shortTip + (kind === "decision" ? "" : (kind === "jev" ? "不写记录、不发言、不转交。" : "不写记录、不发言。"));
+    return "<span class='dtip' title='" + esc(fullTip) + "' aria-label='" + esc(fullTip) + "' style='margin:0'>" + esc(shortTip) + "</span>";
+  }
+  // G7a：试跑弹窗必须挂在 document.body 顶层（position:fixed; inset:0; z-index:2000），
+  // 否则它在 .pp-right 的层叠上下文里，遮罩只压暗右栏、盖不住顶部导航和左侧。
+  function ppTestModalHtml(kind){
+    var prefix = ppPrefix(kind);
+    return "<div class='pp-test pp-test-modal' id='" + prefix + "-test-box' hidden role='dialog' aria-modal='true' aria-label='测试结果'>" +
+      "<div class='pp-test-card'>" +
+      "<div class='pp-test-head'><h4>试跑结果</h4>" +
+      "<button class='dmini' id='" + prefix + "-test-close' type='button' aria-label='关闭测试结果'>关闭</button>" +
+      "<button class='dmini' id='" + prefix + "-test-clear' type='button' hidden>清空结果</button></div>" +
+      "<div class='pp-test-meta' id='" + prefix + "-test-meta'></div>" +
+      "<div class='pp-test-body' id='" + prefix + "-test-out'></div></div></div>";
+  }
+  // 每个 kind 只保证 body 顶层有一份弹窗；重画设置页、切换子页签时清掉内层旧副本，防重复 id。
+  function ppEnsureTestModals(){
+    ["decision", "jev", "reply"].forEach(function(kind){
+      var prefix = ppPrefix(kind);
+      var nodes = document.querySelectorAll("#" + prefix + "-test-box");
+      var keep = null;
+      for(var i = 0; i < nodes.length; i++){
+        var n = nodes[i];
+        if(!n.classList || !n.classList.contains("pp-test-modal")) continue;
+        if(!keep && n.parentNode === document.body) keep = n;
+      }
+      for(var j = 0; j < nodes.length; j++){
+        var node = nodes[j];
+        if(node === keep) continue;
+        if(keep){ if(node.parentNode) node.parentNode.removeChild(node); }
+        else if(node.parentNode !== document.body){ document.body.appendChild(node); keep = node; }
+        else keep = node;
+      }
+      if(!keep && document.body && typeof document.body.insertAdjacentHTML === "function"){
+        document.body.insertAdjacentHTML("beforeend", ppTestModalHtml(kind));
+      }
+    });
   }
   // v4.84（用户 m09179 第 7 条）：模板库那套「新建 / 编辑 / 删除」的界面整块撤掉。
   // 自定义页只做一件事：把三个提示词页里改过或自己写的段按来源列出来，就地改正文。
-  // 模板库本身还在（改默认模板时自动存一份「原名·复制（自写）」要用它），只是不再单独展示。
+    // 模板库本身还在（改默认模板时自动存一份「原名·复制」要用它），只是不再单独展示。
   var PP_SELF_NOTICE = "";
   // 用户 m18321 第 3 条：自定义段只有在停用后才能删；确认后从布局里摘掉，保存失败再放回原位。
   function ppSelfDelete(smk, smi, skipPrompt){
@@ -1330,7 +1725,7 @@
         var t = String(m.type || "");
         if(t !== "text" && t !== "custom") return;
         if(!ppModIsCustom(st, m)) return;
-        rows.push({kind:k, index:i, name:String(m.label || "自写文本"), body:String(m.content || ""), on:m.enabled !== false});
+        rows.push({kind:k, index:i, name:ppPrettyLabel(String(m.label || "自写文本")), body:String(m.content || ""), on:m.enabled !== false});
       });
     });
     return rows;
@@ -1354,7 +1749,7 @@
   function ppSelfModHtml(){
     var rows = ppSelfModRows();
     var head = "<div class='pm-note ptpl-note'>只列改过或自己写的段，默认模板不列。正文和提示词页是同一份，" +
-      "点「保存这一段」那边立刻同步；改默认模板会先复制一份「原名·复制（自写）」，原件不动。</div>";
+      "点「保存这一段」那边立刻同步；改默认模板会先复制一份「原名·复制」，原件不动。</div>";
     var cols = PP_SELF_COLS.map(function(p){
       var k = p[0], list = rows.filter(function(r){ return r.kind === k; });
       var selKey = ppTplSel[k] || "", sel = null;
@@ -1389,12 +1784,98 @@
     var next = wrap.firstChild;
     if(next && box.parentNode) box.parentNode.replaceChild(next, box);
   }
+  // Catalog reads must not replace unsaved layouts or be overwritten by a late preview.
+  var ppToolPage = null, ppToolWrites = new Set();
+  function ppToolActive(page){
+    return !!page && page === ppToolPage && ppCurrent(page) && ppIsPromptPage(curPage) && ppPane === "tools";
+  }
+  function ppToolTrack(write){
+    ppToolWrites.add(write);
+    function clear(){ ppToolWrites.delete(write); }
+    write.then(clear, clear);
+    return write;
+  }
+  function ppToolLoad(){
+    if(ppToolActive(ppToolPage) && ppToolPage.loading) return ppToolPage.loading;
+    var sid = ppEffectiveSid();
+    var page = ppToolPage = {sid:sid};
+    var sides = ["decision", "reply"], wait = Array.from(ppToolWrites);
+    sides.forEach(function(kind){
+      var picker = ppState(kind, sid).pickerWrite;
+      if(picker) wait.push(picker);
+    });
+    page.loading = Promise.allSettled(wait).then(function(){
+      if(!ppToolActive(page)) return;
+      return Promise.all(sides.map(function(kind){
+        return ppRequest(ppLayoutPath({kind:kind, sid:sid})).then(function(d){
+          if(!Array.isArray(d.tool_choices) || !Array.isArray(d.tools_selected)) throw new Error("缺少工具选择数据");
+          var views = d.tool_definition_views && typeof d.tool_definition_views === "object" ? d.tool_definition_views : {};
+          page[kind] = {kind:kind, sid:sid, toolPage:page, toolChoices:d.tool_choices, toolsSelected:d.tools_selected.map(String), toolDefinitions:views};
+        });
+      }));
+    }).then(function(){
+      if(!ppToolActive(page)) return;
+      page.groups = ppToolGroups(page);
+    }).catch(function(err){
+      page.error = "读取工具失败：" + err.message + "。请刷新重试。";
+    }).then(function(){
+      page.loading = null; ppPaintToolList(page);
+    });
+    ppPaintToolList(page);
+    return page.loading;
+  }
+  function ppPaintToolList(page){
+    if(!ppToolActive(page)) return;
+    ppSetText(document.getElementById("ptd-scope"), !page.sid ? "群聊全局" : (page.sid === "pm:*" ? "私聊全局" : sidLabel(page.sid)));
+    var list = document.getElementById("ptd-list"), notice = document.getElementById("ptd-notice");
+    if(!list || !notice) return;
+    var ready = !!page.groups, messages = [], error = !!page.error;
+    ["decision", "reply"].forEach(function(kind){
+      var side = page[kind], label = kind === "decision" ? "决策" : "回复";
+      var count = ready ? ppToolCount(side) + " / " + side.toolChoices.filter(function(t){ return !t.subagent_excluded; }).length : "—";
+      ppSetText(document.getElementById("ptd-" + kind), count);
+      if(ready && side.notice) messages.push(label + side.notice);
+      if(ready && side.error) error = true;
+    });
+    notice.classList.toggle("error", error);
+    ppSetText(notice, page.error || (page.loading ? "正在读取工具…" : messages.join(" · ")));
+    list.innerHTML = ready ? ppToolBox(page) : "";
+    var defs = document.getElementById("ptd-defs-list"), defsCount = document.getElementById("ptd-defs-count");
+    if(defsCount) ppSetText(defsCount, ready && page.groups ? "共 " + page.rows.size + " 个" : "");
+    if(defs && !page.defsDrawn){
+      if(ready && page.groups){ defs.innerHTML = ppToolDefsBox(page); page.defsDrawn = true; }
+      else defs.innerHTML = "<div class='ptd-defs-empty'>" + (page.error ? "读取工具定义失败，请刷新重试。" : "正在读取工具定义…") + "</div>";
+    }
+  }
+  function ppSaveToolPick(s, path, body){
+    var page = s.toolPage;
+    if(s.saving || !ppToolActive(page)) return;
+    var before = s.toolsSelected;
+    s.toolsSelected = body.names; s.saving = true; s.error = false; s.notice = "正在保存…";
+    ppPaintToolList(page);
+    return ppToolTrack(ppRequest(path, body).then(function(d){
+      if(Array.isArray(d.names)) s.toolsSelected = d.names.map(String);
+      s.notice = "勾选已保存";
+    }, function(err){
+      s.toolsSelected = before; s.error = true; s.notice = "勾选未保存，已撤回：" + err.message;
+    }).then(function(){ s.saving = false; ppPaintToolList(page); }));
+  }
+  function ppToolAction(button){
+    var page = ppToolPage;
+    if(!ppToolActive(page)) return;
+    if(button.getAttribute("data-tool-action") === "reload") return ppToolLoad();
+  }
+
+  function ppPaneName(name){
+    return ["reply", "jev", "tools", "templates"].indexOf(name) >= 0 ? name : "decision";
+  }
   function promptPageBlockHtml(){
-    var pane = (ppPane === "reply" || ppPane === "jev" || ppPane === "templates") ? ppPane : "decision";
+    var pane = ppPaneName(ppPane);
     return "<div class='pp'><div class='pp-tabs'>" +
       "<button type='button' class='pp-tab" + (pane === "decision" ? " on" : "") + "' data-pp='decision'>决策提示词<span class='pp-sub'>判这一轮回不回</span></button>" +
       "<button type='button' class='pp-tab" + (pane === "jev" ? " on" : "") + "' data-pp='jev'>JEV 提示词<span class='pp-sub'>专用模型判回不回</span></button>" +
       "<button type='button' class='pp-tab" + (pane === "reply" ? " on" : "") + "' data-pp='reply'>回复提示词<span class='pp-sub'>真正开口说话</span></button>" +
+      "<button type='button' class='pp-tab" + (pane === "tools" ? " on" : "") + "' data-pp='tools'>工具定义<span class='pp-sub'>勾选与说明</span></button>" +
       "<button type='button' class='pp-tab" + (pane === "templates" ? " on" : "") + "' data-pp='templates'>自定义<span class='pp-sub'>改过的和自写的</span></button>" +
       "</div><div class='pp-pane' data-pane='decision'" + (pane === "decision" ? "" : " hidden") + "><div class='pp-left'>" +
       "<div class='pp-left-head' id='pp-head-decision' data-pp-editor='decision'>" + ppToolbarHtml(ppState("decision")) + "</div>" +
@@ -1410,6 +1891,7 @@
       "<div class='pp-left-head' id='pp-head-reply' data-pp-editor='reply'>" + ppToolbarHtml(ppState("reply")) + "</div>" +
       "<div class='pp-left-mc'>" + replyToolBlockHtml() + "</div><div class='pp-left-body'>" +
       promptEditorBlockHtml("reply") + "</div></div><div class='pp-right'>" + promptPrevBlockHtml("reply") + "</div></div>" +
+      "<div class='pp-pane pp-pane-wide' data-pane='tools'" + (pane === "tools" ? "" : " hidden") + ">" + ppToolPageHtml() + "</div>" +
       "<div class='pp-pane pp-pane-wide' data-pane='templates'" + (pane === "templates" ? "" : " hidden") + ">" +
       ppTplPageHtml() + "</div>" +
       "</div>";
@@ -1471,16 +1953,10 @@
   }
 
   function dScopeSidForDecision(){
-    if(scopeSid) return scopeSid;
-    var promptState = ppState("decision");
-    if(promptState.contextSid) return promptState.contextSid;
-    try{
-      if(sessCache && sessCache.length){
-        var a = sessCache[0] || {};
-        return typeof a === "string" ? a : String(a.sid || a.session_id || a.id || "");
-      }
-    }catch(e){}
-    return "";
+    // 试跑挑样本会话：提示词两页优先自己这一侧（群聊页挑群聊、私聊页挑私聊），
+    // 且始终返回真实会话 sid（gm:<id> / dm:<id>），不带 pm:* 这种全局占位。
+    if(scopeSid) return String(scopeSid);
+    return ppRtSid(ppState("decision"));
   }
 
 
@@ -1488,18 +1964,32 @@
   // 用户 m16904 第 2、3 条：试跑结果以前是一坨纯文本，模型还显示成内部引用
   // （52acaec3deeb:c725ed8dfa5f4e4e91343d4c1dd6ed76 这种）。现在统一成
   // 「一行信息胶囊 + 分段块」，模型名按设置页下拉里的名字显示。
-  function ppModelLabel(ref){
-    var v = String(ref || "");
+  // G7b：模型名优先取后端随结果返回的 model_label；其次查页面模型下拉的 option 与
+  // 全局模型清单（DOPT / JEVOPT 的 models）。绝不把内部 hash 引用（provider:hash）裸给用户看。
+  function ppModelLabel(ref, label){
+    var shown = (label === undefined || label === null) ? "" : String(label).trim();
+    if(shown) return shown;
+    var v = String(ref || "").trim();
     if(!v) return "";
     var hit = "";
     var sels = document.querySelectorAll("select[data-k$='_model']");
     for(var i = 0; i < sels.length && !hit; i++){
       var op = sels[i].options || [];
       for(var j = 0; j < op.length; j++){
-        if(op[j].value === v){ hit = String(op[j].text || ""); break; }
+        if(String(op[j].value || "") === v && op[j].text){ hit = String(op[j].text); break; }
       }
     }
-    return hit || v;
+    var pools = [DOPT, JEVOPT];
+    for(var pi = 0; pi < pools.length && !hit; pi++){
+      var models = (pools[pi] && pools[pi].models) || [];
+      for(var mi = 0; mi < models.length; mi++){
+        var mm = models[mi];
+        if(mm && String(mm.value || "") === v && mm.label){ hit = String(mm.label); break; }
+      }
+    }
+    if(hit) return hit;
+    if(/^[0-9a-fA-F]{8,}(?::[0-9a-fA-F]{8,})?$/.test(v)) return "未知模型";
+    return v;
   }
   function ppTestMeta(meta){
     var h = "";
@@ -1516,6 +2006,9 @@
   function ppTestSec(title, text, tone, extra){
     var ex = extra || {};
     var t = (text === undefined || text === null) ? "" : String(text);
+    // 用户 m7468：思考过程统一在区块里做一次美化清理（调用方已经 ppTight 过也不影响，幂等），
+    // 防止任何试跑路径漏掉这一步而把 reply true. 这类原始决定直接露出来。
+    if(!ex.html && String(title || "") === "思考过程") t = ppTight(t);
     if(!ex.html && !t) return "";
     var body = ex.html ? ex.html : ("<div class='pp-test-sect'>" + esc(t) + "</div>");
     return "<div class='pp-test-sec" + (tone ? (" " + tone) : "") + "'>" +
@@ -1523,10 +2016,45 @@
       (ex.badge ? ("<span class='pp-test-badge " + (ex.badge.tone || "") + "'>" + esc(ex.badge.text) + "</span>") : "") +
       "</div>" + body + "</div>";
   }
-  // 用户 m17185：思考过程里的空行去掉，省点高度。
+  // 用户 m7468：模型思考末尾有时会漏出原始决定行（如 `reply true.` 或 {"reply": true, ...}），
+  // 可能单独一行，也可能在末尾代码围栏里。「思考过程」美化时只剥掉这类尾部片段；
+  // 原始返回区和正在处理的正文都不改。
+  function ppThoughtRawLine(line){
+    var t = String(line == null ? "" : line).trim();
+    if(/^(?:reply|should_reply)\s*[:=]?\s*(?:true|false)\s*[.。]?$/i.test(t)) return true;
+    if(/^\{\s*"reply"\s*:\s*(?:true|false)(?:\s*,[\s\S]*)?\}\s*$/i.test(t)) return true;
+    return false;
+  }
   function ppTight(text){
-    return String(text == null ? "" : text).split(/\r?\n/)
-      .filter(function(l){ return l.trim() !== ""; }).join("\n");
+    var lines = String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n")
+      .filter(function(l){ return l.trim() !== ""; });
+    while(lines.length){
+      var last = lines[lines.length - 1].trim();
+      if(/^```/.test(last)){
+        var start = -1;
+        for(var i = lines.length - 2; i >= 0; i--){ if(/^```/.test(lines[i].trim())){ start = i; break; } }
+        if(start >= 0){
+          var inner = lines.slice(start + 1, lines.length - 1);
+          var raw = inner.every(function(l){ return ppThoughtRawLine(l); });
+          if(!raw){
+            var joined = inner.join("\n").trim();
+            if(joined){
+              try{
+                var obj = JSON.parse(joined);
+                raw = !!(obj && typeof obj === "object" && !Array.isArray(obj) && Object.prototype.hasOwnProperty.call(obj, "reply"));
+              }catch(e){ raw = false; }
+            }
+          }
+          if(raw){ lines = lines.slice(0, start); continue; }
+        }
+        break;
+      }
+      if(ppThoughtRawLine(last)){ lines.pop(); continue; }
+      break;
+    }
+    var out = "";
+    for(var k = 0; k < lines.length; k++){ if(k) out += "\n"; out += lines[k]; }
+    return out;
   }
   // 用户 m17185：回复按 <msg><text>…</text></msg> 拆成气泡。标签外面还有字、
   // 或者某个 msg 里没有 text，都算不合规——不合规就不包装，原样带标签显示。
@@ -1547,7 +2075,190 @@
       out.bubbles.every(function(b){ return b.hasText && b.body !== ""; });
     return out;
   }
+  // ===== G7c：最近一次试跑结果的本地缓存 + 后端对齐 =====
+  // localStorage 键：mdp_prompt_test_last:<kind>|<sid>。ppTestShow 立刻写；刷新 / 切 kind / 切 sid
+  // 时先本地恢复「测试结果」按钮与弹窗内容（不自动弹出），再异步 GET /prompt-test-last 对齐后端；
+  // 「清空结果」两边一起清（DELETE 本地 + POST .../prompt-test-last/clear {kind, sid}）。
+  var ppTestLastSeq = 0;
+  function ppTestKindOfPrefix(prefix){ return prefix === "rep" ? "reply" : (prefix === "jev" ? "jev" : "decision"); }
+  function ppTestSidFor(kind){
+    if(kind === "decision" && typeof dScopeSidForDecision === "function") return dScopeSidForDecision();
+    var st = ppState(kind);
+    return st ? ppRtSid(st) : "";
+  }
+  function ppTestStorageKey(kind, sid){ return "mdp_prompt_test_last:" + String(kind) + "|" + String(sid || ""); }
+  function ppTestReadLocal(kind, sid){
+    try{
+      var raw = localStorage.getItem(ppTestStorageKey(kind, sid));
+      if(!raw) return null;
+      var d = JSON.parse(raw);
+      if(!d || !Array.isArray(d.meta) || !Array.isArray(d.secs)) return null;
+      return d;
+    }catch(e){ return null; }
+  }
+  function ppTestWriteLocal(kind, sid, rec){
+    try{ localStorage.setItem(ppTestStorageKey(kind, sid), JSON.stringify(rec)); }catch(e){}
+  }
+  function ppTestDropLocal(kind, sid){
+    try{ localStorage.removeItem(ppTestStorageKey(kind, sid)); }catch(e){}
+  }
+  function ppTestFill(prefix, meta, secs, emptyText, open){
+    var box = document.getElementById(prefix + "-test-box");
+    var mEl = document.getElementById(prefix + "-test-meta");
+    var oEl = document.getElementById(prefix + "-test-out");
+    var clr = document.getElementById(prefix + "-test-clear");
+    if(!box || !oEl) return false;
+    if(open) box.hidden = false;
+    if(clr) clr.hidden = false;
+    var op = document.getElementById(prefix + "-test-result");
+    if(op){ op.hidden = false; op.disabled = false; op.setAttribute("title", "查看上次测试结果"); }
+    if(mEl){ mEl.innerHTML = ppTestMeta(meta); mEl.hidden = !mEl.innerHTML; }
+    var h = "";
+    (secs || []).forEach(function(s){ if(s) h += ppTestSec(s[0], s[1], s[2], s[3]); });
+    oEl.innerHTML = h || ("<div class='pp-test-empty'>" + esc(emptyText || "没有内容") + "</div>");
+    return true;
+  }
+  // 没有记录（新 sid / 清空之后）时把试跑栏复位回「还没测过」，不残留上一次会话的结果。
+  function ppTestBlank(prefix){
+    var box = document.getElementById(prefix + "-test-box");
+    var mEl = document.getElementById(prefix + "-test-meta");
+    var oEl = document.getElementById(prefix + "-test-out");
+    var clr = document.getElementById(prefix + "-test-clear");
+    if(box) box.hidden = true;
+    if(mEl){ mEl.innerHTML = ""; mEl.hidden = true; }
+    if(oEl) oEl.innerHTML = "";
+    if(clr) clr.hidden = true;
+    var op = document.getElementById(prefix + "-test-result");
+    if(op){ op.hidden = false; op.disabled = true; op.setAttribute("title", "还没有测试结果"); }
+  }
+  // G7c：把三种试跑响应分别转成弹窗要的 {meta, secs, empty}。实时测试与刷新/切页恢复共用
+  // 同一组纯函数，保证同一份 raw result 渲染出来的分类标签、说明和分段逐字一致。
+  function ppTestDecisionView(r, sid){
+    r = r || {};
+    var meta = [], secs = [];
+    meta.push(["结论", r.failed ? "失败（按「决策失败时」的设置处理）" : (r.reply ? "建议回复" : "建议不回")]);
+    if(r.model || r.model_label) meta.push(["模型", ppModelLabel(r.model, r.model_label) + (r.via === "fallback" ? "（备用）" : "")]);
+    meta.push(["尝试", (r.attempts || 1) + " 次"]);
+    if(r.elapsed) meta.push(["用时", r.elapsed + " 秒"]);
+    if(r.tools_used && r.tools_used.length) meta.push(["用了工具", r.tools_used.join("、")]);
+    if(r.reason) secs.push(["理由", r.reason]);
+    if(r.error) secs.push(["错误", r.error, "bad"]);
+    if(r.reasoning) secs.push(["思考过程", ppTight(String(r.reasoning).slice(0, 4000))]);
+    if(r.raw) secs.push(["原始返回", String(r.raw).slice(0, 1200)]);
+    return {meta:meta, secs:secs, empty:"模型没给理由"};
+  }
+  function ppTestJevView(r, sid){
+    r = r || {};
+    var j = r.jev || {};
+    var meta = [], secs = [];
+    meta.push(["会话", sid ? sidLabel(sid) : "（没有可用会话，用了空窗口）"]);
+    var apiBase = String(j.api_base || "");
+    var apiFull = j.backend === "custom"
+      ? ("自定义第三方 · " + apiBase + (j.api_model ? (" · " + j.api_model) : ""))
+      : "宿主 decision 模型";
+    meta.push(["接口", (j.backend === "custom" && j.model) ? "自定义第三方" : apiFull, apiFull]);
+    var prob = (j.prob_reply === null || j.prob_reply === undefined) ? null : Number(j.prob_reply);
+    if(prob === null && j.prob_reply_display) meta.push(["概率", String(j.prob_reply_display)]);
+    else if(prob !== null && isFinite(prob)){
+      meta.push(["概率", (j.prob_reply_display || (Math.round(prob * 100) + "%")) +
+                 "（区间 " + Math.round(Number(j.lower || 0) * 100) + "%～" + Math.round(Number(j.upper || 0) * 100) + "%）"]);
+    }
+    meta.push(["结论", r.failed ? "失败（按「决策失败时」的设置处理）" : (r.reply ? "建议回复" : "建议不回")]);
+    var zoneText = {reply:"回复区", no_reply:"不回复区", uncertain:"不确定区"}[String(j.zone || "")];
+    if(zoneText) meta.push(["落在", zoneText]);
+    if(j.model || j.model_label || r.model_label) meta.push(["模型", ppModelLabel(j.model, j.model_label || r.model_label) + (Number(j.attempts || 1) > 1 ? ("（第 " + j.attempts + " 次才成）") : "")]);
+    if(j.elapsed) meta.push(["用时", j.elapsed + " 秒"]);
+    if(r.reason) secs.push(["理由", String(r.reason)]);
+    if(r.failed) secs.push(["错误", String(r.error || j.error || "没给原因"), "bad"]);
+    if(j.transfer_skipped) secs.push(["提示", "不确定时设的是「交给决策模型」：试跑不转交，线上会再多调一次普通决策。"]);
+    return {meta:meta, secs:secs, empty:"这次没给理由"};
+  }
+  function ppTestReplyView(r, sid){
+    r = r || {};
+    var meta = [], secs = [];
+    meta.push(["会话", sid ? sidLabel(sid) : "（没有可用会话，用了空窗口）"]);
+    meta.push(["喂进去", (r.messages || 0) + " 条纯文字消息 · 系统提示词 " + (r.system_chars || 0) + " 字"]);
+    if(r.model || r.model_label) meta.push(["模型", ppModelLabel(r.model, r.model_label)]);
+    if(r.elapsed) meta.push(["用时", r.elapsed + " 秒"]);
+    if(r.input_tokens || r.output_tokens){
+      meta.push(["token", "入 " + (r.input_tokens || 0) + " · 出 " + (r.output_tokens || 0) +
+                 (r.cached_tokens ? (" · 缓存 " + r.cached_tokens) : "")]);
+    }
+    if(!r.ok) secs.push(["错误", String(r.error || "回复模型没有返回"), "bad"]);
+    if(r.reasoning) secs.push(["思考过程", ppTight(String(r.reasoning).slice(0, 4000))]);
+    if(r.text){
+      var pr = ppParseReply(r.text);
+      if(pr.ok){
+        var bub = pr.bubbles.map(function(b){ return "<div class='pp-test-bub'>" + esc(b.body) + "</div>"; }).join("");
+        secs.push(["回复", "", "ok", { badge: { text: "标签正常", tone: "ok" }, html: bub }]);
+      }else{
+        secs.push(["回复", String(r.text).slice(0, 4000), "bad", { badge: { text: "标签不合规", tone: "bad" } }]);
+      }
+    }
+    return {meta:meta, secs:secs, empty:"模型没给内容"};
+  }
+  function ppTestViewFor(kind, r, sid){
+    if(kind === "jev") return ppTestJevView(r, sid);
+    if(kind === "reply") return ppTestReplyView(r, sid);
+    return ppTestDecisionView(r, sid);
+  }
+  // 兼容两种后端形态：旧版本地缓存 {meta, secs}，以及 /prompt-test-last 直接返回的 raw result。
+  function ppTestRecordFromResponse(kind, sid, d){
+    if(arguments.length === 1){ d = kind; kind = ""; sid = ""; }
+    else if(arguments.length === 2 && sid && typeof sid === "object"){ d = sid; sid = ""; }
+    if(!d || typeof d !== "object") return null;
+    var envelope = d;
+    var r = envelope.result !== undefined ? envelope.result
+      : (envelope.record !== undefined ? envelope.record
+      : (envelope.last !== undefined ? envelope.last
+      : (envelope.data !== undefined ? envelope.data
+      : (envelope.test !== undefined ? envelope.test : envelope))));
+    if(!r || typeof r !== "object" || Array.isArray(r)) return null;
+    var at = Number(r.at || r.saved_at || r.time || envelope.saved_at || envelope.at || 0) || 0;
+    if(Array.isArray(r.meta) || Array.isArray(r.secs)){
+      return {v:1, at:at,
+              meta:Array.isArray(r.meta) ? r.meta : [], secs:Array.isArray(r.secs) ? r.secs : [],
+              empty:String(r.empty || r.empty_text || r.emptyText || "")};
+    }
+    kind = String(kind || "");
+    if(kind !== "decision" && kind !== "jev" && kind !== "reply") return null;
+    var known = false, markers = ["ok","text","reply","failed","reason","model","model_label","jev","reasoning","elapsed","attempts","error","raw","usage"];
+    for(var i = 0; i < markers.length; i++) if(Object.prototype.hasOwnProperty.call(r, markers[i])){ known = true; break; }
+    if(!known) return null;
+    var view = ppTestViewFor(kind, r, String(sid === undefined || sid === null ? "" : sid));
+    return {v:1, at:at, meta:view.meta, secs:view.secs, empty:view.empty};
+  }
+  // 先本地恢复（立刻），再异步向后端对齐：同一 kind+sid 只保留最新的一份。
+  function ppTestRestore(kind, sid){
+    if(kind !== "decision" && kind !== "jev" && kind !== "reply") return;
+    var prefix = ppPrefix(kind);
+    if(sid === undefined || sid === null) sid = ppTestSidFor(kind);
+    sid = String(sid || "");
+    var local = ppTestReadLocal(kind, sid);
+    if(local) ppTestFill(prefix, local.meta, local.secs, local.empty, false);
+    else ppTestBlank(prefix);
+    var token = ++ppTestLastSeq;
+    get(API + "/prompt-test-last?kind=" + encodeURIComponent(kind) + "&sid=" + encodeURIComponent(sid))
+      .then(function(d){
+        if(token !== ppTestLastSeq) return;
+        var rec = ppTestRecordFromResponse(kind, sid, d);
+        if(!rec){
+          // 后端明确回了「这个作用域没有记录」：本地旧缓存也一起清掉，别留着过期内容。
+          if(d && d.ok && d.result === null){ ppTestDropLocal(kind, sid); ppTestBlank(prefix); }
+          return;
+        }
+        rec.at = (rec.at > 0 && rec.at < 1e12) ? rec.at * 1000 : rec.at;
+        var cur = ppTestReadLocal(kind, sid);
+        if(rec.at > 0 && cur && Number(cur.at || 0) > rec.at) return;   // 本地还更新，别倒回去
+        if(!rec.at) rec.at = Date.now();
+        ppTestWriteLocal(kind, sid, rec);
+        ppTestFill(prefix, rec.meta, rec.secs, rec.empty, false);
+      })
+      .catch(function(err){ if(!mdAbortIsAbort(err)) return; });
+  }
   function ppTestClear(prefix){
+    var kind = ppTestKindOfPrefix(prefix);
+    var sid = ppTestSidFor(kind);
     var box = document.getElementById(prefix + "-test-box");
     var clr = document.getElementById(prefix + "-test-clear");
     var mEl = document.getElementById(prefix + "-test-meta");
@@ -1557,24 +2268,27 @@
     if(oEl) oEl.innerHTML = "";
     if(clr) clr.hidden = true;
     var op = document.getElementById(prefix + "-test-result");
-    if(op) op.hidden = true;
+    if(op){ op.hidden = false; op.disabled = true; op.setAttribute("title", "还没有测试结果"); }
+    ppTestLastSeq += 1;
+    ppTestDropLocal(kind, sid);
+    // 后端也存了最近记录：一起清掉（失败不弹窗，本地已清干净，下次对齐会再清）。
+    try{
+      mdFetch(API + "/prompt-test-last/clear", {
+        method: "POST", credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({kind: kind, sid: sid})
+      }, "page").catch(function(){});
+    }catch(e){}
   }
-  function ppTestShow(prefix, meta, secs, emptyText){
-    var box = document.getElementById(prefix + "-test-box");
-    var mEl = document.getElementById(prefix + "-test-meta");
-    var oEl = document.getElementById(prefix + "-test-out");
-    var clr = document.getElementById(prefix + "-test-clear");
-    if(!box || !oEl) return;
-    box.hidden = false;
-    if(clr) clr.hidden = false;
-    var op = document.getElementById(prefix + "-test-result");
-    if(op) op.hidden = false;
-    if(mEl){ mEl.innerHTML = ppTestMeta(meta); mEl.hidden = !mEl.innerHTML; }
-    var h = "";
-    (secs || []).forEach(function(s){ if(s) h += ppTestSec(s[0], s[1], s[2], s[3]); });
-    oEl.innerHTML = h || ("<div class='pp-test-empty'>" + esc(emptyText || "没有内容") + "</div>");
+  function ppTestShow(prefix, meta, secs, emptyText, sid){
+    var kind = ppTestKindOfPrefix(prefix);
+    if(sid === undefined || sid === null) sid = ppTestSidFor(kind);
+    if(!ppTestFill(prefix, meta, secs, emptyText, true)) return;
+    ppTestLastSeq += 1;
+    ppTestWriteLocal(kind, String(sid || ""), {v:1, at:Date.now(), meta:meta || [], secs:secs || [], empty:emptyText || ""});
   }
   function ppTestWait(prefix, text){
+    ppTestLastSeq += 1;
     var box = document.getElementById(prefix + "-test-box");
     var mEl = document.getElementById(prefix + "-test-meta");
     var oEl = document.getElementById(prefix + "-test-out");
@@ -1583,7 +2297,7 @@
     box.hidden = false;
     if(clr) clr.hidden = false;
     var op = document.getElementById(prefix + "-test-result");
-    if(op) op.hidden = false;
+    if(op){ op.hidden = false; op.disabled = true; op.setAttribute("title", "测试进行中"); }
     if(mEl){ mEl.innerHTML = ""; mEl.hidden = true; }
     oEl.innerHTML = "<div class='pp-test-empty'>" + esc(text) + "</div>";
   }
@@ -1598,18 +2312,8 @@
       .then(function(d){
         var r = (d && d.result) || {};
         if(!d || !d.ok){ ppTestShow("dec", [], [["错误", (d && d.error) || "接口没回数据", "bad"]]); return; }
-        var meta = [];
-        meta.push(["结论", r.failed ? "失败（按「决策失败时」的设置处理）" : (r.reply ? "建议回复" : "建议不回")]);
-        if(r.model) meta.push(["模型", ppModelLabel(r.model) + (r.via === "fallback" ? "（备用）" : "")]);
-        meta.push(["尝试", (r.attempts || 1) + " 次"]);
-        if(r.elapsed) meta.push(["用时", r.elapsed + " 秒"]);
-        if(r.tools_used && r.tools_used.length) meta.push(["用了工具", r.tools_used.join("、")]);
-        var secs = [];
-        if(r.reason) secs.push(["理由", r.reason]);
-        if(r.error) secs.push(["错误", r.error, "bad"]);
-        if(r.reasoning) secs.push(["思考过程", ppTight(String(r.reasoning).slice(0, 4000))]);
-        if(r.raw) secs.push(["原始返回", String(r.raw).slice(0, 1200)]);
-        ppTestShow("dec", meta, secs, "模型没给理由");
+        var view = ppTestDecisionView(r, sid);
+        ppTestShow("dec", view.meta, view.secs, view.empty, sid);
       })
       .catch(function(err){ ppTestFail("dec", err); });
   }
@@ -1623,32 +2327,8 @@
       .then(function(d){
         if(!d || !d.ok){ ppTestShow("jev", [], [["错误", (d && d.error) || "接口没回数据", "bad"]]); return; }
         var r = d.result || {};
-        var j = r.jev || {};
-        var meta = [];
-        meta.push(["会话", sid ? sidLabel(sid) : "（没有可用会话，用了空窗口）"]);
-        var apiBase = String(j.api_base || "");
-        var apiFull = j.backend === "custom"
-          ? ("自定义第三方 · " + apiBase + (j.api_model ? (" · " + j.api_model) : ""))
-          : "宿主 decision 模型";
-        // 用户 m16904：接口那格以前把整条 base URL 铺出来，一行放不下就换行。
-        // 现在只留「自定义第三方」，完整地址挂在悬浮说明里；模型名单独一格。
-        meta.push(["接口", (j.backend === "custom" && j.model) ? "自定义第三方" : apiFull, apiFull]);
-        var prob = (j.prob_reply === null || j.prob_reply === undefined) ? null : Number(j.prob_reply);
-        if(prob === null && j.prob_reply_display) meta.push(["概率", String(j.prob_reply_display)]);
-        else if(prob !== null && isFinite(prob)){
-          meta.push(["概率", (j.prob_reply_display || (Math.round(prob * 100) + "%")) +
-                     "（区间 " + Math.round(Number(j.lower || 0) * 100) + "%～" + Math.round(Number(j.upper || 0) * 100) + "%）"]);
-        }
-        meta.push(["结论", r.failed ? "失败（按「决策失败时」的设置处理）" : (r.reply ? "建议回复" : "建议不回")]);
-        var zoneText = {reply:"回复区", no_reply:"不回复区", uncertain:"不确定区"}[String(j.zone || "")];
-        if(zoneText) meta.push(["落在", zoneText]);
-        if(j.model) meta.push(["模型", ppModelLabel(j.model) + (Number(j.attempts || 1) > 1 ? ("（第 " + j.attempts + " 次才成）") : "")]);
-        if(j.elapsed) meta.push(["用时", j.elapsed + " 秒"]);
-        var secs = [];
-        if(r.reason) secs.push(["理由", String(r.reason)]);
-        if(r.failed) secs.push(["错误", String(r.error || j.error || "没给原因"), "bad"]);
-        if(j.transfer_skipped) secs.push(["提示", "不确定时设的是「交给决策模型」：试跑不转交，线上会再多调一次普通决策。"]);
-        ppTestShow("jev", meta, secs, "这次没给理由");
+        var view = ppTestJevView(r, sid);
+        ppTestShow("jev", view.meta, view.secs, view.empty, sid);
       })
       .catch(function(err){ ppTestFail("jev", err); });
   }
@@ -1663,29 +2343,8 @@
       .then(function(d){
         if(!d || !d.ok){ ppTestShow("rep", [], [["错误", (d && d.error) || "接口没回数据", "bad"]]); return; }
         var r = d.result || {};
-        var meta = [];
-        meta.push(["会话", sid ? sidLabel(sid) : "（没有可用会话，用了空窗口）"]);
-        meta.push(["喂进去", (r.messages || 0) + " 条纯文字消息 · 系统提示词 " + (r.system_chars || 0) + " 字"]);
-        if(r.model) meta.push(["模型", ppModelLabel(r.model)]);
-        if(r.elapsed) meta.push(["用时", r.elapsed + " 秒"]);
-        if(r.input_tokens || r.output_tokens){
-          meta.push(["token", "入 " + (r.input_tokens || 0) + " · 出 " + (r.output_tokens || 0) +
-                     (r.cached_tokens ? (" · 缓存 " + r.cached_tokens) : "")]);
-        }
-        var secs = [];
-        if(!r.ok) secs.push(["错误", String(r.error || "回复模型没有返回"), "bad"]);
-        if(r.reasoning) secs.push(["思考过程", ppTight(String(r.reasoning).slice(0, 4000))]);
-        if(r.text){
-          // 用户 m17185：回复按气泡显示、标签去掉；标签不合规就原样带标签出来，标题边上挂红角标。
-          var pr = ppParseReply(r.text);
-          if(pr.ok){
-            var bub = pr.bubbles.map(function(b){ return "<div class='pp-test-bub'>" + esc(b.body) + "</div>"; }).join("");
-            secs.push(["回复", "", "ok", { badge: { text: "标签正常", tone: "ok" }, html: bub }]);
-          }else{
-            secs.push(["回复", String(r.text).slice(0, 4000), "bad", { badge: { text: "标签不合规", tone: "bad" } }]);
-          }
-        }
-        ppTestShow("rep", meta, secs, "模型没给内容");
+        var view = ppTestReplyView(r, sid);
+        ppTestShow("rep", view.meta, view.secs, view.empty, sid);
       })
       .catch(function(err){ ppTestFail("rep", err); });
   }
@@ -1697,7 +2356,7 @@
   var ppPane = (function(){
     try{
       var v = sessionStorage.getItem(PP_PANE_KEY) || "";
-      if(v === "reply" || v === "jev" || v === "templates") return v;
+      return ppPaneName(v);
     }catch(e){}
     return "decision";
   })();
@@ -1722,6 +2381,11 @@
           "' data-fwdmode='" + esc(o.v) + "'>" + esc(o.t) + "</button>";
       }).join("") + "</span></div></div>";
   }
+  // 用户 m38046：每个去噪/保护开关左侧都有各自的「示例」按钮（只演示自己这个开关）；保护同轮消息沿用原来的独立示例。
+  // v36（用户 m39593 图4）：新增「裁切优化」开关，也带自己的示例。
+  var CND_DEMO_KEYS = ['protect_tool_groups', 'keep_assistant_enabled', 'trim_link_cards',
+                       'trim_forward_messages', 'trim_image_messages', 'trim_sticker_messages',
+                       'trim_optimizations'];
   function rowHtml(k, f){
     if(k === "forward_mode") return fwdModeHtml(k, f);
     var t = f.type || "string";
@@ -1734,10 +2398,17 @@
     if(k === "prob_pseudo") nmTxt = "<span id='pseudo-nm'>" + nmTxt + "</span>";
     // 用户 m25921：锁定项整行灰掉（开关本身在 fieldControl 里画成 .sw2.lock）。
     var locked = !!LOCKED_ON[k];
+    var ctlHtml = fieldControl(k, f, configCache[k], UNIT_TEXT[k]);
+    // 用户 m33527：「保护同轮消息」开关左侧加一个「示例」按钮，点开看开关开/关的区别动画。
+    if(k === "protect_turn_messages")
+      ctlHtml = "<button type='button' class='mini turn-demo-btn' data-turn-demo='1' title='看开关开/关的区别'>示例</button>" + ctlHtml;
+    // 用户 m38046：每个去噪/保护开关自己的「示例」按钮，只演示自己这个开关。
+    if(CND_DEMO_KEYS.indexOf(k) >= 0)
+      ctlHtml = "<button type='button' class='mini cnd-demo-btn' data-cnd-demo='" + esc(k) + "' title='只演示这个开关：开 / 关的区别'>示例</button>" + ctlHtml;
     return "<div class='setrow inline" + (isList ? " wide" : "") + (locked ? " locked" : "") + "' data-row='" + esc(k) + "'>" +
       "<div class='nm'>" + nmTxt + defaultBadge(f, k) + "</div>" +
       "<div class='ds'>" + esc(tip) + "</div>" +
-      "<div class='ctl" + (isList ? " list" : "") + "'>" + fieldControl(k, f, configCache[k], UNIT_TEXT[k]) + "</div>" +
+      "<div class='ctl" + (isList ? " list" : "") + "'>" + ctlHtml + "</div>" +
       "</div>";
   }
 
@@ -1754,9 +2425,15 @@
     // 由 restPairHtml 单独画（不在这里登记）。
     jitter_enabled: "jitter_seconds",
     burst_merge_enabled: "burst_merge_seconds",
+    // 用户本轮：连发图片开关与「直接显示几张」并成一行（在窗口页的图片组里画）。
+    burst_images: "burst_images_keep",
     // v3.81（用户 m03060）：「节奏」开关与「节奏松紧」并成一行——它们讲的是同一件事
     // （隔几条回一次），各占一行像两个独立功能。数字框在左、开关压最右，与上面几对一致。
     prob_pseudo: "adaptive_rhythm_sigma",
+    // 2026-12-18（用户）：裁切后保留多少组 assistant 信息——开关 + 组数并一行。
+    keep_assistant_enabled: "keep_assistant_groups",
+    // 用户本轮：裁切时清掉纯图片消息——开关 + 保留组数并一行。
+    trim_image_messages: "trim_image_keep_groups",
     // 用户 m06021：静默过滤 6 项改成两两并排（见 SILENT_PAIR / silentPairRowHtml），
     // 条数框由那一行自己画，这里不再登记。
   };
@@ -1829,7 +2506,10 @@
     if(/_seconds$/.test(k)) return "秒";
     if(/_minutes$/.test(k)) return "分钟";
     if(k === "silent_skip_short_len") return "字";
+    // 用户本轮：连发图片直接显示几张，单位「张」。
+    if(k === "burst_images_keep") return "张";
     if(/_count$/.test(k)) return "条";
+    if(/_groups$/.test(k)) return "组";
     // 概率键不加单位：PCT_KEYS 那些键由 fieldControl 自己塞 <b class='pct'>%</b>，
     // 这里再加一个 % 会变成「%%」。
     return "";
@@ -1883,27 +2563,50 @@
     var on = !!(configCache && configCache[onKey]);
     var nm = label || nameOf(onKey, f);
     var hint = f.hint || "";
+    // 用户 m31323：私聊 scope 里带私聊默认的成对行（消息防抖），角标写私聊默认值。
+    var dmScope = !!(scopeSid && cacheSidIsDM(scopeSid));
+    var dmOn = (dmScope && DM_SPECIAL[onKey] && dmDefaultsCache && dmDefaultsCache[onKey] != null) ? dmDefaultsCache[onKey] : null;
+    var dmNum = (dmScope && DM_SPECIAL[numKey] && dmDefaultsCache && dmDefaultsCache[numKey] != null) ? dmDefaultsCache[numKey] : null;
+    var hasDmDef = (dmScope && (dmOn !== null || dmNum !== null));
+    function dmCopyOf(obj, val){
+      if(val === null || val === undefined) return obj;
+      var cp = {};
+      for(var ck in obj) cp[ck] = obj[ck];
+      cp.default = val;
+      return cp;
+    }
     // v3.81（用户 m03060）：节奏这一行的名字要随开关变「节奏 / 随机」，
     // refreshDimRows 靠 #pseudo-nm 找它；合并成一行后这个 span 得留在名字里。
     var nmHtml = onKey === "prob_pseudo"
       ? "<span id='pseudo-nm'>" + esc(nm) + "</span>"
       : esc(nm);
     var unit = pairUnitOf(numKey);
+    // v36（用户 m39593）：只给「裁切去噪」的两处成对行（保留注记 / 裁切图片）数字框把 schema 名称带到 title / aria-label，悬停和读屏都能看到「保留注记组数」等名称；布局不变，其它成对行保持原样。
+    var namedPair = CND_DEMO_KEYS.indexOf(onKey) >= 0;
+    var numHtml = fieldControl(numKey, nf, configCache[numKey], unit);
+    if(namedPair && nf.name) numHtml = numHtml.replace("<input ", "<input title='" + esc(nf.name) + "' aria-label='" + esc(nf.name) + "' ");
     // 默认值角标把「开关默认」和「数值默认」写在一起（成对行只有一行，分两个角标太挤）：
     // 「默认 关 · 7 秒」「默认 开 · 3 分钟」。数值默认取 schema，unit 用中文单位。
-    var nd = defaultText(nf, numKey);
+    var nd = defaultText(dmCopyOf(nf, dmNum), numKey);
     var badge = defaultBadge(f, onKey);
-    if(nd && nd !== "无"){
+    if(hasDmDef){
+      var onDmTxt = defaultText(dmCopyOf(f, dmOn), onKey);
+      var dmTxt = "私聊默认 " + onDmTxt + ((nd && nd !== "无") ? (" · " + nd + (unit ? " " + unit : "")) : "");
+      badge = "<i class='dfv dm-dfv' title='私聊默认值'>" + esc(dmTxt) + "</i>";
+    } else if(nd && nd !== "无"){
       var dTxt = "默认 " + defaultText(f, onKey) + " · " + nd + (unit ? " " + unit : "");
       badge = "<i class='dfv'>" + esc(dTxt) + "</i>";
     }
-    return "<div class='setrow inline pairrow' data-row='" + esc(onKey) + "'>" +
+    return "<div class='setrow inline pairrow" + (hasDmDef ? " dm-def-row" : "") + "' data-row='" + esc(onKey) + "'>" +
       "<div class='nm'>" +
         nmHtml + badge + "</div>" +
       "<div class='ds'>" + esc(hint) + "</div>" +
       "<div class='ctl pair'>" +
         // v3.50（用户 m06761 第 4 条）：单位交给 fieldControl 放进框里（has-unit），不再挂在框外
-        "<span class='nspan'>" + fieldControl(numKey, nf, configCache[numKey], unit) + "</span>" +
+        (namedPair ? "<span class='nspan' title='" + esc(nf.name || "") + "' data-nlabel='" + esc(nf.name || "") + "'>" + numHtml + "</span>" : "<span class='nspan'>" + numHtml + "</span>") +
+        // v36（用户 m39593 图2）：组数框挪到「示例」左边，排成 组数 → 示例 → 开关。
+        (CND_DEMO_KEYS.indexOf(onKey) >= 0
+          ? "<button type='button' class='mini cnd-demo-btn' data-cnd-demo='" + esc(onKey) + "' title='只演示这个开关：开 / 关的区别'>示例</button>" : "") +
         swPill(onKey, on, "开启", "关闭") +
       "</div></div>";
   }
@@ -2312,7 +3015,7 @@
     return "?sid=" + encodeURIComponent(scopeSid || "") + (extra || "");
   }
   function phrasePost(qs){
-    return fetch(API + "/phrase-block" + qs, { method: "POST", credentials: "same-origin" })
+    return mdFetch(API + "/phrase-block" + qs, { method: "POST", credentials: "same-origin" })
       .then(function(r){ return r.json(); })
       .then(function(d){
         if(d && d.ok) phraseApply(d);
@@ -2464,6 +3167,23 @@
     Array.prototype.forEach.call(document.querySelectorAll("#settings [data-grp='backoff'] [data-row]"), function(row){
       row.classList.toggle("dim", bOff);
     });
+    // 本轮 G6：群聊 / 私聊范围没开决策模式时，在「决策看图」这一行上盖一层「未开启决策模式」；
+    // 行本身照旧灰置，切回全局或开了决策（含 JEV）就把提示撤掉。
+    var advOff = !!scopeSid && !(configCache && (configCache.advanced_enabled || configCache.jev_enabled));
+    Array.prototype.forEach.call(document.querySelectorAll("#settings [data-row='decision_see_images']"), function(row){
+      row.classList.toggle("adv-off", advOff);
+      var tip = row.querySelector(".adv-off-tip");
+      if(advOff){
+        if(!tip){
+          tip = document.createElement("span");
+          tip.className = "adv-off-tip";
+          tip.textContent = "未开启决策模式";
+          row.appendChild(tip);
+        }
+      } else if(tip && tip.parentNode){
+        tip.parentNode.removeChild(tip);
+      }
+    });
     // v3.80（用户 m02415）：伪随机这一项是「真随机 / 伪随机」二选一，标签直接写现在用哪种。
     // 动态调整接管时不灰掉、也不让人关——强制显示成开（那时它按节奏器排队，这一项不参与叠加），
     // 说明行也换成一句实话，免得以为伪随机在算。
@@ -2560,6 +3280,19 @@
       // 用户 m06021：压暗时 title 换成失效原因；恢复时把默认值提示放回去（角标已经收进 title）。
       var nm = cell ? cell.querySelector(".nm") : null;
       if(nm) nm.setAttribute("title", fsOn ? fsTip : silentCellTip("silent_skip_file_video"));
+    });
+    // 「丢弃视频卡片」开着时，「裁切视频卡片」失效（丢弃＞裁切：视频卡片压根进不了上下文）。
+    var lcSw = document.querySelector("#settings [data-k='link_card_skip_context']");
+    var lcOn = lcSw ? !!lcSw.checked : false;
+    var lcTip = lcOn ? "开启 丢弃视频卡片 功能时，此选项失效" : "";
+    Array.prototype.forEach.call(document.querySelectorAll("#settings input[data-k='trim_link_cards']"), function(sw){
+      var row = sw.closest("[data-row]");
+      if(row) row.classList.toggle("dim", lcOn);
+      sw.disabled = lcOn;
+      var lab = sw.closest(".sw2");
+      if(lab) lab.setAttribute("title", lcTip);
+      var nm = row ? row.querySelector(".nm") : null;
+      if(nm) nm.setAttribute("title", lcOn ? lcTip : "");
     });
     // 用户 m10749 第 1 条：配额两档的灰化跟着一起刷（刷新 / 切页后状态不能丢）
     paintQuotaMutex();
@@ -2885,6 +3618,307 @@
         if(k) keys.push(k);
       });
       r.classList.toggle("own", rowKeysOwned(keys));
+    });
+    paintDmColors();
+  }
+
+  // v4.xx（用户 m19146，2026-12-18）：私聊「聊天决策」页专用——三行互斥开关与三色底色。
+  // 基础模式（原必回模式）= 决策 / JEV 两个模型开关都关（私聊默认）；决策模式 = advanced_enabled；
+  // JEV 决策 = jev_enabled。颜色规则：蓝底 = 私聊默认项且当前就是默认值；
+  // 橙底 = 当前值与默认不同（没有私聊默认的项以全局值为默认）；白底 = 默认跟随全局。
+  function dmReplyModeState(){
+    if(configCache && configCache.jev_enabled) return "jev";
+    if(configCache && configCache.advanced_enabled) return "decision";
+    return "always";
+  }
+  function dmReplyModeRowHtml(key, title, hint){
+    var f = (schemaCache && schemaCache[key]) || {};
+    var st = dmReplyModeState();
+    var on = (key === "advanced_enabled") ? (st === "decision") : (st === "jev");
+    return "<div class='setrow inline rowline dm-reply-row' data-row='" + esc(key) + "'>" +
+      "<div class='nm'><span class='nm-t'>" + esc(title) + "</span>" + defaultBadge(f, key) + "</div>" +
+      "<div class='ds'>" + esc(hint) + "</div>" +
+      "<div class='ctl pair'>" + swPill(key, on, "开启", "关闭") + "</div></div>";
+  }
+  function dmReplyHtml(){
+    var on = dmReplyModeState() === "always";
+    var always = "<div class='setrow inline rowline dm-reply-row' data-row='dm_reply_always' data-dm-always-row='1'>" +
+      "<div class='nm'><span class='nm-t'>基础模式</span><i class='dfv dm-dfv' title='私聊默认值'>私聊默认 开启</i></div>" +
+      "<div class='ds'>用回复模型直接判断 100%触发</div>" +
+      "<div class='ctl pair'><label class='sw2'><input type='checkbox' data-dm-always='1' aria-label='基础模式'" + (on ? " checked" : "") + "><span class='tr' data-on='开启' data-off='关闭'></span></label></div>" +
+      "</div>";
+    return always +
+      dmReplyModeRowHtml("advanced_enabled", "决策模式", "用快速模型简单过滤 100%触发") +
+      dmReplyModeRowHtml("jev_enabled", "JEV 决策", "用专用模型快速过滤 100%触发");
+  }
+  function dmReplySetMode(mode){
+    var want = (mode === "decision" || mode === "jev") ? mode : "always";
+    if(!configCache || dmReplyModeState() === want) return false;
+    configCache.advanced_enabled = (want === "decision");
+    configCache.jev_enabled = (want === "jev");
+    var a = document.querySelector("#settings [data-k='advanced_enabled']");
+    if(a) a.checked = (want === "decision");
+    var j = document.querySelector("#settings [data-k='jev_enabled']");
+    if(j) j.checked = (want === "jev");
+    var w = document.querySelector("#settings [data-dm-always='1']");
+    if(w) w.checked = (want === "always");
+    paintDmColors();
+    // 本轮 G6：私聊三选一切换后同步「决策看图」那行的未开启决策提示。
+    refreshDimRows();
+    return true;
+  }
+  function dmSameValue(a, b){
+    if(a === b) return true;
+    if(a === null || a === undefined || b === null || b === undefined) return false;
+    if(typeof a === "boolean" || typeof b === "boolean") return (!!a) === (!!b);
+    if(typeof a === "number" || typeof b === "number") return Number(a) === Number(b);
+    return String(a) === String(b);
+  }
+  function dmKeyHasPrivateDefault(k){
+    if(!dmDefaultsCache) return false;
+    if(Object.prototype.hasOwnProperty.call(dmDefaultsCache, k) &&
+       dmDefaultsCache[k] !== null && dmDefaultsCache[k] !== undefined) return true;
+    if(/_dm$/.test(k)){
+      var base = k.slice(0, -3);
+      if(Object.prototype.hasOwnProperty.call(dmDefaultsCache, base) &&
+         dmDefaultsCache[base] !== null && dmDefaultsCache[base] !== undefined) return true;
+    }
+    return false;
+  }
+  function dmDefaultRef(k){
+    if(dmDefaultsCache && Object.prototype.hasOwnProperty.call(dmDefaultsCache, k) &&
+       dmDefaultsCache[k] !== null && dmDefaultsCache[k] !== undefined){
+      return { has: true, value: dmDefaultsCache[k] };
+    }
+    // 缓存表的列绑定的是私聊专用键（如 media_cache_limit_dm），默认值挂在对应的基础键上。
+    if(/_dm$/.test(k)){
+      var base = k.slice(0, -3);
+      if(dmDefaultsCache && Object.prototype.hasOwnProperty.call(dmDefaultsCache, base) &&
+         dmDefaultsCache[base] !== null && dmDefaultsCache[base] !== undefined){
+        return { has: true, value: dmDefaultsCache[base] };
+      }
+    }
+    if(globalCache && Object.prototype.hasOwnProperty.call(globalCache, k) &&
+       globalCache[k] !== null && globalCache[k] !== undefined){
+      return { has: false, value: globalCache[k] };
+    }
+    if(typeof cacheDefCfg !== "undefined" && cacheDefCfg && Object.prototype.hasOwnProperty.call(cacheDefCfg, k) &&
+       cacheDefCfg[k] !== null && cacheDefCfg[k] !== undefined){
+      return { has: false, value: cacheDefCfg[k] };
+    }
+    return null;
+  }
+  function dmScopeKind(){
+    if(!scopeSid) return "global";
+    return cacheSidIsDM(scopeSid) ? "dm" : "group";
+  }
+  function dmPrivateDefaultValue(k){
+    if(!dmDefaultsCache) return null;
+    if(Object.prototype.hasOwnProperty.call(dmDefaultsCache, k) &&
+       dmDefaultsCache[k] !== null && dmDefaultsCache[k] !== undefined) return {value: dmDefaultsCache[k]};
+    if(/_dm$/.test(k)){
+      var base = k.slice(0, -3);
+      if(Object.prototype.hasOwnProperty.call(dmDefaultsCache, base) &&
+         dmDefaultsCache[base] !== null && dmDefaultsCache[base] !== undefined) return {value: dmDefaultsCache[base]};
+    }
+    return null;
+  }
+  // 默认值只是空占位（"" / [] / {}）的字段没有默认设置（如基础页身份组），三范围都不上色。
+  function dmRealDefaultValue(v){
+    if(v === null || v === undefined) return false;
+    if(typeof v === "string") return v.length > 0;
+    if(Array.isArray(v)) return v.length > 0;
+    if(typeof v === "object") return Object.keys(v).length > 0;
+    return true;
+  }
+  function dmSchemaDefaultRef(k){
+    var f = schemaCache && schemaCache[k];
+    if(f && Object.prototype.hasOwnProperty.call(f, "default") &&
+       dmRealDefaultValue(f.default)) return {value: f.default};
+    return null;
+  }
+  // 用户 m25368：基础/聊天决策/窗口三页、全局/群聊/私聊三范围统一口径——
+  // 全局只看默认；群聊/私聊任一与全局或默认不同为橙；都相同时有专属默认为蓝，默认跟随全局为白。
+  // 用户 m37349（任务 v41）：私聊有专属默认的项以私聊默认优先，当前值等于私聊默认就是蓝，不再看与全局是否相同。
+  function dmColorDefaultRef(k, scope){
+    if(scope === "dm"){
+      var priv = dmPrivateDefaultValue(k);
+      if(priv) return {has: true, value: priv.value};
+    }
+    var sd = dmSchemaDefaultRef(k);
+    if(sd){
+      var hasDef = (scope !== "global" && dmKeyHasPrivateDefault(k));
+      if(scope === "group" && typeof DM_PRIVATE_ONLY_DEFAULTS !== "undefined" && DM_PRIVATE_ONLY_DEFAULTS[k]) hasDef = false;
+      return {has: hasDef, value: sd.value};
+    }
+    // schema 里有这个字段但默认值为空占位：视为没有默认设置，不回退到全局当前值，避免身份项被当成橙底。
+    if(schemaCache && Object.prototype.hasOwnProperty.call(schemaCache, k)) return null;
+    if(scope !== "global" && globalCache && Object.prototype.hasOwnProperty.call(globalCache, k) &&
+       globalCache[k] !== null && globalCache[k] !== undefined){
+      return {has: false, value: globalCache[k]};
+    }
+    if(typeof cacheDefCfg !== "undefined" && cacheDefCfg && Object.prototype.hasOwnProperty.call(cacheDefCfg, k) &&
+       cacheDefCfg[k] !== null && cacheDefCfg[k] !== undefined){
+      return {has: false, value: cacheDefCfg[k]};
+    }
+    return null;
+  }
+  function dmUniqueKeys(keys){
+    var out = [], seen = {};
+    for(var i = 0; i < (keys || []).length; i++){
+      var k = String(keys[i] || "");
+      if(k && !seen[k]){ seen[k] = 1; out.push(k); }
+    }
+    return out;
+  }
+  function dmRowColorClass(keys){
+    if(!configCache) return "";
+    var scope = dmScopeKind(), hasDefault = false, checked = 0;
+    var list = dmUniqueKeys(keys);
+    for(var i = 0; i < list.length; i++){
+      var k = list[i];
+      if(!Object.prototype.hasOwnProperty.call(configCache, k)) continue;
+      var v = configCache[k];
+      var d = dmColorDefaultRef(k, scope);
+      if(!d) continue;
+      checked += 1;
+      if(d.has) hasDefault = true;
+      if(!dmSameValue(v, d.value)) return "dm-diff";
+      if(scope === "dm" && d.has) continue;
+      if(scope !== "global" && globalCache && Object.prototype.hasOwnProperty.call(globalCache, k) &&
+         !dmSameValue(v, globalCache[k])) return "dm-diff";
+    }
+    if(!checked) return "";
+    return hasDefault ? "dm-def" : "";
+  }
+  function dmLegacyRowColorClass(keys){
+    if(!configCache) return "";
+    var hasDm = false;
+    for(var i = 0; i < (keys || []).length; i++){
+      var k = String(keys[i] || "");
+      if(!k) continue;
+      var d = dmDefaultRef(k);
+      if(!d) continue;
+      if(d.has) hasDm = true;
+      if(!Object.prototype.hasOwnProperty.call(configCache, k)) continue;
+      if(!dmSameValue(configCache[k], d.value)) return "dm-diff";
+    }
+    return hasDm ? "dm-def" : "";
+  }
+  function dmRowKeys(r){
+    var keys = [];
+    var rk = r.getAttribute("data-row");
+    if(rk) keys.push(rk);
+    Array.prototype.forEach.call(r.querySelectorAll("[data-k]"), function(el){
+      var k = el.getAttribute("data-k");
+      if(k) keys.push(k);
+    });
+    return keys;
+  }
+  function dmRowHasDefault(r){
+    if(r.getAttribute("data-row") === "dm_reply_always" || r.getAttribute("data-dm-always-row") === "1") return true;
+    var keys = dmRowKeys(r);
+    for(var i = 0; i < keys.length; i++){
+      if(dmKeyHasPrivateDefault(keys[i])) return true;
+    }
+    return false;
+  }
+  var DM_COLOR_PAGES = {basic: 1, trigger: 1, window: 1};
+  function dmRowPage(r){
+    var p = r;
+    while(p){
+      if(p.getAttribute){
+        var pg = p.getAttribute("data-page");
+        if(pg) return pg;
+      }
+      p = p.parentNode;
+    }
+    return "";
+  }
+  function paintDmColors(){
+    if(!document || !document.querySelectorAll) return;
+    var scope = dmScopeKind();
+    var dm = scope === "dm";
+    var rows = document.querySelectorAll("#settings .setrow");
+    Array.prototype.forEach.call(rows, function(r){
+      r.classList.remove("dm-def");
+      r.classList.remove("dm-diff");
+    });
+    if(!configCache) return;
+    Array.prototype.forEach.call(rows, function(r){
+      var cls = "";
+      var page = dmRowPage(r);
+      var useNew = !page || !!DM_COLOR_PAGES[page];
+      if(useNew){
+        // 指定三页由三色规则统一接管：不再叠加旧的「有覆盖就橙」。
+        r.classList.remove("own");
+        if(r.getAttribute("data-row") === "dm_reply_always"){
+          cls = dmReplyModeState() === "always" ? "dm-def" : "dm-diff";
+        } else {
+          cls = dmRowColorClass(dmRowKeys(r));
+        }
+      } else if(dm){
+        // 缓存记录页等原有私聊图例保持旧口径，不改群聊/全局。
+        r.classList.remove("own");
+        cls = dmLegacyRowColorClass(dmRowKeys(r));
+      }
+      if(cls) r.classList.add(cls);
+    });
+  }
+  function dmLegendGroupHtml(page, scope, legacy){
+    var items = [];
+    if(legacy){
+      items = [
+        "<span class='dm-lg'><i class='dm-sw dm-sw-blue'></i>蓝底＝私聊默认设置</span>",
+        "<span class='dm-lg'><i class='dm-sw dm-sw-orange'></i>橙底＝当前值与默认不同</span>",
+        "<span class='dm-lg'><i class='dm-sw dm-sw-white'></i>白底＝默认跟随全局设置</span>"
+      ];
+    } else if(scope === "global"){
+      items = [
+        "<span class='dm-lg'><i class='dm-sw dm-sw-orange'></i>橙底＝当前值与默认不同</span>",
+        "<span class='dm-lg'><i class='dm-sw dm-sw-white'></i>白底＝当前值与默认相同</span>"
+      ];
+    } else {
+      var blue = (scope === "group") ? "蓝底＝群聊专属默认设置" : "蓝底＝私聊专属默认设置";
+      var orange = (scope === "group") ? "橙底＝与全局或默认不同" : "橙底＝与私聊默认或全局不同（私聊默认优先）";
+      items = [
+        "<span class='dm-lg'><i class='dm-sw dm-sw-blue'></i>" + blue + "</span>",
+        "<span class='dm-lg'><i class='dm-sw dm-sw-orange'></i>" + orange + "</span>",
+        "<span class='dm-lg'><i class='dm-sw dm-sw-white'></i>白底＝默认跟随全局设置</span>"
+      ];
+    }
+    return "<div class='setgrp dm-note-grp' data-page='" + esc(page) + "'><div class='dm-note' data-row='dm-note'>" +
+      "<div class='dm-legend'>" + items.join("") + "</div></div></div>";
+  }
+  function mountDmLegends(){
+    if(!document || !document.querySelectorAll) return;
+    var settings = document.getElementById("settings");
+    if(!settings) return;
+    Array.prototype.forEach.call(settings.querySelectorAll(".dm-note-grp"), function(n){
+      if(n.parentNode) n.parentNode.removeChild(n);
+    });
+    var scope = dmScopeKind();
+    var pages = ["basic", "trigger", "window"];
+    if(scope === "dm"){
+      // 缓存记录页等原有私聊图例保持原样；群聊/全局不扩展到三页之外。
+      Array.prototype.forEach.call(settings.querySelectorAll(".setgrp[data-page]"), function(g){
+        if(g.classList.contains("dm-note-grp")) return;
+        var page = g.getAttribute("data-page") || "";
+        if(!page || pages.indexOf(page) >= 0) return;
+        var hit = false;
+        Array.prototype.forEach.call(g.querySelectorAll(".setrow"), function(r){
+          if(!hit && dmRowHasDefault(r)) hit = true;
+        });
+        if(hit && pages.indexOf(page) < 0) pages.push(page);
+      });
+    }
+    pages.forEach(function(page){
+      settings.insertAdjacentHTML("beforeend", dmLegendGroupHtml(page, scope, scope === "dm" && !DM_COLOR_PAGES[page]));
+      // 异步重挂可能晚于 applyPage：按当前页签先定好显隐，避免多页图例同时露出
+      var note = settings.lastElementChild;
+      if(note && note.getAttribute && note.getAttribute("data-page") === page){
+        note.style.display = (typeof curPage === "string" && curPage && page !== curPage) ? "none" : "";
+      }
     });
   }
 

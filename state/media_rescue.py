@@ -6,7 +6,7 @@
     图就彻底丢了；QQ 的商城表情（mface）还会额外带一段纯文本 "[不对不对]"（表情名），
     于是插件页面上只剩一行 "[不对不对]"。
 
-这个模块做两件事：
+这个模块做三件事：
 
 1. 抢救（rescue_message / rescue_in_background）
    消息刚进来时，对「有 URL 但没落盘」的 image/sticker 元素自己下载一份，写进插件
@@ -16,6 +16,10 @@
 2. 兜底（apply_placeholder）
    这条消息带图、但正文整条只剩一个短方括号词（表情名）时，换成 [表情]/[图片]。
    只在「带图 + 正文除方括号词外没有别的字」时才换，正文里夹着的 [重点] 不动。
+
+3. 清噪（strip_sticker_name）
+   QQ 商城表情（mface）的图确实拿到了的时候，把随图下发的纯表情名文本（"[打call]"）
+   从 chain 和 message_str 里删掉，免得原文模式和模型上下文里再冒一行假文字。
 
 两条硬约束：
 - 绝不阻塞消息流：下载走后台 task，调用方不 await；失败不抛，只留一条 INFO 日志
@@ -608,6 +612,105 @@ def apply_placeholder(message, raw_sid: str = "") -> bool:
                 changed = True
     except Exception:
         logger.debug("[multi-decision] 表情名占位改写 message_str 失败（已忽略）", exc_info=True)
+    return changed
+
+
+def strip_sticker_name(message, raw_sid: str = "") -> bool:
+    """QQ 商城表情（mface）的图确实拿到了的时候，把随图下发的纯表情名文本删掉。
+
+    背景：QQ 的商城表情除了图以外还会额外带一段纯文本 "[打call]" / "[不对不对]"
+    （表情名）。图救回来之后这段文字就是纯噪音：原文模式会多显示一行，模型上下文里
+    也会多冒一条 "[不对不对]"，看起来像用户在打字。
+
+    安全边界（宁可不动，绝不误伤用户手打的 "[好的]" / "[测试]"）：
+    · 整条消息必须恰好一张图，而且必须是 Sticker（商城/动画表情），普通 Image 不碰；
+    · 图必须没丢（_media_lost 为 False）——图丢了的场景交给 apply_placeholder，
+      那边会换成 [表情]/[图片]，这里直接跳过；
+    · chain 里所有非空 Text 合并起来必须正好是一个非占位的 1-12 字方括号词
+      （_is_bare_bracket_word），夹了别的真人文字就不是表情名，一个字都不动；
+    · 这段文本必须跟那张 Sticker 紧挨着（去掉空 Text 后索引差 == 1），
+      中间夹着 @ / 引用之类就跳过。
+
+    命中后：
+    · chain 里这些 Text 的 .text 置空（不删元素对象，外部可能还拿着这个 list）；
+    · message.message_str 里同一段表情名去掉，只留 head + " | " + 媒体占位。
+    """
+    try:
+        parts = _media_parts(message)
+    except Exception:
+        return False
+    if len(parts) != 1:
+        return False
+    sticker_el, sticker_kind, _need = parts[0]
+    if not (
+        sticker_kind == "sticker"
+        or type(sticker_el).__name__ == "Sticker"
+        or "sticker" in str(getattr(sticker_el, "type", "")).lower()
+    ):
+        return False
+    if _media_lost(message, raw_sid):
+        # 图丢了：这属于 apply_placeholder 的活（它知道该换 [表情] 还是 [图片]）
+        return False
+    try:
+        from core.chat.message_elements import Text
+
+        named = [
+            el
+            for el in _chain_items(message)
+            if isinstance(el, Text) and str(getattr(el, "text", "") or "").strip()
+        ]
+    except Exception:
+        return False
+    if not named:
+        return False
+    joined = "".join(str(getattr(el, "text", "") or "") for el in named).strip()
+    if not _is_bare_bracket_word(joined):
+        return False
+    # 表情名必须紧挨着那张 Sticker：把空 Text 从 chain 里剔掉之后，索引差正好是 1。
+    try:
+        kept = [
+            el
+            for el in _chain_items(message)
+            if not (
+                isinstance(el, Text) and not str(getattr(el, "text", "") or "").strip()
+            )
+        ]
+        s_idx = -1
+        for i, el in enumerate(kept):
+            if el is sticker_el:
+                s_idx = i
+                break
+        if s_idx < 0:
+            return False
+        t_idx = [i for i, el in enumerate(kept) if any(el is t for t in named)]
+        if not t_idx or any(abs(i - s_idx) != 1 for i in t_idx):
+            return False
+    except Exception:
+        return False
+    changed = False
+    try:
+        for el in named:
+            el.text = ""
+        changed = True
+    except Exception:
+        logger.debug("[multi-decision] 表情名清空 chain 失败（已忽略）", exc_info=True)
+    try:
+        raw = str(getattr(message, "message_str", "") or "")
+        if raw:
+            head, sep, tail = raw.rpartition(" | ")
+            body = tail.strip() if sep else raw.strip()
+            prefix = ""
+            m = _MEDIA_PREFIX.match(body)
+            if m:
+                prefix = m.group(0)
+                body = body[m.end():].strip()
+            if body and body not in _PLACEHOLDERS and _BRACKET_WORD.match(body):
+                new = (head + sep if sep else "") + prefix.rstrip()
+                if new != raw:
+                    message.message_str = new
+                    changed = True
+    except Exception:
+        logger.debug("[multi-decision] 表情名清理 message_str 失败（已忽略）", exc_info=True)
     return changed
 
 

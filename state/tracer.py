@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import bisect
 import copy
+import hashlib
 import json
 import math
 import os
@@ -173,6 +174,77 @@ def _approx_tokens(text: str) -> int:
     return cjk + (len(text) - cjk + 3) // 4
 
 
+# ---------------------------------------------------------------------------
+# 工具定义口径（v17）：实际发给模型的 tools schema 单独归账，不混入 system 正文。
+# 记录里已有逐次调用的 tool_definition_calls；首步（第一次带 tools 数组的调用）
+# 是完整请求口径。统一用紧凑 JSON 的 UTF-8/字符/原始 token 近似值；旧记录没有
+# 这份快照时返回空字典（未记录），绝不把未知补成 0。
+
+def tool_definition_usage_from_tools(tools) -> dict:
+    if not isinstance(tools, list):
+        return {}
+    if not tools:
+        # 明确无工具：没有 schema 发出去，不计任何字符/字节/token；与未知分开。
+        return {
+            "tool_definition_recorded": True,
+            "tool_definition_count": 0,
+            "tool_definition_chars": 0,
+            "tool_definition_bytes": 0,
+            "tool_definition_tokens_raw": 0,
+            "tool_definition_signature": hashlib.sha256(b"").hexdigest()[:16],
+        }
+    try:
+        text = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return {}
+    raw_bytes = text.encode("utf-8")
+    return {
+        "tool_definition_recorded": True,
+        "tool_definition_count": len(tools),
+        "tool_definition_chars": len(text),
+        "tool_definition_bytes": len(raw_bytes),
+        "tool_definition_tokens_raw": _approx_tokens(text),
+        "tool_definition_signature": hashlib.sha256(raw_bytes).hexdigest()[:16],
+    }
+
+
+def record_tool_definition_usage(record: dict) -> dict:
+    """已冻结的字段优先；v16 等旧记录有 calls 时只读补算，不改历史文件。"""
+    if not isinstance(record, dict):
+        return {}
+    if record.get("tool_definition_recorded") is True:
+        try:
+            vals = {
+                "tool_definition_recorded": True,
+                "tool_definition_count": int(record.get("tool_definition_count")),
+                "tool_definition_chars": int(record.get("tool_definition_chars")),
+                "tool_definition_bytes": int(record.get("tool_definition_bytes")),
+                "tool_definition_tokens_raw": int(record.get("tool_definition_tokens_raw")),
+                "tool_definition_signature": str(record.get("tool_definition_signature") or ""),
+            }
+            if all(vals[k] >= 0 for k in ("tool_definition_count", "tool_definition_chars",
+                                          "tool_definition_bytes", "tool_definition_tokens_raw")):
+                return vals
+        except (TypeError, ValueError):
+            pass
+    calls = record.get("tool_definition_calls")
+    if not isinstance(calls, list):
+        return {}
+    for call in calls:
+        if isinstance(call, dict) and isinstance(call.get("tools"), list):
+            return tool_definition_usage_from_tools(call["tools"])
+    return {}
+
+
+def _estimate_uses_tools(record) -> bool:
+    if not isinstance(record, dict):
+        return False
+    basis = record.get("prompt_tokens_est_basis")
+    if basis:
+        return str(basis) == "text_tools_v2"
+    return bool(record_tool_definition_usage(record).get("tool_definition_recorded"))
+
+
 def _flat_of(record: dict) -> str:
     """序列化记录里的消息投影（命中预估与 prompt 估算共用同一份文本）。"""
     try:
@@ -202,8 +274,11 @@ def _record_model(record: dict) -> str:
 
 
 def infer_gate(record: dict) -> float:
-    """这条记录的反推门槛：按这个模型样本的噪声定（见 token_calib.gate）。"""
-    return token_calib.gate(_record_model(record))
+    """这条记录的反推门槛；含工具定义的新口径只读独立的 v2 校准库。"""
+    model = _record_model(record)
+    if _estimate_uses_tools(record):
+        return token_calib.gate_v2(model)
+    return token_calib.gate(model)
 
 
 def _prompt_parts(record: dict, flat: str = "") -> tuple:
@@ -218,20 +293,72 @@ def _prompt_parts(record: dict, flat: str = "") -> tuple:
 
 
 def _est_from_parts(text: int, imgs: int, model: str) -> int:
-    """按这个模型学到的系数折算：文本 × 系数 + 图片张数 × 单图 token。"""
+    """旧口径：按这个模型学到的 v1 系数折算纯正文与图片（历史记录继续用它）。"""
     scale, per_img = token_calib.factors(model)
     return int(round(text * scale)) + int(round(imgs * per_img))
 
 
-def _prompt_tokens_est(record: dict, flat: str = "") -> int:
-    """整轮 prompt 的 token 估计：文本 × 本模型系数 + 图片张数 × 本模型单图 token。
+def _est_from_parts_v2(text: int, imgs: int, model: str, tools_tokens: int = 0) -> int:
+    """新口径：正文原始估算与工具定义原始估算合并成输入基准，再乘独立 v2 系数。"""
+    scale, per_img = token_calib.factors_v2(model)
+    return int(round((max(0, int(text)) + max(0, int(tools_tokens))) * scale)) + int(round(imgs * per_img))
 
-    v4.9x（用户 m10781）：系数不再写死。Gemini 实测文本是 1/1.2、单图 1032，
-    但换一家模型（GPT-4o 中文约 0.6~0.7 token/字、DeepSeek 约 0.6）就不一样，
-    所以按模型名从 token_calib 取，没样本的模型退回默认值。
-    """
+
+def _prompt_tokens_est_legacy(record: dict, flat: str = "") -> int:
     text, imgs = _prompt_parts(record, flat)
     return _est_from_parts(text, imgs, _record_model(record))
+
+
+def _prompt_tokens_est_v2(record: dict, flat: str = "") -> Optional[int]:
+    usage = record_tool_definition_usage(record) if isinstance(record, dict) else {}
+    if not usage.get("tool_definition_recorded"):
+        return None
+    text, imgs = _prompt_parts(record, flat)
+    return _est_from_parts_v2(text, imgs, _record_model(record), usage.get("tool_definition_tokens_raw", 0))
+
+
+def _tool_definition_tokens_est(record: dict) -> Optional[int]:
+    usage = record_tool_definition_usage(record) if isinstance(record, dict) else {}
+    if not usage.get("tool_definition_recorded"):
+        return None
+    scale, _ = token_calib.factors_v2(_record_model(record))
+    return int(round(usage.get("tool_definition_tokens_raw", 0) * scale))
+
+
+def _prompt_tokens_est(record: dict, flat: str = "") -> int:
+    """整轮输入估算：有工具定义快照时用新口径，历史/缺字段记录仍用旧口径。
+
+    旧 v1 校准把含工具的 provider input 当成纯文本学过，直接往旧系数里加 tools
+    会重复计算；因此新口径只读 token_calib_v2 的冷启动/新样本。
+    """
+    tools_known = _prompt_tokens_est_v2(record, flat)
+    if tools_known is not None:
+        return tools_known
+    return _prompt_tokens_est_legacy(record, flat)
+
+
+def prompt_estimate_fields(record: dict, flat: str = "") -> dict:
+    """列表行/轨迹行共用：输入估算、所用口径、旧文本估算与工具定义估算。"""
+    usage = record_tool_definition_usage(record) if isinstance(record, dict) else {}
+    legacy = _prompt_tokens_est_legacy(record, flat)
+    if usage.get("tool_definition_recorded"):
+        text, imgs = _prompt_parts(record, flat)
+        tools_raw = usage.get("tool_definition_tokens_raw", 0)
+        effective = _est_from_parts_v2(text, imgs, _record_model(record), tools_raw)
+        return {
+            "prompt_tokens_est": effective,
+            "prompt_tokens_est_legacy": legacy,
+            "prompt_tokens_est_total": effective,
+            "prompt_tokens_est_basis": "text_tools_v2",
+            "tool_definition_tokens_est": _tool_definition_tokens_est(record),
+        }
+    return {
+        "prompt_tokens_est": legacy,
+        "prompt_tokens_est_legacy": legacy,
+        "prompt_tokens_est_total": None,
+        "prompt_tokens_est_basis": "legacy_text_v1",
+        "tool_definition_tokens_est": None,
+    }
 
 
 def infer_cached_steps(full_est: int, steps: list,
@@ -766,6 +893,8 @@ class Tracer:
         self._data_dir = Path(data_dir)
         # v4.9x（用户 m10781）：按模型自学习的 token 折算系数，存插件数据目录。
         token_calib.configure(self._data_dir / "token_calib.json")
+        # v17：含工具定义的新口径独立校准，旧文件保留给历史记录与回滚。
+        token_calib.configure_v2(self._data_dir / "token_calib_v2.json")
         # v3.47（用户 2026-10-24 第 3/4 条）：24 小时 token/用时的账本。
         # traces 会被 _prune 按 keep 裁掉，只读 traces 最多就能看到 60 轮，
         # 「请求平均用时」和「最近24小时 token」于是都被 60 截断（不是真实值）。
@@ -1012,11 +1141,18 @@ class Tracer:
             except Exception:
                 text = ""
         atts = _attr(tool_result, "attachments", None) or []
+        mrefs = _attr(tool_result, "media_refs", None) or []
+        att_n = len(atts) if isinstance(atts, (list, tuple)) else 0
+        ref_n = len(mrefs) if isinstance(mrefs, (list, tuple)) else 0
         rec["tools"].append(
             {
                 "ts": time.time(),
                 "text": clip(str(text or ""), MAX_TOOL),
-                "attachments": len(atts),
+                "attachments": att_n,
+                # Host ToolResult.media_refs can carry returned images even when
+                # attachments is empty; keep both counts so stats/traces see them.
+                "media_refs": ref_n,
+                "media": att_n or ref_n,
             }
         )
 
@@ -1130,12 +1266,19 @@ class Tracer:
             step_index = _attr(resp, "agent_step_index", idx)
             results = []
             for r in (_attr(resp, "tool_results", None) or []):
+                atts = _attr(r, "attachments", None) or []
+                mrefs = _attr(r, "media_refs", None) or []
+                att_n = len(atts) if isinstance(atts, (list, tuple)) else 0
+                ref_n = len(mrefs) if isinstance(mrefs, (list, tuple)) else 0
                 results.append(
                     {
                         "name": _attr(r, "name", "") or "",
                         "tool_call_id": _attr(r, "tool_call_id", "") or "",
                         "chars": len(content_text(_attr(r, "content", ""))),
                         "content": clip(content_text(_attr(r, "content", "")), MAX_TOOL),
+                        "attachments": att_n,
+                        "media_refs": ref_n,
+                        "media": att_n or ref_n,
                     }
                 )
             by_index[step_index] = results
@@ -1385,7 +1528,14 @@ class Tracer:
         row = self._trace_row(rec)
         if _as_int(row.get("cached")) <= 0:
             text, imgs = _prompt_parts(payload)
-            est = _est_from_parts(text, imgs, _record_model(payload))
+            usage = record_tool_definition_usage(payload)
+            if usage.get("tool_definition_recorded"):
+                est = _est_from_parts_v2(text, imgs, _record_model(payload),
+                                         usage.get("tool_definition_tokens_raw", 0))
+                row["prompt_est_basis"] = "text_tools_v2"
+            else:
+                est = _est_from_parts(text, imgs, _record_model(payload))
+                row["prompt_est_basis"] = "legacy_text_v1"
             row["prompt_est"] = est
             self._observe_calib(row, payload, text, imgs, est)
         return row
@@ -1396,7 +1546,10 @@ class Tracer:
         低于这个比例说明 provider 报的是「没命中那截」，拿它当完整 prompt 会把系数
         学小，所以只收冷轮。
         """
-        if est <= 0 or text <= 0:
+        tools = record_tool_definition_usage(payload)
+        tools_known = bool(tools.get("tool_definition_recorded"))
+        tools_raw = int(tools.get("tool_definition_tokens_raw") or 0) if tools_known else 0
+        if est <= 0 or (text + tools_raw) <= 0:
             return
         usage = row.get("usage") or []
         first = _as_int(usage[0].get("input")) if usage and isinstance(usage[0], dict) else 0
@@ -1406,8 +1559,12 @@ class Tracer:
             return
         sid = str(row.get("sid") or "")
         eid = str(row.get("event_id") or row.get("started") or "")
-        token_calib.observe(_record_model(payload), text, imgs, first,
-                            f"{sid}:{eid}" if eid else "")
+        tag = f"{sid}:{eid}" if eid else ""
+        if tools_known:
+            # 只有明确记录了首步 tools（含空数组=明确无工具）的轮次才进 v2。
+            token_calib.observe_v2(_record_model(payload), text, imgs, tools_raw, first, tag)
+        else:
+            token_calib.observe(_record_model(payload), text, imgs, first, tag)
 
     def _fill_snapshot_identity(self, rec: dict, payload: dict) -> None:
         """用回复快照顶层的渠道名/模型名补 trace 里缺失的身份。
@@ -1929,7 +2086,8 @@ class Tracer:
         if full <= 0:
             return usage
         steps = [{"in": _as_int(item.get("input")), "cached": 0} for item in usage]
-        inferred = infer_cached_steps(full, steps, token_calib.gate(_record_model(row)))
+        gate_v2 = _estimate_uses_tools(row)
+        inferred = infer_cached_steps(full, steps, (token_calib.gate_v2 if gate_v2 else token_calib.gate)(_record_model(row)))
         if not inferred:
             return usage
         out = []
@@ -2055,6 +2213,8 @@ class Tracer:
                 # 所以只要快照对得上就把估计值补过来。
                 if _as_int(row.get("prompt_est")) <= 0:
                     row["prompt_est"] = _as_int(snapshot.get("prompt_est"))
+                    if snapshot.get("prompt_est_basis"):
+                        row["prompt_est_basis"] = snapshot.get("prompt_est_basis")
                 if isinstance(usage, list):
                     snap_usage = snapshot.get("usage") if isinstance(snapshot.get("usage"), list) else []
                     for index, item in enumerate(usage):

@@ -580,7 +580,10 @@ class Pricing:
             usage = bucket.get("usage")
             events = usage if isinstance(usage, list) else [dict(bucket, timestamp_source="legacy_round")]
             # 这个模型填没填价，事件循环里就要用（分 kind 的花费要标出「未定价」）
-            is_unset = str(name) not in prices
+            # 用户本轮：新加入的模型单价默认就是 0，价目表里没这一行也按 0 元算，
+            # 不再标「未定价」；只有「未记录模型」（没有模型身份）才算真的没法定价。
+            no_price_row = str(name) not in prices
+            is_unset = no_price_row and is_unknown
             inp = outp = cached = 0
             normal_cost = peak_cost = 0.0
             approximate = unknown_time = False
@@ -615,7 +618,7 @@ class Pricing:
                         rate_cache = peak["cache"]
                 # 用户 m05232：这一行没有模型身份（写账时还没记），按调用方给的
                 # 「当时的回复模型」单价估算；账本不动，只影响这一次统计。
-                fb_price = fb.get(str(event.get("kind") or "reply")) if (is_unset and is_unknown) else None
+                fb_price = fb.get(str(event.get("kind") or "reply")) if (no_price_row and is_unknown) else None
                 if fb_price:
                     rate_in = float(fb_price.get("in") or 0)
                     rate_out = float(fb_price.get("out") or 0)

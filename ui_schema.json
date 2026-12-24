@@ -172,6 +172,12 @@
     "default": true,
     "hint": "回复模型请求带图，关掉能省token。"
   },
+  "merge_burst_images": {
+    "name": "合并连续图片",
+    "type": "switch",
+    "default": true,
+    "hint": "同一个人连着发的图片并成一条，省一点 token。"
+  },
   "decision_model": {
     "name": "决策模型",
     "type": "string",
@@ -780,7 +786,13 @@
     "name": "连发图片",
     "type": "switch",
     "default": true,
-    "hint": "同一人连发的待发图片超过 3 张时，只发前 3 张，其余用工具看。"
+    "hint": "同一人连发图片只显示前几张，其余用工具看。"
+  },
+  "burst_images_keep": {
+    "name": "连发显示张数",
+    "type": "integer",
+    "default": 3,
+    "hint": "同一人连发图片直接显示几张，其余用工具看。"
   },
   "history_gif_first": {
     "name": "首帧模式",
@@ -843,6 +855,12 @@
     "default": true,
     "hint": "文件&视频不进入上下文，通常无影响，有插件需求可关闭。"
   },
+  "link_card_skip_context": {
+    "name": "丢弃视频卡片",
+    "type": "switch",
+    "default": false,
+    "hint": "不带文字的视频卡片链接不进入上下文，默认关闭。"
+  },
   "window_trim_threshold": {
     "name": "裁切阈值",
     "type": "integer",
@@ -853,7 +871,13 @@
     "name": "保护工具",
     "type": "switch",
     "default": true,
-    "hint": "裁切时不拆开工具调用和结果。"
+    "hint": "裁切时不拆开工具调用和结果；落单的会清掉。"
+  },
+  "protect_turn_messages": {
+    "name": "保护同轮消息",
+    "type": "switch",
+    "default": true,
+    "hint": "裁切时同一人连着说的几条不拆开：要么整轮留下，要么整轮走。"
   },
   "window_drop_tools": {
     "name": "丢弃工具结果",
@@ -872,6 +896,54 @@
     "type": "integer",
     "default": 70,
     "hint": "开启智能裁切时使用。到裁切阈值再加这几条，程序直接强制裁切，不增加模型调用。"
+  },
+  "keep_assistant_enabled": {
+    "name": "保留决策注记",
+    "type": "switch",
+    "default": true,
+      "hint": "裁切前只留最近几组决策注记（保留注记组数）：建议回复、建议不回各算一组；聊天回复一直保留。"
+  },
+  "keep_assistant_groups": {
+    "name": "保留注记组数",
+    "type": "integer",
+    "default": 2,
+    "hint": "「保留决策注记」时留最近几组注记。"
+  },
+  "trim_link_cards": {
+    "name": "裁切视频卡片",
+    "type": "switch",
+    "default": true,
+    "hint": "裁切前先清掉不带文字的视频卡片链接。"
+  },
+  "trim_forward_messages": {
+    "name": "裁切转发消息",
+    "type": "switch",
+    "default": true,
+    "hint": "裁切前先清掉转发的聊天记录。"
+  },
+  "trim_image_messages": {
+    "name": "裁切图片消息",
+    "type": "switch",
+    "default": true,
+    "hint": "裁切前清掉不带文字的纯图：同一个人连着发的只留最近几组。"
+  },
+  "trim_image_keep_groups": {
+    "name": "裁切保留图片组数",
+    "type": "integer",
+    "default": 3,
+    "hint": "「裁切图片消息」时，同一个人连着发的纯图留几组。"
+  },
+  "trim_sticker_messages": {
+    "name": "裁切表情图片",
+    "type": "switch",
+    "default": true,
+    "hint": "裁切前先清掉纯表情包；同一张纯图重复出现也只留第一张。"
+  },
+  "trim_optimizations": {
+    "name": "裁切优化",
+    "type": "switch",
+    "default": true,
+    "hint": "裁切后顺手清掉队首没用的图片、表情和空回复，开头「未进入上下文」的行也一起收掉。"
   },
   "media_cache_limit": {
     "name": "图片缓存上限（每个群组）",

@@ -68,14 +68,60 @@
     var since = Number(s.subagent_running_since);
     if(!(s.subagent_running_count > 0 && since > 0 && Number.isFinite(since))) return "";
     var seconds = Math.max(0, Math.floor(Date.now() / 1000 - since));
-    return "子agent运行中·" + (seconds ? fmtDur(seconds) : "0s");
+    return "子代理 " + (seconds ? fmtDur(seconds) : "0s");
+  }
+  // v20 G1：首页与记录页的请求分域管理。切会话、切子页或离页时立即中止旧请求，
+  // 并取消排队的上下文预取；AbortError 在各自 catch 里静默吞掉。
+  var homeAbortCtl = null, ctxAbortCtl = null;
+  function newAbortController(){
+    try{ return typeof AbortController === "function" ? new AbortController() : null; }
+    catch(e){ return null; }
+  }
+  function homeSignal(){
+    if(!homeAbortCtl) homeAbortCtl = newAbortController();
+    return homeAbortCtl ? homeAbortCtl.signal : undefined;
+  }
+  function ctxSignal(){
+    if(!ctxAbortCtl) ctxAbortCtl = newAbortController();
+    return ctxAbortCtl ? ctxAbortCtl.signal : undefined;
+  }
+  function abortHomeRequests(){
+    if(homeAbortCtl){ try{ homeAbortCtl.abort(); }catch(e){} homeAbortCtl = null; }
+  }
+  function cancelCtxPrefetch(){
+    if(ctxPrefetchTimer !== null && ctxPrefetchTimer !== undefined){ clearTimeout(ctxPrefetchTimer); ctxPrefetchTimer = null; }
+    ctxPrefetchChain = "";
+  }
+  function abortCtxRequests(){
+    if(ctxAbortCtl){ try{ ctxAbortCtl.abort(); }catch(e){} ctxAbortCtl = null; }
+    cancelCtxPrefetch();
+  }
+  function isAbortError(e){
+    return !!(e && (e.name === "AbortError" || e.code === 20 || /aborted/i.test(String(e.message || ""))));
   }
   function tickSubagentTimes(){
-    var text = Object.create(null);
-    ctxSessions.forEach(function(s){ text[s.sid] = subagentTimeText(s); });
+    var text = Object.create(null), levels = Object.create(null), titles = Object.create(null);
+    ctxSessions.forEach(function(s){
+      text[s.sid] = subagentTimeText(s);
+      if(typeof stateLvl === "function") levels[s.sid] = stateLvl(s);
+      titles[s.sid] = (s.subagent_running_count > 0 && s.subagent_running_since > 0)
+        ? ("子代理运行中" + (text[s.sid] ? " · " + text[s.sid] : "")) : "";
+    });
     document.querySelectorAll("#ctx-list [data-subagent]").forEach(function(el){
       var value = text[el.getAttribute("data-subagent")] || "";
       if(el.textContent !== value) el.textContent = value;
+    });
+    document.querySelectorAll("#ctx-list .it[data-ctx]").forEach(function(el){
+      var sid = el.getAttribute("data-ctx");
+      var sp = el.querySelector ? el.querySelector(".stripe") : null;
+      if(!sp) return;
+      var lv = levels[sid];
+      if(lv){
+        var cls = "stripe " + lv;
+        if(sp.className !== cls) sp.className = cls;
+      }
+      var tt = titles[sid] || "";
+      if(sp.title !== tt) sp.title = tt;
     });
   }
 
@@ -162,15 +208,29 @@
                 "<button class='icon foldb' data-foldsid='" + esc(s.sid) + "' aria-label='" +
                 (fold ? "展开会话卡片" : "收起会话卡片") + "'>" + ICON_CHEV + "</button></div>";
         // 第二行只放运行状态（用户 m30428：窗口条数这类不常驻，状态要单独一行）
-        html += "<div class='row2'><span class='st' data-st='" + esc(s.sid) + "'>" + stateTag(s) + "</span>" +
-                "<span class='subagent-time' data-subagent='" + esc(s.sid) + "'>" + subagentTimeText(s) + "</span></div>";
-        html += "<div class='cfg'>" + chips + "</div>";
+        // v5.00（用户 图1）：私聊卡片精简成三行——第二行「状态 + 全局配置/独立配置」，
+        // 第三行放窗口/防抖/休息/静默 + 基础模式（窗口胶囊在私聊走状态行）。
+        // 群聊卡片一行都不动，还是原来的「状态行 + 配置行 + 状态胶囊行」。
+        var dmCard = isDM(s.sid), subT = subagentTimeText(s);
+        if(!dmCard){
+          html += "<div class='row2'><span class='st' data-st='" + esc(s.sid) + "'>" + stateTag(s) + "</span>" +
+                  "<span class='subagent-time' data-subagent='" + esc(s.sid) + "'>" + subT + "</span></div>";
+        } else if(subT){
+          // 私聊平时没有这一行；只有子代理在跑时才多挂一条计时。
+          html += "<div class='row2'><span class='subagent-time' data-subagent='" + esc(s.sid) + "'>" +
+                  subT + "</span></div>";
+        }
+        // 私聊把状态塞进配置行（.cfg 是 flex，「全局配置/独立配置」自带 margin-left:auto 靠右）。
+        html += "<div class='cfg'>" +
+                (dmCard ? "<span class='st' data-st='" + esc(s.sid) + "'>" + stateTag(s) + "</span>" : "") +
+                chips + "</div>";
         if(chipsSt || chipsStR) html += "<div class='cfg st'>" + chipsSt + chipsStR + "</div>";
         html += "</div>";
       });
     });
     box.innerHTML = html;
     if(listTop) box.scrollTop = listTop;
+    tickSubagentTimes();
   }
 
   // 折叠只改显示，不动任何记录；重画靠 lastListSig 清空强制走一遍
@@ -520,10 +580,16 @@
       // 美化档叫 sys/hist/final/trace，原文档叫 raw1~raw4，按名字跨档对不上
       var nm = tr.getAttribute("data-detail");
       var idxs = [];
-      Array.prototype.forEach.call(tr.querySelectorAll("[data-foldbody]"), function(el, i){
-        if(el.style.display !== "none") idxs.push(i);
+     Array.prototype.forEach.call(tr.querySelectorAll("[data-foldbody]"), function(el, i){
+       if(el.style.display !== "none") idxs.push(i);
+     });
+      // 图8：①–⑥ 现在是 <details data-context-fold>，把展开的段名也记下来。
+      // 旧 data-foldbody 的记法保留，窗口/跳过卡/子代理回传那些位置不受影响。
+      var openFolds = [];
+      Array.prototype.forEach.call(tr.querySelectorAll("details[data-context-fold]"), function(el){
+        if(el.open) openFolds.push(el.getAttribute("data-context-fold"));
       });
-      if(nm && idxs.length) foldKeep[nm] = idxs;
+      if(nm && (idxs.length || openFolds.length)) foldKeep[nm] = {bodies: idxs, folds: openFolds};
     });
     restoreFolds = foldKeep;
     // 窗口块必须强制重画：renderCtxWindow 有数据指纹，数据没变就直接 return，
@@ -592,8 +658,11 @@
       if(!scope.contains(n) || !n.parentNode) return false;
       // 用户 m21787 图4：后端只按 message_id 认回了图（source=media_index），没有正文/昵称。
       // 这种时候别整块替换——原节点已经按引用里那行原文画好了名字和原话，只把图补进去。
-      if(!hit.body){
-        var _th = thumbsHtml(hit.media || []), _who = n.querySelector(".qwho");
+      var hitBody = hit && typeof hit.body === "string" ? hit.body.trim() : "";
+      var bodyEmpty = !hit || !hitBody || !!hit.body_missing;
+      if(bodyEmpty){
+        var _media = hit && Array.isArray(hit.media) ? hit.media : [];
+        var _th = _media.length ? thumbsHtml(_media) : "", _who = n.querySelector(".qwho");
         if(_th && _who){
           var _ph = n.querySelector(".qpic-ph");
           if(_ph) _ph.parentNode.removeChild(_ph);
@@ -603,7 +672,7 @@
           var _shell = _note && _note.closest ? _note.closest(".fwd") : null;
           if(_shell){
             _shell.outerHTML = "<div class='fwd' data-fwd='1'><div class='fwd-hd'>合并转发 · " +
-              (hit.media || []).length + " 张图</div><div class='fwd-b'>" + _th + "</div></div>";
+              _media.length + " 张图</div><div class='fwd-b'>" + _th + "</div></div>";
           } else if(!n.querySelector(".thumbs") && !n.querySelector(".fwd")){
             // 已经有真转发卡（或已经补过图）时不再插第二排，免得同一条转发出现两遍图。
             _who.insertAdjacentHTML("afterend", _th);
@@ -612,6 +681,24 @@
           fitForwardCards(n);
           return true;
         }
+        if(_th){
+          if(!n.querySelector(".thumbs") && !n.querySelector(".fwd")) n.insertAdjacentHTML("beforeend", _th);
+          n.removeAttribute("data-qpic"); n.removeAttribute("data-qmiss");
+          fitForwardCards(n);
+          return true;
+        }
+        // v20 G9：/quote-lookup 的空正文（含 body_missing）绝不能覆写已有卡片或非空正文。
+        // 只在原节点是占位时补昵称/时间，其余原样保留；空回查标记留着等下次恢复。
+        var _whoTxt = String((hit && (hit.name || hit.who)) || "").trim();
+        var _curWho = _who ? String(_who.textContent || "").trim() : "";
+        if(_who && _whoTxt && (!_curWho || /^引用$|^引用了更早/.test(_curWho))){
+          _who.innerHTML = esc(_whoTxt) + (hit.ts ? "<span class='dim'> · " + esc(shortTs(String(hit.ts))) + "</span>" : "");
+        } else if(_who && hit && hit.ts && !_who.querySelector(".dim")){
+          var _wt = shortTs(String(hit.ts));
+          if(_wt && String(_who.textContent || "").indexOf(_wt) < 0)
+            _who.insertAdjacentHTML("beforeend", "<span class='dim'> · " + esc(_wt) + "</span>");
+        }
+        return true;
       }
       var q = { id: k, text: hit.body, who: hit.name || hit.who, ts: hit.ts, display: hit.display };
       var html = quoteHtml(q, []);
@@ -638,7 +725,7 @@
       if(QUOTE_SID === sid) setTimeout(fillQuoteMiss, 150);
     }
     fetch(API + "/quote-lookup?sid=" + encodeURIComponent(sid) +
-          "&ids=" + encodeURIComponent(ids.join(",")), { cache: "no-store" })
+          "&ids=" + encodeURIComponent(ids.join(",")), { cache: "no-store", signal: ctxSignal() })
       .then(function(r){ return r.ok ? r.json() : null; })
       .then(function(j){
         quoteFarBusy = false;
@@ -647,6 +734,7 @@
         ids.forEach(function(k){
           if(!items[k]) return;
           var hit = quoteEntryOf(items[k], items[k].body);
+          if(items[k] && items[k].body_missing) hit.body_missing = true;
           entries[k] = hit;
           // unknown 不固化成确定无图，下次窗口 GET 仍可重试。
           if(displayOf(hit).known) QUOTE_FAR[k] = hit;
@@ -657,7 +745,10 @@
           if(entries[k]) replaceNode(n, k, entries[k]);
         });
         retry();
-      }).catch(retry);
+      }).catch(function(e){
+        if(isAbortError(e)){ quoteFarBusy = false; return; }
+        retry();
+      });
   }
   // 排查入口：控制台 / 自动化里手动补一次引用块（正常流程由 swapWinBody 调用）
   window.__mdpQuoteRepair = fillQuoteMiss;
@@ -909,12 +1000,22 @@
       lastWinSig = "";
       return;
     }
-    var msgs = (d.messages || []).map(windowCardRow).map(normDecNote);
-    var pend = (d.pending || []).slice();
+    var usePrettyLive = !ctxSnap && VIEW === "pretty" && (Array.isArray(d.pretty_messages) || Array.isArray(d.pretty_pending));
+    var msgs = (usePrettyLive && Array.isArray(d.pretty_messages) ? d.pretty_messages : (d.messages || [])).map(windowCardRow).map(normDecNote);
+    var pend = (usePrettyLive && Array.isArray(d.pretty_pending) ? d.pretty_pending : (d.pending || [])).slice();
+    // 实时窗待发也带实时预处理后的原文（编号＋图片占位）；原文/对照/美化都按它显示。
+    pend = pend.map(function(m){
+      if(!m || m.raw_original == null) return m;
+      var nr = Array.isArray(m.raw_original) ? rawParts(m.raw_original) : String(m.raw_original);
+      return Object.assign({}, m, {raw: nr});
+    });
     if(ctxSnap){
       msgs = (ctxSnap.messages || []).map(windowCardRow).map(normDecNote);
       pend = [];
     }
+    // 引用索引按未合并的真实消息建：美化实时窗虽然渲染合并卡，引用块仍要按被引用的单条原貌显示。
+    var quoteMsgs = usePrettyLive ? (d.messages || []).map(windowCardRow).map(normDecNote) : msgs;
+    var quotePend = usePrettyLive ? (d.pending || []).slice() : pend;
     var fromLast = (d.source === "last_request");
     // v3.15（用户 m40335 / m40353）：热重载或重启后内存里的窗口是空的，后端会拿最近一轮
     // 请求的历史顶上（source=last_request）。那份历史只是存档——铺在面板里会跟新进来的
@@ -925,7 +1026,7 @@
     var owner = ctxSnap || d;
     // Only snapshots display per-request injections. Exclusions stay visible in both views.
     var observations = ctxSnap && Array.isArray(ctxSnap.observations) ? ctxSnap.observations : [];
-    var skips = (ctxSnap ? (ctxSnap.skipped || []) : (d.skipped || [])).slice();
+    var skips = (ctxSnap ? (ctxSnap.skipped || []) : (usePrettyLive && Array.isArray(d.pretty_skipped) ? d.pretty_skipped : (d.skipped || []))).slice();
     skips = skips.filter(Boolean);
     if(echo) skips = skips.map(function(s){
       return Object.assign({}, s, {at:Math.max(0, Number(s.at) - (d.messages || []).length)});
@@ -966,7 +1067,8 @@
     var cntTip = (!ctxSnap && segCount && realCount && realCount !== segCount)
       ? "（" + segCount + " 段）" : "";
     // 指纹与当前页签无关；隐藏时不计算，切回仍可复用最后一次实际绘制的 DOM。
-    var sig = JSON.stringify([VIEW, d.sid, d.size, d.keep, d.threshold, d.enabled,
+    // 用户本轮图3：美化档位也进指纹——在记录页换档后切回窗口，指纹相同会早退、留着旧档的注入卡。
+    var sig = JSON.stringify([VIEW, segStylePref(), d.sid, d.size, d.keep, d.threshold, d.enabled,
                               (ctxDecisions[0] || {}).name || "",
                               (d.last_decision || {}).ts || 0,
                               d.counted, d.user_counted, d.pending_counted, d.source, d.last_ts, d.bot_qq,
@@ -988,7 +1090,7 @@
     if(!force && isScrolling()){ deferWin = { d: d, force: false }; return; }
     var bodyUnchanged = !force && sig === lastWinSig;
     // 用户 m02993 图10：引用只有 id 时要回查窗口，索引跟着这批消息一起换。
-    if(!bodyUnchanged) QUOTE_IDX = buildQuoteIdx(msgs, pend);
+    if(!bodyUnchanged) QUOTE_IDX = buildQuoteIdx(quoteMsgs, quotePend);
     var _newSid = String(d.sid || "");
     if(_newSid !== QUOTE_SID){
       // 换了会话：上一会话回查到的原话、以及「问过但没图」的记录都不能再用
@@ -1148,7 +1250,7 @@
         var slot = skipAt[at];
         if(!slot) return;
         flushRaw();
-        slot.groups.forEach(function(group){ html += groupHtml(group); });
+        html += observationGroupsHtml(slot.groups, VIEW, winPictures, owner.media_aliases);
         slot.skipped.forEach(function(s){ html += exclusionMarkup(s, ++skipNo, VIEW); });
       }
       msgs.forEach(function(m, i){
@@ -1201,7 +1303,7 @@
       // 连续同一个发言人并成一块（用户 m31327 / m31526）：组头只留一份头像 + 名字，
       // 组内每条只剩「左时间 / 正文 / 右字数」。分组键是 role + 发言人，不是纯 role——
       // 一条 user 消息里常拼着好几个人，按 role 并会把不同人合成一组、名字只剩一个。
-      var grpKey = null, grpRole = null, grpUid = "", grpBuf = "", grpHead = "", grpNote = "", grpTools = 0, grpSkip = false, grpBlk = "", grpOpenKey = "";
+      var grpKey = null, grpRole = null, grpUid = "", grpBuf = "", grpHead = "", grpNote = "", grpTools = 0, grpBlk = "", grpOpenKey = "";
       // v3.94（用户 m08398 图2/图3）：还没有对应回复的决策记录（判定不回那种）要画在
       // 待发区之后——它判的就是那几条待发，画在前面像在事前预言。
       var flushGrp = function(){
@@ -1213,24 +1315,8 @@
         // 用户 m10867：折叠键按「组」算，不按 QQ 号——同一个人前后两组要能各自折。
         var blkCls = grpBlk === "reference" ? " ref-only" : grpBlk === "block"
           ? (" blk" + (UBLK_OPEN[grpOpenKey || grpUid] ? " open" : "")) : "";
-        // 用户 m32048 第 3 条：整组都是被拉黑挡下来的消息时，折叠后只剩组头，
-        // 「未进入上下文」得挂在组头上，不然点开才知道这组没给模型看。
-        if(grpSkip && ghead){
-          // 用户 m32048 第 3 条：整组都是被拉黑挡下来的消息时，折叠后只剩组头，
-          // 「未进入上下文」得挂在组头上，不然点开才知道这组没给模型看。
-          // 用户本轮图5：标签顺序与卡片一致，「未进入上下文」排最前，
-          // 再是「已拉黑」，最后是展开按钮；三者紧跟昵称，不再靠右对齐。
-          var stag = "<span class='chb tag skiptag'>未进入上下文</span>";
-          if(ghead.indexOf("<span class='gh-blk") >= 0){
-            ghead = ghead.replace(/(<span class='gh-blk)/, stag + "$1");
-          } else if(ghead.indexOf("<button type='button' class='gh-exp") >= 0){
-            ghead = ghead.replace(/(<button type='button' class='gh-exp)/, stag + "$1");
-          } else {
-            ghead = ghead.replace(/<\/span><\/div>$/, stag + "</span></div>");
-          }
-        }
         html += "<div class='mgrp " + esc(grpRole || "user") + blkCls + "'>" + ghead + grpBuf + "</div>";
-        grpBuf = ""; grpHead = ""; grpTools = 0; grpUid = ""; grpSkip = false; grpBlk = ""; grpOpenKey = "";
+        grpBuf = ""; grpHead = ""; grpTools = 0; grpUid = ""; grpBlk = ""; grpOpenKey = "";
       };
       // 用户 m17018 图2：被「文件/视频不进上下文」挡下来的消息不再单独挂在末尾，
       // 按时间插回上下文原位——虚线框 + 斜纹遮罩 + 「未进入上下文」标签，
@@ -1242,40 +1328,17 @@
         if(!slot) return;
         flushGrp();
         grpKey = null; grpRole = null; grpUid = ""; grpOpenKey = "";
-        slot.groups.forEach(function(group){ html += groupHtml(group); });
+        html += observationGroupsHtml(slot.groups, VIEW, winPictures, owner.media_aliases);
         slot.skipped.forEach(function(s){
           skipNo++;
-          // 用户 m16754：拉黑那条在快照里要跟实时窗一样——组头（头像 + 昵称）+
-          // 「已拉黑」胶囊 + 默认折叠 + 虚线卡。它整条不在快照消息里，只能靠这里的
-          // raw 原文自己解析，所以走 msgCards 的正常消息那条路，不另拼一张裸卡。
-          if(String((s && s.reason) || "") === "blacklist"){
-            var bm = blkSkipMsg(s);
-            // 用户 m12387 图3：折叠键不能带 NUL——写进 HTML 属性后浏览器会换成
-            // U+FFFD，点击时读回来的键跟 UBLK_OPEN 里存的永远对不上，展开按钮点了没反应。
-            grpKey = "blk" + skipNo;
-            grpOpenKey = grpKey;
-            grpRole = "user";
-            grpUid = String((s && s.sender) || "");
-            grpHead = grpHeadHtml("user", String((s && s.name) || ""), grpUid, false, "", "\u0001", true, "", grpOpenKey);
-            grpSkip = true;
-            grpBlk = "block";
-            // 用户 m12387 图2/图3：展开后的卡要跟主窗口那条拉黑消息同款——
-            // 正文末尾也带「未进入上下文」，不只挂在组头上。
-            var bc = msgCards(bm, skipNo, VIEW, "", true,
-              "<span class='chb tag skiptag'>未进入上下文</span>");
-            bc = String(bc).replace(/<div class='mc (user|assistant)/g, "<div class='mc skip $1");
-            grpBuf += bc;
-            flushGrp();
-            grpKey = null; grpRole = null; grpUid = ""; grpOpenKey = "";
-            return;
-          }
+          // 黑名单跳过项与文件/视频跳过项统一：左时间+图标、中间内容名、右侧标签+展开。
           html += exclusionMarkup(Object.assign({}, s, { __skip: true }), skipNo, VIEW);
         });
         flushGrp();
       };
       rows.forEach(function(m, i){
         emitSkips(skipAt[i]);
-        if(m.skip && m.skip_reason !== "blacklist"){
+        if(m.skip){
           flushGrp(); grpKey = null; grpRole = null;
           html += exclusionMarkup(m, ++skipNo, VIEW);
           return;
@@ -1340,15 +1403,6 @@
           if(grpBlk !== "reference") pCard = String(pCard).replace(/<div class='mc (user|assistant)/g,
                                           "<div class='mc pend $1");
           grpBuf += pCard;
-        } else if(m.skip){
-          // 用户 m32048 第 3 条：被拉黑挡下来的消息也画虚线 + 「未进入上下文」，
-          // 跟文件那条一个样子——它确实收到了，只是没给模型看。
-          grpSkip = true;
-          var sCard = msgCards(mv, i + 1, VIEW, lastTs, true,
-                               "<span class='chb tag skiptag'>未进入上下文</span>");
-          sCard = String(sCard).replace(/<div class='mc (user|assistant)/g,
-                                        "<div class='mc skip $1");
-          grpBuf += sCard;
         } else {
           grpBuf += msgCards(mv, i + 1, VIEW, lastTs, true);
         }
@@ -1490,6 +1544,9 @@
 
   // 两页切换 + 展开全文，都挂在「当前上下文窗口」这个面板上
   async function winClick(ev){
+      // 用户本轮图3：窗口快照 / 合并的「动态注入」折叠行里的注入卡，也接同一套美化换档。
+      // 以前 segStyleClick 只挂在 #ctx-rounds 的 click 上，快照里点胶囊完全没反应。
+      if(segStyleClick(ev)) return;
       // 用户 m06193：组头名字后面的「拉黑」/「展开·折叠」
       var blkU = ev.target && ev.target.closest ? ev.target.closest("[data-blk-uid]") : null;
     if(blkU){
@@ -1869,6 +1926,12 @@
       if(v === "decisions") loadCtxDecisions(ctxSid);
       return;
     }
+    // v20 G1：切换子页立即中止旧页在途请求并取消排队的上下文预取。
+    abortCtxRequests();
+    ++ctxWindowRequest; ctxWindowInFlight = null;
+    ctxRoundsLoads = Object.create(null);
+    ++ctxDecisionsRequest; ctxDecisionsInFlight = null; ctxDecisionsInFlightSid = "";
+    ++ctxTrendRequest; ctxTrendInFlight = null; ctxTrendInFlightSid = "";
     var keepY = window.scrollY || window.pageYOffset || 0;
     saveCtxPane(ctxPane);
     ctxPane = v;
@@ -1916,7 +1979,7 @@
     var requestId = ++ctxDecisionsRequest;
     ctxDecisionsError = "";
     if(ctxPane === "decisions" && ctxDecisionsSid !== sid) renderCtxDecisions([], true);
-    var p = get(API + "/decision-rounds?sid=" + encodeURIComponent(sid) + "&limit=0&_" + Date.now()).then(function(d){
+    var p = get(API + "/decision-rounds?sid=" + encodeURIComponent(sid) + "&limit=0&_" + Date.now(), {signal: ctxSignal()}).then(function(d){
       if(sid !== ctxSid || requestId !== ctxDecisionsRequest) return;
       var next = (d && d.items) || [];
       var changed = ctxDecisionsSid !== sid || JSON.stringify(next) !== JSON.stringify(ctxDecisions);
@@ -1933,6 +1996,7 @@
         renderCtxWindow(ctxWin);
       }
     }).catch(function(e){
+      if(isAbortError(e)) return;
       if(sid !== ctxSid || requestId !== ctxDecisionsRequest) return;
       ctxDecisionsError = "读取决策记录失败" + (e && e.message ? "：" + e.message : "") + "，请再点一次重试。";
       // 已有列表继续保留；首次读取失败时给出重试提示，不误报没有记录。
@@ -1971,7 +2035,7 @@
     var light = lane === "trend";
     var base = API + "/requests?sid=" + encodeURIComponent(sid) + "&limit=0&trim=1";
     ctxRoundsLoads[lane] = job;
-    job.promise = get(base + (light ? "&light=1" : "") + "&_=" + Date.now()).then(function(d){
+    job.promise = get(base + (light ? "&light=1" : "") + "&_=" + Date.now(), {signal: ctxSignal()}).then(function(d){
       if(sid !== ctxSid || ctxRoundsLoads[lane] !== job) return;
       d = d || {};
       var items = d.items || [];
@@ -2039,8 +2103,8 @@
     var querySid = encodeURIComponent(sid);
     function current(){ return sid === ctxSid && requestId === ctxTrendRequest; }
     var trend = Promise.all([
-      get(API + "/windows?limit=0&sid=" + querySid).catch(function(){ return null; }),
-      get(API + "/decision-rounds?sid=" + querySid + "&limit=0&light=1&_" + Date.now()).catch(function(){ return null; })
+      get(API + "/windows?limit=0&sid=" + querySid, {signal: ctxSignal()}).catch(function(){ return null; }),
+      get(API + "/decision-rounds?sid=" + querySid + "&limit=0&light=1&_" + Date.now(), {signal: ctxSignal()}).catch(function(){ return null; })
     ]).then(function(res){
       if(!current()) return;
       if(res[0] || res[1]) ctxTrendAt = Date.now();
@@ -2093,9 +2157,10 @@
     var requestId = ++ctxWindowRequest;
     var querySid = encodeURIComponent(sid);
     function current(){ return sid === ctxSid && requestId === ctxWindowRequest; }
-    var win = get(API + "/window?sid=" + querySid).then(function(d){
+    var win = get(API + "/window?sid=" + querySid, {signal: ctxSignal()}).then(function(d){
       if(!current() || !d) return;
       ctxWin = d;
+      if(d.plugin_titles) rememberPluginTitles(d.plugin_titles);
       renderCtxWindow(d);
     }).catch(function(){});
     var p = win.then(function(){
@@ -2116,6 +2181,7 @@
     // 用户 m30814 第 9 项：已经在这个群组时再点一次只保证选中，不重建右栏、不重发请求。
     // 首屏第一次打开（ctxSid 为空）和切到别的群组仍然照常加载。
     if(sid && sid === ctxSid && ((ctxWin && ctxWin.ok) || ctxWindowInFlight)) return;
+    abortCtxRequests();
     invalidateCtxRequests();
     ctxSid = sid;
     lastWinSig = "";
@@ -2184,6 +2250,29 @@
     var u = rows[idx];
     return (u && typeof u === "object") ? u : null;
   }
+  // 用户本轮：子代理每轮工具耗时——优先读精确 tool_ms；历史记录没有时按本步模型结束到
+  // 下一步请求开始（或本步收尾 timestamp）的间隔估算，标「≈」提醒。
+  function flowRoundToolMs(rd, rows, idx, total){
+    if(!rd || !((rd.calls || []).length)) return null;
+    var u = flowRoundUsage(rows, idx, total);
+    if(!u) return null;
+    if(u.tool_ms !== undefined && u.tool_ms !== null && isFinite(Number(u.tool_ms))){
+      return { ms: Math.max(0, Number(u.tool_ms)), est: false };
+    }
+    var rs = Number(u.request_start), rt = Number(u.response_time_ms) || 0;
+    if(!rs || !isFinite(rs)) return null;
+    var endMs = rs * 1000 + rt;
+    var nxt = (Array.isArray(rows) && idx + 1 < rows.length) ? rows[idx + 1] : null;
+    var nxtRs = nxt ? Number(nxt.request_start) : 0;
+    if(nxtRs && isFinite(nxtRs) && nxtRs * 1000 >= endMs){
+      return { ms: nxtRs * 1000 - endMs, est: true };
+    }
+    var ts = Number(u.timestamp);
+    if(ts && isFinite(ts)){
+      return { ms: Math.max(0, ts * 1000 - endMs), est: true };
+    }
+    return null;
+  }
   function flowTaskChips(f, rounds, rows){
     var calls = 0;
     (rounds || []).forEach(function(rd){ calls += (rd.calls || []).length; });
@@ -2201,18 +2290,31 @@
       modelMs = Number(usage.response_ms) || 0;
     }
     h += "<span class='tk'>模型调用 " + (modelMs ? approx + Number((modelMs / 1000).toFixed(2)) + " 秒" : "—") + "</span>";
+    if(calls > 0 && Array.isArray(rows) && rows.length === (rounds || []).length){
+      var toolSum = 0, toolAny = false, toolEst = false;
+      (rounds || []).forEach(function(rd, idx){
+        var tm = flowRoundToolMs(rd, rows, idx, rounds.length);
+        if(tm){ toolSum += tm.ms; toolAny = true; if(tm.est) toolEst = true; }
+      });
+      if(toolAny){
+        h += "<span class='tk'>工具耗时 " + (toolEst ? "≈" : "") + (toolSum / 1000).toFixed(2) + " 秒</span>";
+      }
+    }
     var tin = Number(usage.input_tokens) || 0, tout = Number(usage.output_tokens) || 0;
     h += "<span class='tk'>输入 " + (tin || tout ? approx + tokText(tin) + " · 输出 " + approx + tokText(tout) : "— · 输出 —") + "</span>";
     var cache = (usage.cache_hit === null || usage.cache_hit === undefined) ? null : Number(usage.cache_hit);
     h += "<span class='tk'>缓存命中 " + (cache === null ? "—" : approx + cache.toFixed(1) + "%") + "</span>";
     return h;
   }
-  function flowRoundChips(rd, u, estimated){
+  function flowRoundChips(rd, u, estimated, toolInfo){
     var approx = estimated ? "≈" : "";
     var h = "<span class='tk'>工具 " + ((rd.calls || []).length) + " 次</span>";
     if(u){
       var ms = Number(u.response_time_ms) || 0;
       h += "<span class='tk'>模型调用 " + (ms ? approx + Number((ms / 1000).toFixed(2)) + " 秒" : "—") + "</span>";
+      if(toolInfo){
+        h += "<span class='tk'>工具耗时 " + (toolInfo.est ? "≈" : "") + (toolInfo.ms / 1000).toFixed(2) + " 秒</span>";
+      }
       var cin = Number(u.input_tokens) || 0, cout = Number(u.output_tokens) || 0;
       h += "<span class='tk'>输入 " + (cin || cout ? approx + tokText(cin) + " · 输出 " + approx + tokText(cout) : "— · 输出 —") + "</span>";
       var cached = (u.cached_tokens === null || u.cached_tokens === undefined) ? null : Number(u.cached_tokens);
@@ -2278,12 +2380,13 @@
       rounds.forEach(function(rd, idx){
       var isLast = idx === total - 1;
       var u = flowRoundUsage(rows, idx, total);
+      var toolInfo = flowRoundToolMs(rd, rows, idx, total);
       var key = "flowr" + (idx + 1);
       h += "<div class='flow-node flow-rd'>" +
            "<div class='flow-rd-hd'>" +
            "<span class='mini' data-fold='" + key + "'>展开</span>" +
            "<span class='flow-rd-no'>" + (isLast ? "最后一轮" : "第 " + (idx + 1) + " 轮") + "</span>" +
-           "<span class='flow-chips' title='" + esc(usageNote) + "'>" + flowRoundChips(rd, u, usageEstimated) + "</span>" +
+           "<span class='flow-chips' title='" + esc(usageNote) + "'>" + flowRoundChips(rd, u, usageEstimated, toolInfo) + "</span>" +
            "</div>" +
              "<div class='flow-rd-bd' data-foldbody='" + key + "' style='display:none'>" +
              flowRoundBody(rd, isLast ? f : null) + "</div></div>";
@@ -2351,6 +2454,9 @@
         (actualRaw ? "实际发送组装消息" : "本地快照消息投影");
       var inlineNote = isDecSnap ? decisionImageNote(actualRaw, pictures) : "";
       if(actualRaw) secs = actualRaw.sections;
+      // v17：只有确实带模型请求工具定义的记录才加这一段；裁切/子代理流程/旧记录保持原样。
+     var toolSec = !isTrimSnap && r.kind !== "subagent_flow" ? recordToolUsageSection(r) : null;
+      if(toolSec) secs = [toolSec].concat(secs);
       if(secs.length){
         var tot = 0;
         if(!tot){ secs.forEach(function(s){ tot += (s.chars || 0); }); }
@@ -2360,22 +2466,23 @@
           h += "<div class='hint'>" + sourceTitle +
                "：共 " + tot + " 字符（按原始内容字符数占比；非服务商缓存实测）</div>";
           h += "<div class='stack'>";
-          secs.forEach(function(s, i){
-            if(!s.chars) return;
-            h += "<span class='s" + i + "' style='width:" + (s.chars / tot * 100).toFixed(2) +
-                 "%'></span>";
-          });
-          h += "</div><div class='lg'>";
-          secs.forEach(function(s, i){
-            h += "<span class='k'><i class='s" + i + "'></i>" + esc(s.label) + " " + s.chars +
-                 " · " + (s.chars / tot * 100).toFixed(1) + "%</span>";
-          });
+         secs.forEach(function(s, i){
+           if(!s.chars) return;
+            h += "<span class='" + recordSecColorClass(s, i) + "' style='width:" + (s.chars / tot * 100).toFixed(2) +
+                "%'></span>";
+         });
+         h += "</div><div class='lg'>";
+         secs.forEach(function(s, i){
+            h += "<span class='k'><i class='" + recordSecColorClass(s, i) + "'></i>" + esc(s.label) + " " + s.chars +
+                " · " + (s.chars / tot * 100).toFixed(1) + "%</span>";
+         });
           h += "</div>";
         }
       }
-      if(!isTrimSnap){
-        settleRecordTrim(d, name, isDecSnap);
-        h += recordTrimStatusHtml(d.record);
+     if(!isTrimSnap){
+       settleRecordTrim(d, name, isDecSnap);
+        // v5.00（用户 图6）：记录详情里「智能裁切：未要求（回复/决策）」那一行撤掉，
+        // 裁切判定照旧跑（settleRecordTrim 还会刷新列表里的裁切标签），只是详情不再写这行。
       }
       // Exclusions stay separate from the numbered request sections.
       var skipRows = Array.isArray(r.skipped_view) ? r.skipped_view.slice()
@@ -2386,9 +2493,13 @@
           if(!skipRows.some(function(row){ return s.mid ? row.mid === s.mid : row.raw === s.raw && row.ts === s.ts; })) skipRows.push(s);
         });
       }
+      // 图8：「未进入上下文 N 条」整块挪到 ①–⑥ 全部记录段之后（置底），两种分支最后统一追加。
+      var skipHtml = "";
       if(skipRows.length){
-        h += "<div class='hint skipnote'><b>未进入上下文 " + skipRows.length + " 条</b></div>";
-        skipRows.forEach(function(s, i){ h += exclusionMarkup(s, i + 1, VIEW); });
+        // G6（v25）：底部只留纯文本标题，不再套卡片/气泡条；跳过条目放进专用容器统一对齐标题。
+        skipHtml = "<div class='record-skip-head'><b class='record-sec-title'>未进入上下文 " + skipRows.length + " 条</b></div><div class='record-skip-list'>";
+        skipRows.forEach(function(s, i){ skipHtml += exclusionMarkup(s, i + 1, VIEW); });
+        skipHtml += "</div>";
       }
       // 占比、标题统一取本次 canonical 投影，不依赖旧 sections / total_chars。
       var SEC = {};
@@ -2412,10 +2523,12 @@
         stat = r.system_static || "";
         reloc = partition.relocated;
         pos = r.prompt_positions || {};
-      } else {
-        stat = r.system_prompt || "";
-      }
-      if(VIEW === "raw"){
+     } else {
+       stat = r.system_prompt || "";
+     }
+      // 图8：① 工具定义常驻第一行（裁切快照与子代理流程除外），不再在顶部单列「请求工具定义」。
+      if(!isTrimSnap) h += recordToolDefinitionsHtml(r, VIEW);
+     if(VIEW === "raw"){
         // 原文档也要跟美化/对照同构：5 个折叠块 + 顶部占比条，只有内容不一样
         // （用户 m33271 图4）。内容仍是模型收到的那串原文，不加任何装饰性分段
         // 标题；编号跨段连续，和美化档的 ①②③④⑤ 一一对得上。
@@ -2428,7 +2541,7 @@
         if(actualRaw) charsRh = actualRaw.histChars;
         if(!isTrimSnap){
         // v3.90（用户 m05623 第 2 条）：裁切快照没有 system，这一块只留一片空白，整段不画。
-          h += rawBlock(RECORD_SEQ_TITLES.sys,
+          h += rawBlock("sec:sys", recordSeqTitle("sys", true, false),
                         recordSeqSystemSub(secNum("system", stat.length), statNames.length),
                         actualRaw ? (actualRaw.systemText || "（这一轮没有 system 内容）") : (stat || "（这一轮没有 system 内容）"), "");
         }
@@ -2468,7 +2581,7 @@
           histRaw += rawMessageHtml(Object.assign({},m,{content:rbody}), n, pictures);
         });
         // v3.93（用户 m07570 图7）：决策快照的 ③ 改叫「聊天历史」，④ 才是本轮输入。
-        h += rawBlock(RECORD_SEQ_TITLES.hist,
+        h += rawBlock("sec:hist", recordSeqTitle("hist", !isTrimSnap, isTrimSnap),
                       recordSeqHistorySub(actualRaw ? actualRaw.histCount : partition.histRowCount,
                         charsRh, preLenRaw, hitsRaw, coldRaw, r.cache_compare_source),
                       function(){ return histRaw || "（这一轮没有历史）"; }, "");
@@ -2505,7 +2618,7 @@
               currentRaw += appendRaw(m);
             });
           }
-          h += rawBlock(RECORD_SEQ_TITLES.cur,
+          h += rawBlock("sec:cur", recordSeqTitle("cur", true, false),
                         recordSeqCurrentSub(actualRaw ? actualRaw.currentCount : partition.currentMsgCount,
                           actualRaw ? actualRaw.currentChars : partition.plainChars, currentOriginHint),
                         function(){ return currentRaw || "（这一轮没有单独的本轮消息）"; }, "");
@@ -2526,7 +2639,7 @@
             return esc(title) + "\n" + group.rows.map(segmentRawHtml).join("");
           }).join("\n\n");
           if(!injParts.some(function(m){return m.observationId;})) injRaw = rawTrimTail(injRaw);
-          h += rawSection(RECORD_SEQ_TITLES.inj,
+          h += rawSection("sec:inj", recordSeqTitle("inj", true, false),
                         recordSeqInjectionSub(actualRaw ? actualRaw.segTotal : partition.segTotal,
                           actualRaw ? actualRaw.injChars : (partition.injChars + reloc.length)),
                         "<pre class='rawblk'>" + (injRaw || "（这一轮没有注入部分）") + "</pre>");
@@ -2543,15 +2656,17 @@
           var tr4 = recordTrace(r, isDecSnap, false);
           var tchips4 = traceChips(tr4, _unrep);
           if(tchips4){
-            h += rawBlock(RECORD_SEQ_TITLES.trace, "", function(){ return traceRawText(tr4, pictures); }, "", tchips4);
-          } else {
-            h += RECORD_NO_TRACE_HTML;
-          }
-        }
+            h += rawBlock("sec:trace", recordSeqTitle("trace", true, false), "", function(){ return traceRawText(tr4, pictures); }, "", tchips4);
+         } else {
+           h += recordSecFoldHtml("sec:trace", recordSeqTitle("trace", true, false), "", RECORD_NO_TRACE_HTML);
+       }
+       }
+        h += skipHtml;
 
-        target.innerHTML = "<td colspan='" + cspan + "'>" + h + "</td>";
+       target.innerHTML = "<td colspan='" + cspan + "'>" + h + "</td>";
         pictures.bind(target);
         bindContextFolds(target, "record:" + name);
+        bindRecordToolDefinitions(target, r.tool_definition_calls);
         target.setAttribute("data-loaded", "1");
         // v4.02（用户 m11629 图2）：详情里的转发卡要跟窗口一样只露三行
         fitForwardCards(target);
@@ -2568,19 +2683,13 @@
       // v3.88（用户 m05012 第 4 条）：没有 system 内容时不画「展开」按钮。原来无条件
       // 渲染，可下面只有一行「这一轮没有 system 内容」，点开没有 body 就再也关不上。
       if(compare) stat = actualRaw.systemText;
-      if(!isTrimSnap){
-      // v3.90（用户 m05623 第 2 条）：裁切快照没有 system，这一块只留一片空白，整段不画。
-        h += "<div class='seqh'>" + RECORD_SEQ_TITLES.sys +
-             " <span class='dim'>" + esc(recordSeqSystemSub(secNum("system", stat.length), statNames.length)) + "</span>" +
-             "<span class='grow'></span>" +
-             (stat ? "<span class='mini' data-fold='sys'>展开</span>" : "") + "</div>";
-        if(stat){
-          h += "<div class='scroll' data-foldbody='sys' style='display:none'>" +
-               systemCardHtml(stat, VIEW) + "</div>";
-        } else {
-          h += "<div class='empty'>这一轮没有 system 内容</div>";
-        }
-      }
+     if(!isTrimSnap){
+        // v3.90（用户 m05623 第 2 条）：裁切快照没有 system，整段不画。
+        // 图8：② 系统提示词也收进同款整条可点 <details>，展开仍用 systemCardHtml。
+        h += recordSecFoldHtml("sec:sys", recordSeqTitle("sys", true, false),
+          "<span class='dim'>" + esc(recordSeqSystemSub(secNum("system", stat.length), statNames.length)) + "</span>",
+          stat ? systemCardHtml(stat, VIEW) : "<div class='empty'>这一轮没有 system 内容</div>");
+     }
       if(errs.length){
         h += "<div class='hint' style='color:var(--bad)'>有段渲染失败（已降级为静态文本）：" + esc(errs.join("；")) + "</div>";
       }
@@ -2608,10 +2717,10 @@
       var hits2 = Math.max(0,Math.min(bound2,preLen)), miss2 = bound2-hits2;
       var chars2 = partition.historyChars;
       if(actualHistOk) chars2 = actualRaw.histChars;
-      h += "<div class='seqh'>" + RECORD_SEQ_TITLES.hist +
-              " <span class='dim' data-histhead='1'>" + esc(recordSeqHistorySub(actualHistOk ? actualRaw.histCount : partition.histRowCount, chars2, preLen, hits2, miss2, r.cache_compare_source)) + "</span>" +
-           "<span class='grow'></span><span class='mini' data-fold='hist'>展开</span></div>";
-      h += "<div class='scroll' data-foldbody='hist' style='display:none'>";
+      var histTitle = recordSeqTitle("hist", !isTrimSnap, isTrimSnap);
+      var histMeta = "<span class='dim' data-histhead='1'>" + esc(recordSeqHistorySub(actualHistOk ? actualRaw.histCount : partition.histRowCount, chars2, preLen, hits2, miss2, r.cache_compare_source)) + "</span>";
+      var histOuter = h;
+      h = "";
       if(!hist.length) h += "<div class='empty'>这一轮没有历史</div>";
       var lastTs2 = "";
       // v4.30（用户 m14924）：② 的条数/字符改用「真正画出来的那几条」——f 位的本轮
@@ -2667,14 +2776,14 @@
         // v3.58（用户 m16875 图2）：调用记录已经在 msgCards 的正文末尾画过了，
         // 这里原来又补一份，同一条消息出现两套；卡片外那份删掉。
       });
-      flushGrp2();
-      h += "</div>";
-      if(!isTrimSnap){
-        h += "<div class='seqh'>" + RECORD_SEQ_TITLES.cur + " <span class='dim'>" +
-             esc(recordSeqCurrentSub(compare ? actualRaw.currentCount : partition.currentMsgCount,
-               compare || sameCurrent ? actualRaw.currentChars : partition.plainChars, currentOriginHint)) + "</span>" +
-             "<span class='grow'></span><span class='mini' data-fold='final'>展开</span></div>";
-        h += "<div class='scroll' data-foldbody='final' style='display:none'>";
+     flushGrp2();
+      var histBody = h;
+      h = histOuter + recordSecFoldHtml("sec:hist", histTitle, histMeta, histBody);
+     if(!isTrimSnap){
+        var curMeta = "<span class='dim'>" + esc(recordSeqCurrentSub(compare ? actualRaw.currentCount : partition.currentMsgCount,
+               compare || sameCurrent ? actualRaw.currentChars : partition.plainChars, currentOriginHint)) + "</span>";
+        var curOuter = h;
+        h = "";
         var atTail = (pos.actual === "tail"), relocBlock = "";
         var msgBlock = "", grpKey3 = null, grpRole3 = null, grpBuf3 = "", grpHead3 = "", grpTools3 = 0;
         var flushGrp3 = function(){
@@ -2726,8 +2835,9 @@
         }
         h += msgBlock;
         if(inlineNote) h += "<div class='hint mono'>" + inlineNote + "</div>";
-        if(compare ? !actualRaw.currentCount : !partition.currentMsgCount) h += "<div class='empty'>这一轮没有单独的本轮消息</div>";
-        h += "</div>";
+       if(compare ? !actualRaw.currentCount : !partition.currentMsgCount) h += "<div class='empty'>这一轮没有单独的本轮消息</div>";
+        var curBody = h;
+        h = curOuter + recordSecFoldHtml("sec:cur", recordSeqTitle("cur", true, false), curMeta, curBody);
         var actualInj = compare ? actualRaw.injectionRows : null;
         var reminderAttached = false;
         var injCards = contextSegments((actualInj || partition.injRows).map(function(m){
@@ -2738,27 +2848,29 @@
           }
           return card;
         }), VIEW, 1, true);
-        h += "<div class='seqh'>" + RECORD_SEQ_TITLES.inj + " <span class='dim'>" +
-             esc(recordSeqInjectionSub(compare ? actualRaw.segTotal : partition.segTotal,
-               actualInj || (actualRaw && actualRaw.segTotal === partition.segTotal) ? actualRaw.injChars : (partition.injChars + reloc.length))) + "</span>" +
-             "<span class='grow'></span><span class='mini' data-fold='inj'>展开</span></div>";
-        h += "<div class='scroll' data-foldbody='inj' style='display:none'>";
+        var injMeta = "<span class='dim'>" + esc(recordSeqInjectionSub(compare ? actualRaw.segTotal : partition.segTotal,
+               actualInj || (actualRaw && actualRaw.segTotal === partition.segTotal) ? actualRaw.injChars : (partition.injChars + reloc.length))) + "</span>";
+        var injOuter = h;
+        h = "";
         if(!atTail && relocBlock) h += relocBlock;
         h += injCards;
         if(atTail && relocBlock) h += relocBlock;
-        if(compare ? (!actualRaw.injectionRows.length && !actualRaw.dynamicText) : (!partition.injRows.length && !reloc.length)) h += "<div class='empty'>这一轮没有注入部分</div>";
-        h += "</div>";
-      }
+       if(compare ? (!actualRaw.injectionRows.length && !actualRaw.dynamicText) : (!partition.injRows.length && !reloc.length)) h += "<div class='empty'>这一轮没有注入部分</div>";
+        var injBody = h;
+        h = injOuter + recordSecFoldHtml("sec:inj", recordSeqTitle("inj", true, false), injMeta, injBody);
+     }
       if(!isTrimSnap){
       // v3.90（用户 m05623 第 2 条）：裁切快照没有 agent 轨迹，④ 和那句空提示一起不画。
         // v3.93（用户 m07570 图7）：决策快照的 ④ 同样用 trace，不再整段跳过。
         var tr = recordTrace(r, isDecSnap, VIEW === "pretty");
-        var th = traceHtml(tr, _unrep, r.media_aliases, VIEW === "mixed" ? pictures : null, isDecSnap ? r : null);
-        h += th || RECORD_NO_TRACE_HTML;
-      }
-      target.innerHTML = "<td colspan='" + cspan + "'>" + h + "</td>";
+       var th = traceHtml(tr, _unrep, r.media_aliases, VIEW === "mixed" ? pictures : null, isDecSnap ? r : null);
+        h += th || recordSecFoldHtml("sec:trace", recordSeqTitle("trace", true, false), "", RECORD_NO_TRACE_HTML);
+     }
+      h += skipHtml;
+     target.innerHTML = "<td colspan='" + cspan + "'>" + h + "</td>";
       pictures.bind(target);
       bindContextFolds(target, "record:" + name);
+      bindRecordToolDefinitions(target, r.tool_definition_calls);
       target.setAttribute("data-loaded", "1");
       // v4.02（用户 m11629 图2）：同上，别让转发卡在详情里铺开
       fitForwardCards(target);
@@ -2915,7 +3027,7 @@
     tickSubagentTimes();
     if(!ctxSid || ctxListLoad) return;
     var sid = ctxSid;
-    get(API + "/records-head?sid=" + encodeURIComponent(sid)).then(function(d){
+    get(API + "/records-head?sid=" + encodeURIComponent(sid), {signal: ctxSignal()}).then(function(d){
       if(!d || !d.ok || sid !== ctxSid) return;
       var sig = String(d.count) + ":" + String(d.newest_ns);
       if(sid !== headSid){ headSid = sid; headSig = sig; return; }
@@ -3044,7 +3156,7 @@
     var now = Date.now();
     if(now - modelDotAt < 30000) return;
     modelDotAt = now;
-    get(API + "/model-check").then(function(d){
+    get(API + "/model-check", {signal: homeSignal()}).then(function(d){
       paintModelDot((d && d.missing) || []);
     }).catch(function(){});
   }
@@ -3096,7 +3208,7 @@
   var ctxListLoad = null;
   function load(warmStart, timerTick){
     if(document.hidden) return;
-    loadOverview();
+    loadOverview(homeSignal());
     loadModelDot();
     if(ctxListLoad) return ctxListLoad;
     var startedSid = warmStart === true ? ctxSid : "";
@@ -3104,7 +3216,7 @@
     var opts = timerTick ? { skipTrends: true, skipTrendLane: true } : null;
     if(startedSid) refreshSelectedCtx(startedSid, opts);
     var request = ++subagentRequest;
-    ctxListLoad = getContextSessions().then(function(d){
+    var loadJob = getContextSessions(false, ctxSignal()).then(function(d){
       cachePut("sessions", {items: d.items || [], aliases: d.aliases || {}, health: d.health || null});
       ctxSessions = d.items || [];
       syncSubagentRuns(ctxSessions, request);
@@ -3126,8 +3238,10 @@
         else document.getElementById("ctx-rounds").innerHTML = "<div class='empty'>选一个会话</div>";
       }
     }).catch(function(e){
+      if(isAbortError(e)) return;
       document.getElementById("ctx-list").innerHTML = '<div class="empty">读取失败：' + esc(e.message) + "</div>";
-    }).then(function(){ ctxListLoad = null; });
+    }).then(function(){ if(ctxListLoad === loadJob) ctxListLoad = null; });
+    ctxListLoad = loadJob;
     return ctxListLoad;
   }
 
@@ -3148,7 +3262,7 @@
     var oldSig = pollRoundSig[sid];
     if(oldSig === undefined && baseline) oldSig = roundSig(baseline);
     var request = ++subagentRequest;
-    getContextSessions(true).then(function(d){
+    getContextSessions(true, ctxSignal()).then(function(d){
       if(!stateTimer || document.hidden) return;
       syncSubagentRuns(d.items || [], request);
       tickSubagentTimes();
@@ -3181,7 +3295,8 @@
         s.last_mark = n.last_mark; s.last_mark_ago = n.last_mark_ago;
         s.counter = n.counter; s.threshold = n.threshold; s.trigger_mode = n.trigger_mode;
       });
-    }).catch(function(){
+    }).catch(function(e){
+      if(isAbortError(e)) return;
       if(!stateTimer || document.hidden || isScrolling()) return;
       var map = Object.create(null);
       ctxSessions.forEach(function(s){ map[s.sid] = s; });
@@ -3249,12 +3364,29 @@
     if(!tr) return;
     var nm = tr.getAttribute("data-detail");
     if(!nm) return;
-    var idxs = [];
-    Array.prototype.forEach.call(tr.querySelectorAll("[data-foldbody]"), function(el, i){
-      if(el.style.display !== "none") idxs.push(i);
+   var idxs = [];
+   Array.prototype.forEach.call(tr.querySelectorAll("[data-foldbody]"), function(el, i){
+     if(el.style.display !== "none") idxs.push(i);
+   });
+    var openFolds = [];
+    Array.prototype.forEach.call(tr.querySelectorAll("details[data-context-fold]"), function(el){
+      if(el.open) openFolds.push(el.getAttribute("data-context-fold"));
     });
-    if(idxs.length) restoreFolds[nm] = idxs;
+    if(idxs.length || openFolds.length) restoreFolds[nm] = {bodies: idxs, folds: openFolds};
     else delete restoreFolds[nm];
+  }
+  // 同一张记录表里可以同时摊开多条详情。换档时重画全部已摊开的行，避免其他行停在旧档。
+  // 先把每条摊开的行折了哪几块记下来，再按名字逐条走老路重画（restoreRowFolds 会照原样摊回）。
+  function repaintOpenRequestRows(){
+    var names = [];
+    Array.prototype.forEach.call(document.querySelectorAll("#ctx-rounds tr.round-detail"), function(tr){
+      if(tr.style.display === "none") return;
+      var nm = tr.getAttribute("data-detail");
+      if(!nm) return;
+      rememberRowFolds(tr);
+      names.push(nm);
+    });
+    for(var i = 0; i < names.length; i++) repaintRequestRow(names[i]);
   }
   function segStyleClick(e){
     var t = e && e.target;
@@ -3265,8 +3397,19 @@
     if(e.stopPropagation) e.stopPropagation();
     var cur = String(sp.getAttribute("data-segstyle") || "") === "generic" ? "generic" : "alife";
     setSegStyle(cur === "alife" ? "generic" : "alife");
+    // 另一张页签缓存下来的 DOM 还是旧档排版：快照里换完档再切回记录详情会看到旧美化。
+    // 丢掉这份缓存，切回去时 setCtxPane 会按新档整表重画；已展开的行由 paneOpen 照原样再展开。
+    ctxPaneCache = Object.create(null);
     var row = sp.closest("tr[data-detail]");
-    if(row){ rememberRowFolds(row); repaintRequestRow(row.getAttribute("data-detail")); }
+    if(row){ repaintOpenRequestRows(); return true; }
+    // 窗口快照里的注入卡（含 observationGroupsHtml 合并出的「动态注入」折叠行）不在
+    // tr[data-detail] 里。整块按新档原地重画：renderCtxWindow 会把滚动位置放回原处，
+    // bindContextFolds 也会按 contextOpen 把刚摊开的折叠行重新摊开。
+    var win = sp.closest("#ctx-window");
+    if(win){
+      grabWinAnchor("view");
+      renderCtxWindow(ctxWin, true);
+    }
     return true;
   }
   // 换档后只重画这一行：清掉 data-loaded 再走一遍展开逻辑，不整页刷新。
@@ -3386,6 +3529,11 @@
     }
   });
   try { parent.postMessage({channel: CHANNEL, kind: "ready"}, "*"); } catch(err) {}
+
+  // v20 G1：离开页面（含进入 bfcache）时立刻中止首页/记录页的在途请求并取消预取定时器。
+  function abortAllPageRequests(){ abortCtxRequests(); abortHomeRequests(); }
+  window.addEventListener("pagehide", abortAllPageRequests);
+  window.addEventListener("beforeunload", abortAllPageRequests);
 
   paintViewSw();
   watchFolds();

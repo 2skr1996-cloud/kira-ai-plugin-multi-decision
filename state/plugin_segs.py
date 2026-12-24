@@ -25,6 +25,9 @@ FRAMEWORK_NAMES = frozenset({
     "role", "persona", "chat_rules", "attention", "output", "format",
     "accounts", "tools", "memory", "time", "sessions", "chat_env",
     "dynamic_tail", "dynamic_context_start", "dynamic_context_end", "message",
+    # R54（G1）：工具说明已并回单个 tools 段；旧稿里可能还有这个历史保留名，
+    # 它永远不是别的插件注入的段，不能再被登记成 plugin_seg 假卡。
+    "tools_advice",
 })
 
 #: 名字只认这种形态：字母数字加 _ . : -，最长 64。
@@ -33,7 +36,12 @@ FRAMEWORK_NAMES = frozenset({
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 #: 最多建这么多张卡；超出的名字只走兜底保留，不再建卡。
-MAX_SEGS = 12
+#: 用户 2026-12-17：上限 12 -> 64；满 64 且新段到来时，先看有没有超过 30 天没出现的旧段可清。
+MAX_SEGS = 64
+
+#: 用户 2026-12-17：超过这么多天没在请求里出现的旧段，满额时可被自动清掉（旧卡同步清掉）。
+STALE_DAYS = 30
+STALE_SECONDS = STALE_DAYS * 24 * 60 * 60
 
 #: 用户 m09215：正文样本最多存这么多字，够预览看个大概就行。
 SAMPLE_MAX = 4000
@@ -74,8 +82,10 @@ class PluginSegs:
             return False
         return bool(_NAME_RE.match(raw))
 
-    def note(self, name, chars=0, location="system", text=""):
-        """记一次「这一轮见到了这个段」。返回是否写了盘。
+    def note(self, name, chars=0, location="system", text="", *, save=True):
+        """记一次「这一轮见到了这个段」。返回是否新增或有需要落盘的更新。
+
+        save=False 时只改内存，由满额清理流程统一备份、落盘和失败回滚。
 
         用户 m23037：location 记的是它注入在哪——system_prompt 还是 user_prompt。
         两处都要建卡，但位置与「关掉以后从哪儿摘」不一样，所以得分开记。
@@ -104,7 +114,8 @@ class PluginSegs:
             segs[raw] = {"name": raw, "first_seen": now, "last_seen": now,
                          "chars": int(chars or 0), "hits": 1, "location": loc,
                          "sample": sample, "sample_at": now}
-            self.save()
+            if save:
+                self.save()
             return True
         old = int(item.get("chars") or 0)
         old_sample = str(item.get("sample") or "")
@@ -120,12 +131,14 @@ class PluginSegs:
         # 字数变化超过 10% 才写盘，别每轮都刷一次文件。
         if moved or old <= 0 or abs(item["chars"] - old) > max(1, old // 10):
             item["sample_at"] = now
-            self.save()
+            if save:
+                self.save()
             return True
         # 样本从无到有、或者隔了一分钟才换一次，也值得落盘（重启后预览还有东西看）。
         if sample and (not old_sample or now - float(item.get("sample_at") or 0) > 60):
             item["sample_at"] = now
-            self.save()
+            if save:
+                self.save()
             return True
         return False
 
@@ -144,14 +157,88 @@ class PluginSegs:
         item = segs.get(str(name or "")) if isinstance(segs, dict) else None
         return dict(item) if isinstance(item, dict) else {}
 
+    def owner(self, name):
+        """返回登记段的来源插件 ID；旧数据没有这个字段时是空串。"""
+        return str(self.info(name).get("owner") or "")
+
+    def set_owner(self, name, owner, *, save=True):
+        """记录（或清掉）来源插件 ID；有变化才返回 True。"""
+        segs = self._data.get("segs")
+        if not isinstance(segs, dict):
+            return False
+        key = str(name or "")
+        item = segs.get(key)
+        if not isinstance(item, dict):
+            return False
+        val = str(owner or "").strip()
+        if str(item.get("owner") or "") == val:
+            return False
+        if val:
+            item["owner"] = val
+        else:
+            item.pop("owner", None)
+        if save:
+            self.save()
+        return True
+
+    def unowned_names(self):
+        """还没有来源插件 ID 的已登记段名。"""
+        return [n for n in self.names() if not self.owner(n)]
+
+    def stale_names(self, now=None, protect=()):
+        """满额时可清的旧段：超过 STALE_SECONDS 没出现，最久没出现的排前面。
+
+        用户 2026-12-17：当前这一轮仍出现的段名放在 protect 里，绝不参与清理。
+        """
+        segs = self._data.get("segs")
+        if not isinstance(segs, dict):
+            return []
+        try:
+            now = time.time() if now is None else float(now)
+        except (TypeError, ValueError):
+            now = time.time()
+        keep = {str(x) for x in (protect or ())}
+        cutoff = now - STALE_SECONDS
+        rows = []
+        for key, item in segs.items():
+            if not isinstance(item, dict) or not self.is_plugin_name(key):
+                continue
+            name = str(key or "")
+            if name in keep:
+                continue
+            try:
+                last = float(item.get("last_seen") or 0)
+                first = float(item.get("first_seen") or 0)
+            except (TypeError, ValueError):
+                last, first = 0.0, 0.0
+            if last < cutoff:
+                rows.append((last, first, name))
+        rows.sort()
+        return [name for _, _, name in rows]
+
+    def drop_names(self, names):
+        """内存里删掉指定登记名（不写盘，由调用方统一落盘/回滚）。"""
+        segs = self._data.get("segs")
+        if not isinstance(segs, dict):
+            return []
+        removed = []
+        for raw in names or ():
+            name = str(raw or "")
+            if name and name in segs:
+                segs.pop(name, None)
+                removed.append(name)
+        return removed
+
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:
             tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.path)
+            return True
         except Exception:
             logger.exception("[multi-decision] 插件注入段清单保存失败：%s", self.path)
+            return False
         finally:
             if tmp.exists():
                 try:

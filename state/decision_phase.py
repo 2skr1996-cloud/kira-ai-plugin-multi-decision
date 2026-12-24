@@ -12,8 +12,8 @@ flush_session_messages 让框架带着完整系统提示词跑 agent。进阶模
 * 决策用的 system 由五段拼成，顺序 = 人格 → 聊天规则 → 决策提示词 → 工具说明 →
   身份环境。人格只取「纯人设正文」，不读人格里的群聊规则/私聊规则
   （用户 m05902：那两块由「聊天规则提示词」这一栏自己写）。
-* 工具是双通道：勾选的工具既写进提示词（告诉模型能干什么），也作为原生 tool_set
-  一起发；模型真发起 tool_calls 就执行并把结果回填，最多 tool_rounds 轮。
+* 提示词只说明调用规则；工具定义随每次模型请求原生发送。执行仍用选中的工具实例，
+  将 tool_calls 的结果回填，最多 tool_rounds 轮。
 * 模型链：按会话选择本轮起点，重试耗尽后依次尝试可用的备用模型；成功结论才计轮。
 * 回不回都要在窗口里留一条决策记录（用户 m05834）：那是 assistant 角色的一条
   固定消息，不是动态段，所以下一轮决策还能看到它。
@@ -332,15 +332,15 @@ DEFAULT_CHAT_RULES = """【说话语气】口语、短句，像群里一个正�
 # 第一句不能只写「需要外部信息」；② 轮数不能写成「最多 N 轮」——设置里的 N 是「工具执行
 # 轮数」，之后还有最后一轮专门用来给结论/写回复，写成「最多 N 轮」会让模型以为第 N 轮就
 # 得收尾；③ 一轮能并发调几个也跟设置走。两个数都用命名占位符传。
-TOOL_HEAD = """需要用到工具才能办的事（查资料、算数、看时间，或者执行某个功能）可以调工具；一轮里可以同时调多个，最多 %(calls)d 个。
-调工具时 name 原样写下面的工具名，参数放在 arguments 里；工具名后面括号里是它的参数，标了「必填」的一定要给。不存在 tool、tools、functions 这种通用名。
-工具结果会贴回给你，看到结果后再继续判断。工具最多执行 %(rounds)d 轮，之后还有最后一轮——那一轮不能再调工具，要直接给出结论：回还是不回。
-如果到最后一轮仍没有合适的结果，就直接回复告知。"""
+_TOOL_CALL_RULES = """需要用到工具才能办的事（查资料、算数、看时间，或者执行某个功能）可以调工具；一轮里可以同时调多个，最多 %(calls)d 个。
+按本次请求的工具定义调用：name 原样填写工具名，参数放在 arguments 里，必填参数不能省略。不存在 tool、tools、functions 这种通用名。"""
+
+TOOL_HEAD = _TOOL_CALL_RULES + """
+工具结果会贴回给你，看到结果后再继续判断。工具最多执行 %(rounds)d 轮，之后还有最后一轮——那一轮不能再调工具，要直接给出结论：回还是不回。"""
 
 # 回复工具轮数不含执行器额外预留的纯回复步。
 # 给「看完工具结果再写回复」——%(rounds)d 传的是「回复侧最大循环轮数 − 1」，不是决策那边的数。
-REPLY_TOOL_HEAD = """下面是你可以使用的工具。需要用到工具才能办的事（查资料、算数、看时间，或者执行某个功能）可以调工具；一轮里可以同时调多个，最多 %(calls)d 个。
-调工具时 name 原样写下面的工具名，参数放在 arguments 里；工具名后面括号里是它的参数，标了「必填」的一定要给。不存在 tool、tools、functions 这种通用名。
+REPLY_TOOL_HEAD = _TOOL_CALL_RULES + """
 工具结果会贴回给你，看到结果后再继续。工具最多执行 %(rounds)d 轮，之后还有最后一轮——那一轮不能再调工具，要用来写回复。
 如果到最后一轮仍没有合适的结果，就直接回复告知。"""
 
@@ -351,9 +351,7 @@ TOOL_ROW_SEP = "─" * 20
 
 
 # ---------- 工具 schema（用户 m29525 第 5 条） ----------
-# 决策与回复两份提示词里的参数说明、以及工具执行前的必填校验，都从这里取 schema：
-# 以前提示词只写「名字：描述」，模型看不到参数就发 search args:{}；空参又直接
-# execute(**{}) 抛 TypeError，回给模型的是一句 Python 报错，既没说缺哪个参数，也没有正确格式。
+# Execution checks and argument error messages use the original tool schema.
 def _tool_schema(tool) -> dict:
     """取工具 schema。宿主 BaseTool.get_schema() 与 _LegacyFuncTool.get_schema() 都返回 dict。"""
     if isinstance(tool, dict):
@@ -951,6 +949,357 @@ def _clip_tool_text(text, max_tokens: int) -> str:
     return head + marker + tail
 
 
+_KIRA_NATIVE_NAMES = ("kira-ai", "__builtin__")
+
+
+def _ctx_plugin_mgr(ctx):
+    return getattr(ctx, "plugin_mgr", None) if ctx is not None else None
+
+
+def _plugin_is_disabled(mgr, pid):
+    """宿主明确返回 False 才算停用；方法缺失或报错按未知处理，不乱清。"""
+    if mgr is None or not pid:
+        return False
+    fn = getattr(mgr, "is_plugin_enabled", None)
+    if not callable(fn):
+        return False
+    try:
+        return fn(str(pid)) is False
+    except Exception:
+        return False
+
+
+def _manifest_display_name(data):
+    if not isinstance(data, dict):
+        return ""
+    locales = data.get("locales")
+    if isinstance(locales, dict):
+        zh = locales.get("zh")
+        if isinstance(zh, dict):
+            nm = str(zh.get("display_name") or "").strip()
+            if nm:
+                return nm
+    return str(data.get("display_name") or data.get("name") or "").strip()
+
+
+def plugin_display_name(pid, ctx=None, *, plugin=None, paths=()):
+    """plugin_id → 界面显示名（kira-ai 固定 Kira 内置；其余走宿主中文名/manifest）。"""
+    pid = str(pid or "").strip()
+    if not pid:
+        return ""
+    if pid in _KIRA_NATIVE_NAMES:
+        return "Kira 内置"
+    if plugin is not None:
+        fn = getattr(plugin, "_plugin_display_name", None)
+        if callable(fn):
+            try:
+                got = str(fn(pid) or "").strip()
+                if got and got != pid:
+                    return got
+            except Exception:
+                pass
+    mgr = _ctx_plugin_mgr(ctx)
+    if mgr is not None:
+        getter = getattr(mgr, "get_plugin_info", None)
+        if callable(getter):
+            try:
+                info = getter(pid)
+            except Exception:
+                info = None
+            if info is not None:
+                if isinstance(info, dict):
+                    nm = _manifest_display_name(info) or _manifest_display_name(info.get("manifest"))
+                else:
+                    nm = _manifest_display_name({
+                        "locales": getattr(info, "locales", None),
+                        "display_name": getattr(info, "display_name", ""),
+                    })
+                    if not nm:
+                        nm = _manifest_display_name(getattr(info, "manifest", None))
+                if nm and nm != pid:
+                    return nm
+    raw_paths = [str(p) for p in (paths or ()) if p]
+    if mgr is not None:
+        for mname in ("get_plugin_module_path", "get_plugin_module_dir"):
+            fn = getattr(mgr, mname, None)
+            if not callable(fn):
+                continue
+            try:
+                got = fn(pid)
+            except Exception:
+                got = None
+            if got:
+                raw_paths.append(str(got))
+    checked = set()
+    for raw in raw_paths:
+        p_str = str(raw or "").strip()
+        if not p_str or "builtin_plugins" in p_str.replace("\\", "/").lower():
+            continue
+        try:
+            p = Path(p_str)
+            cur = p if p.is_dir() or not p.suffix else p.parent
+            for _ in range(4):
+                if cur in checked:
+                    break
+                checked.add(cur)
+                mf = cur / "manifest.json"
+                if mf.is_file():
+                    data = json.loads(mf.read_text(encoding="utf-8"))
+                    nm = _manifest_display_name(data)
+                    if nm and nm != pid:
+                        return nm
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+        except (OSError, PermissionError, ValueError):
+            continue
+    if pid == "kira_session_plugin":
+        return "会话工具"
+    return pid
+
+
+def _installed_ids(mgr):
+    ids = set()
+    if mgr is None:
+        return ids
+    fn = getattr(mgr, "list_plugins", None)
+    if callable(fn):
+        try:
+            for info in fn() or ():
+                pid = (info.get("plugin_id") or info.get("id") or "") if isinstance(info, dict) else (
+                    getattr(info, "plugin_id", "") or getattr(info, "id", ""))
+                pid = str(pid or "").strip()
+                if pid:
+                    ids.add(pid)
+        except Exception:
+            pass
+    for name in ("get_plugin_components", "get_plugin_tools"):
+        getter = getattr(mgr, name, None)
+        if not callable(getter):
+            continue
+        try:
+            got = getter()
+        except Exception:
+            got = None
+        if isinstance(got, dict):
+            ids.update(str(k) for k in got if str(k or "").strip())
+    return ids
+
+
+def _plugin_roots(mgr):
+    out = {}
+    if mgr is None:
+        return out
+    for pid in _installed_ids(mgr):
+        root = None
+        for mname in ("get_plugin_module_path", "get_plugin_module_dir"):
+            fn = getattr(mgr, mname, None)
+            if not callable(fn):
+                continue
+            try:
+                root = fn(pid)
+            except Exception:
+                root = None
+            if root:
+                break
+        if root:
+            try:
+                out[pid] = Path(root)
+            except Exception:
+                pass
+    return out
+
+
+def _pid_from_file_path(raw_path, mgr):
+    if not raw_path:
+        return ""
+    try:
+        path = Path(str(raw_path)).resolve()
+    except Exception:
+        path = Path(str(raw_path))
+    roots = _plugin_roots(mgr)
+    for pid, root in sorted(roots.items(), key=lambda kv: -len(str(kv[1]))):
+        try:
+            rr = root.resolve()
+            if path == rr or rr in path.parents:
+                return pid
+        except Exception:
+            if str(path).replace("\\", "/").startswith(str(root).replace("\\", "/").rstrip("/") + "/"):
+                return pid
+    norm = str(raw_path).replace("\\", "/")
+    low = norm.lower()
+    if "/builtin_plugins/" in low:
+        m = re.search(r"/builtin_plugins/([^/]+)/", norm)
+        if m and m.group(1) in _installed_ids(mgr):
+            return m.group(1)
+        return ""
+    m = re.search(r"/data/plugins/([^/]+)/", norm) or re.search(r"/plugins/([^/]+)/", norm)
+    if m and m.group(1) not in ("builtin_plugins", "kira-ai-plugin-multi-decision"):
+        return m.group(1)
+    return ""
+
+
+def _declared_tool_owners(mgr):
+    """{工具名: [已启用声明插件]}；停用插件整份跳过，重名不猜 first-wins。"""
+    out = {}
+    if mgr is None:
+        return out
+    getter = getattr(mgr, "get_plugin_tools", None)
+    if not callable(getter):
+        return out
+    try:
+        raw = getter()
+    except Exception:
+        return out
+    if not isinstance(raw, dict):
+        return out
+    for pid, tools in raw.items():
+        pid_s = str(pid or "").strip()
+        if not pid_s or _plugin_is_disabled(mgr, pid_s):
+            continue
+        if isinstance(tools, dict):
+            names = list(tools)
+        elif isinstance(tools, (list, tuple, set, frozenset)):
+            names = [t.get("name") if isinstance(t, dict) else getattr(t, "name", "") for t in tools]
+        else:
+            continue
+        for tname in names:
+            t_s = str(tname or "").strip()
+            if not t_s:
+                continue
+            bucket = out.setdefault(t_s, [])
+            if pid_s not in bucket:
+                bucket.append(pid_s)
+    return out
+
+
+def _component_bound_pid(mgr, name, item):
+    """最高优先级：已启用插件组件里 _tool_bindings / tool_instances 与工具对象是同一个。"""
+    if mgr is None or not name or item is None:
+        return ""
+    getter = getattr(mgr, "get_plugin_components", None)
+    if not callable(getter):
+        return ""
+    try:
+        comps = getter()
+    except Exception:
+        return ""
+    if not isinstance(comps, dict):
+        return ""
+    probes, seen, cur = [], set(), item
+    while cur is not None and id(cur) not in seen and len(probes) < 6:
+        seen.add(id(cur))
+        probes.append(cur)
+        cur = getattr(cur, "_tool", None)
+    hits = []
+    for pid, comp in comps.items():
+        pid_s = str(pid or "").strip()
+        if not pid_s or _plugin_is_disabled(mgr, pid_s):
+            continue
+        try:
+            bindings = getattr(comp, "_tool_bindings", None)
+            instances = getattr(comp, "tool_instances", None)
+            bound = bindings.get(name) if isinstance(bindings, dict) else None
+            inst = instances.get(name) if isinstance(instances, dict) else None
+        except Exception:
+            continue
+        if any(p is bound or p is inst for p in probes):
+            if pid_s not in hits:
+                hits.append(pid_s)
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _module_owner_pid(item, mgr):
+    if mgr is None:
+        return ""
+    fn = getattr(mgr, "get_plugin_id_for_module", None)
+    try:
+        cands = list(DecisionPhase._tool_target_candidates(item))
+    except Exception:
+        cands = []
+    try:
+        tm = str(type(item).__module__ or "")
+    except Exception:
+        tm = ""
+    if tm and all(tm != mod for mod, _path in cands):
+        cands.insert(0, (tm, ""))
+    for mod, raw_path in cands:
+        if mod == "core.agent.func_tool_manager" or mod.endswith(".func_tool_manager"):
+            continue
+        pid = ""
+        if mod and callable(fn):
+            try:
+                pid = str(fn(mod) or "").strip()
+            except Exception:
+                pid = ""
+        if pid and not _plugin_is_disabled(mgr, pid):
+            return pid
+        if raw_path:
+            got = _pid_from_file_path(raw_path, mgr)
+            if got and not _plugin_is_disabled(mgr, got):
+                return got
+        if mod:
+            m = re.search(r"\.builtin_plugins\.([a-zA-Z0-9_-]+)", mod)
+            if m and m.group(1) in _installed_ids(mgr) and not _plugin_is_disabled(mgr, m.group(1)):
+                return m.group(1)
+    return ""
+
+
+def resolve_tool_plugin_meta(item, ctx=None, *, plugin=None, name="", tool_index=None):
+    """统一权威工具归属：运行时绑定 → 模块/路径 → 对象标注 → 已启用声明表 → 宿主核心兜底。"""
+    try:
+        if isinstance(item, dict):
+            name = str(name or item.get("name") or "").strip()
+            tagged_pid = str(item.get("plugin_id") or "").strip()
+            tagged_name = str(item.get("plugin_name") or "").strip()
+        else:
+            name = str(name or getattr(item, "name", "") or "").strip()
+            tagged_pid = str(getattr(item, "plugin_id", "") or "").strip()
+            tagged_name = str(getattr(item, "plugin_name", "") or "").strip()
+    except Exception:
+        name, tagged_pid, tagged_name = str(name or ""), "", ""
+    mgr = _ctx_plugin_mgr(ctx)
+    if mgr is not None:
+        pid = _component_bound_pid(mgr, name, item)
+        if pid:
+            return pid, plugin_display_name(pid, ctx, plugin=plugin)
+        pid = _module_owner_pid(item, mgr)
+        if pid and not _plugin_is_disabled(mgr, pid):
+            return pid, plugin_display_name(pid, ctx, plugin=plugin)
+    # 第 3 优先级：对象自己带着的来源标注（例如 ReplyToolInventory 降级出的 _doc）。
+    if tagged_pid:
+        return tagged_pid, tagged_name or plugin_display_name(tagged_pid, ctx, plugin=plugin)
+    if tagged_name:
+        return "", tagged_name
+    # 第 4 优先级：宿主声明表；停用插件已过滤，多个启用插件重名时不猜。
+    owner = ""
+    if isinstance(tool_index, dict):
+        owner = str(tool_index.get(name) or "").strip()
+        if owner and _plugin_is_disabled(mgr, owner):
+            owner = ""
+    if not owner and mgr is not None:
+        pids = _declared_tool_owners(mgr).get(name, [])
+        if len(pids) == 1:
+            owner = pids[0]
+    if owner:
+        return owner, plugin_display_name(owner, ctx, plugin=plugin)
+    # 最后的历史兼容：真正由宿主 core / 非插件内置模块提供的工具。
+    try:
+        cands = DecisionPhase._tool_target_candidates(item)
+    except Exception:
+        cands = []
+    for mod, raw_path in cands:
+        if mod == "core.agent.func_tool_manager" or mod.endswith(".func_tool_manager"):
+            continue
+        norm = str(raw_path or "").replace("\\", "/").lower()
+        if "builtin_plugins" in norm:
+            continue
+        if mod and (mod.startswith("core.") or mod.startswith("astrbot.") or ".builtin." in mod):
+            return "__builtin__", "Kira 内置"
+    return "", ""
+
+
 class DecisionPhase:
     """装配提示词、调模型、跑工具、解析结论。不碰窗口，也不碰框架的 agent。"""
 
@@ -968,18 +1317,104 @@ class DecisionPhase:
 
     # ---------- 工具目录 ----------
 
+    def _plugin_tool_index(self) -> dict:
+        """最后兜底用：只收已启用且唯一的声明归属，多个启用插件重名不猜 first-wins。"""
+        mgr = _ctx_plugin_mgr(getattr(self.plugin, "ctx", None))
+        out = {}
+        for tname, pids in _declared_tool_owners(mgr).items():
+            if len(pids) == 1:
+                out[tname] = pids[0]
+        return out
+
+    @staticmethod
+    def _tool_target_candidates(item) -> list:
+        """递归解包 _LegacyFuncTool 等包装器，收集真实的 (module, file_path) 候选。"""
+        queue = [(item, 0)]
+        seen = set()
+        out = []
+        seen_pairs = set()
+        attrs = ("_func", "func", "handler", "execute", "__wrapped__")
+        while queue:
+            obj, depth = queue.pop(0)
+            if obj is None or depth > 6:
+                continue
+            oid = id(obj)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            if isinstance(obj, dict):
+                for key in attrs:
+                    val = obj.get(key)
+                    if val is not None:
+                        queue.append((val, depth + 1))
+                continue
+            if isinstance(obj, (str, bytes, int, float, bool, list, tuple, set)):
+                continue
+            real = getattr(obj, "__func__", obj)
+            mod = str(getattr(real, "__module__", "") or getattr(obj, "__module__", "") or "").strip()
+            if not mod and not callable(obj):
+                mod = str(getattr(type(obj), "__module__", "") or "").strip()
+            code = getattr(real, "__code__", None)
+            path = str(getattr(code, "co_filename", "") or "").strip()
+            if not path and not callable(obj):
+                exec_fn = getattr(type(obj), "execute", None)
+                exec_code = getattr(getattr(exec_fn, "__func__", exec_fn), "__code__", None)
+                path = str(getattr(exec_code, "co_filename", "") or "").strip()
+            pair = (mod, path)
+            if (mod or path) and pair not in seen_pairs:
+                seen_pairs.add(pair)
+                out.append(pair)
+            for key in attrs:
+                try:
+                    val = getattr(obj, key, None)
+                except Exception:
+                    val = None
+                if val is not None and val is not obj:
+                    queue.append((val, depth + 1))
+            if real is not obj:
+                queue.append((real, depth + 1))
+        return out
+
+    @staticmethod
+    def _manifest_display_name(data: dict) -> str:
+        """从 manifest / PluginInfo 字典里优先取中文显示名。"""
+        if not isinstance(data, dict):
+            return ""
+        locales = data.get("locales")
+        if isinstance(locales, dict):
+            zh = locales.get("zh")
+            if isinstance(zh, dict):
+                nm = str(zh.get("display_name") or "").strip()
+                if nm:
+                    return nm
+        return str(data.get("display_name") or data.get("name") or "").strip()
+
+    def _resolve_plugin_name(self, pid: str, paths=()) -> str:
+        """把 plugin_id 解析成可读名（kira-ai 固定 Kira 内置；其余走宿主/manifest 回退）。"""
+        return plugin_display_name(pid, getattr(self.plugin, "ctx", None),
+                                   plugin=self.plugin, paths=paths)
+
+    def _tool_plugin_meta(self, item, *, tool_index=None) -> tuple:
+        """统一权威归属解析：运行时绑定 → 模块/路径 → 对象标注 → 已启用声明表。"""
+        return resolve_tool_plugin_meta(
+            item, getattr(self.plugin, "ctx", None),
+            plugin=self.plugin, tool_index=tool_index)
+
     def note_tool_set(self, tool_set) -> None:
         """记下这一轮框架实际带着的工具（name + description）。"""
         try:
             tools = list(getattr(tool_set, "tools", []) or [])
         except Exception:
             return
+        tool_index = self._plugin_tool_index()
         for item in tools:
             name = str(getattr(item, "name", "") or "").strip()
             if not name:
                 continue
             desc = str(getattr(item, "description", "") or "").strip()
-            self._catalog[name] = {"name": name, "description": desc[:200], "tool": item}
+            pid, pname = self._tool_plugin_meta(item, tool_index=tool_index)
+            self._catalog[name] = {"name": name, "description": desc[:200], "tool": item,
+                                   "plugin_id": pid, "plugin_name": pname}
 
     def _probe_ctx_tools(self) -> int:
         """还没跑过任何一轮请求时，直接问框架的工具管理器要清单。
@@ -1011,6 +1446,7 @@ class DecisionPhase:
             # 别因为一次瞬时失败把设置页的工具清单清空。
             self._probe_at = time.time()
             return 0
+        tool_index = self._plugin_tool_index()
         fresh = {}
         for items in boxes:
             for item in items:
@@ -1022,10 +1458,13 @@ class DecisionPhase:
                     desc = str(getattr(item, "description", "") or "").strip()
                 if not name or name in fresh:
                     continue
+                pid, pname = self._tool_plugin_meta(item, tool_index=tool_index)
                 fresh[name] = {
                     "name": name,
                     "description": desc[:200],
                     "tool": item if hasattr(item, "execute") else None,
+                    "plugin_id": pid,
+                    "plugin_name": pname,
                 }
         if not fresh:
             # 盒子读到了但一个工具都没有：可能是框架刚启动还没装好，保留旧目录。
@@ -1045,10 +1484,23 @@ class DecisionPhase:
                 self._probe_ctx_tools()
             except Exception:
                 logger.debug("[multi-decision] 内省框架工具表失败", exc_info=True)
-        return [
-            {"name": v["name"], "description": v["description"]}
-            for v in sorted(self._catalog.values(), key=lambda x: x["name"])
-        ]
+
+        rows = []
+        for v in sorted(self._catalog.values(), key=lambda x: x["name"]):
+            pid = str(v.get("plugin_id", "") or "")
+            pname = str(v.get("plugin_name", "") or "")
+            item = v.get("tool")
+            if item is None:
+                item = {"name": v.get("name", "")}
+            try:
+                new_pid, new_pname = self._tool_plugin_meta(item)
+            except Exception:
+                new_pid, new_pname = "", ""
+            if new_pid:
+                pid, pname = new_pid, new_pname
+            rows.append({"name": v["name"], "description": v["description"],
+                         "plugin_id": pid, "plugin_name": pname})
+        return rows
 
     def pick_tools(self, names) -> list:
         """按名字挑出 BaseTool 实例，目录里没有的跳过。"""
@@ -1395,9 +1847,19 @@ class DecisionPhase:
         model_ref = ("%s:%s" % (identity["provider_id"], identity["model_id"])
                      if identity.get("provider_id") and identity.get("model_id") else "")
         try:
+            from .tool_call_log import note_decision_tools
+
+            # Providers read req.tools; the boundary only copies the host originals,
+            # never the retired custom descriptions. Keep the executable set untouched.
+            definitions = getattr(getattr(self, "plugin", None), "tool_definitions", None)
+            if definitions is not None and getattr(req, "tools", None):
+                req.tools = definitions.apply(req.tools)
+            note_decision_tools(getattr(req, "tools", None))
             request_started = time.time()
             # 用户 m01994：思考等级按请求覆盖。框架的 client.chat 都收 **kwargs，
             # DeepSeek 与 OpenAI 兼容两端都会把它并进请求体；留空就照旧不传。
+            # Measure this single call only; the outer elapsed covers the whole chain.
+            call_t0 = time.perf_counter()
             if effort:
                 try:
                     resp = client.chat(req, reasoning_effort=effort)
@@ -1412,6 +1874,7 @@ class DecisionPhase:
             return {"ok": False, "error": "决策模型超时（%d 秒）" % int(timeout)}
         except Exception as exc:
             return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        call_elapsed = round(max(0.0, time.perf_counter() - call_t0), 3)
         text = str(getattr(resp, "text_response", "") or "")
         calls = list(getattr(resp, "tool_calls", []) or [])
         token_in = max(0, int(getattr(resp, "input_tokens", 0) or 0))
@@ -1426,6 +1889,8 @@ class DecisionPhase:
                   # v5.x（用户 m12891）：上游这一响应有没有真的回报缓存命中。
                   # 没回报时 cached 只能是 0，不能当成「实测 0%」拿去跟预估比。
                   "cached_reported": getattr(resp, "cached_tokens", None) is not None,
+                  # Per-call latency so trace steps never share one total duration.
+                  "time_consumed": call_elapsed,
                   }] if evidenced else []
         return {
             "ok": True,
@@ -1440,6 +1905,8 @@ class DecisionPhase:
             # 用户 m01977：测试窗要能看模型的思考过程（上游给了 reasoning_content 才有）。
             "reasoning": str(getattr(resp, "reasoning_content", "") or ""),
             "usage": usage,
+            # Per-call latency of this single model call (seconds, 3 decimals).
+            "elapsed": call_elapsed,
         }
 
     @staticmethod
@@ -1504,8 +1971,37 @@ class DecisionPhase:
         cap = max(1, int(getattr(opt, "tool_calls_per_turn", 5) or 5))
         timeout = float(getattr(opt, "tool_timeout", 60) or 0)
         out_tokens = int(getattr(opt, "tool_output_tokens", 10000) or 0)
+
+        def _record_step(res):
+            """Record one trace step per real model call (tokens, latency, tools)."""
+            _usage = res.get("usage")
+            _u = (_usage[0] if isinstance(_usage, list) and _usage else {}) or {}
+            _cached = res.get("cached")
+            _rep = res.get("cache_reported")
+            step = {
+                "input_tokens": int(res.get("in") or 0),
+                "output_tokens": int(res.get("out") or 0),
+                "cached_tokens": int(_cached or 0) if (_cached or _rep) else None,
+                "cached_reported": _rep,
+                "time_consumed": float(res.get("elapsed") or 0.0) or None,
+                "reasoning": str(res.get("reasoning") or ""),
+                "tool_calls": [],
+                "tool_results": [],
+                "text": str(res.get("text") or ""),
+                "model": str(res.get("model") or _u.get("model") or ""),
+                "ts": float(_u.get("ts") or time.time()),
+            }
+            for _k in ("provider_id", "provider_name", "model_id", "model_name",
+                       "identity_source", "timestamp_source"):
+                if _u.get(_k):
+                    step[_k] = _u[_k]
+            budget.setdefault("steps", []).append(step)
+            return step
+
         last = await self._one_call(client, messages, tools, opt.timeout, effort)
         budget.setdefault("usage", []).extend(last.get("usage") or [])
+        # Only real answers become steps; timeouts/errors must not add blank ones.
+        _step = _record_step(last) if last.get("ok") else None
         rounds = 0
         while last.get("ok") and last.get("tool_calls") and rounds < max(0, opt.tool_rounds):
             rounds += 1
@@ -1545,13 +2041,21 @@ class DecisionPhase:
                     args = {}
                 calls.append({"id": cid, "type": "function",
                               "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+                if _step is not None:
+                    _step["tool_calls"].append({"name": name,
+                                                "args": args if bad_args is None else bad_args,
+                                                "id": cid})
                 if idx >= cap:
                     # 超出的照框架的做法回一条说明：assistant 的 tool_calls 与 tool 回执
                     # 必须一一对上，直接丢掉会让下一轮请求被 provider 判成残缺。
+                    capped_text = _clip_tool_text(
+                        "本轮工具调用次数已达上限（%d 个），这个工具没有执行。" % cap,
+                        out_tokens)
                     messages.append({"role": "tool", "tool_call_id": cid,
-                                     "content": _clip_tool_text(
-                                         "本轮工具调用次数已达上限（%d 个），这个工具没有执行。" % cap,
-                                         out_tokens)})
+                                     "content": capped_text})
+                    if _step is not None:
+                        _step["tool_results"].append({"name": name, "tool_call_id": cid,
+                                                      "content": capped_text})
                     continue
                 tool = names.get(name)
                 key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
@@ -1596,8 +2100,12 @@ class DecisionPhase:
                     media_all.extend(media)
                     if name not in media_names:
                         media_names.append(name)
+                _clip = _clip_tool_text(result, out_tokens)
                 messages.append({"role": "tool", "tool_call_id": cid,
-                                 "content": _clip_tool_text(result, out_tokens)})
+                                 "content": _clip})
+                if _step is not None:
+                    _step["tool_results"].append({"name": name, "tool_call_id": cid,
+                                                  "content": _clip})
             messages.insert(len(messages) - len(calls),
                             {"role": "assistant", "content": last.get("text") or "",
                              "tool_calls": calls})
@@ -1627,6 +2135,7 @@ class DecisionPhase:
                             len(final_hint), sid)
             last = await self._one_call(client, messages, tools, opt.timeout, effort)
             budget["usage"].extend(last.get("usage") or [])
+            _step = _record_step(last) if last.get("ok") else None
         return last
 
     # ---------- Model health and per-session selection ----------
@@ -1666,7 +2175,7 @@ class DecisionPhase:
         """
         if tool_cache is None:
             tool_cache = {}
-        budget = {"in": 0, "out": 0, "cached": 0, "usage": []}
+        budget = {"in": 0, "out": 0, "cached": 0, "usage": [], "steps": []}
 
         def get(name, default):
             attr = name.removeprefix("decision_")
@@ -1754,6 +2263,12 @@ class DecisionPhase:
                         return last
                     last["ok"] = False
                     last["error"] = "模型没按 JSON 回（%s）" % (str(last.get("text") or "")[:80])
+                    if budget["steps"]:
+                        budget["steps"][-1]["raw_note"] = (
+                            "本次调用返回空内容（无有效 JSON），已自动重试"
+                            if not str(last.get("text") or "").strip()
+                            else "本次调用未按 JSON 格式返回，已自动重试"
+                        )
                     note = DECISION_RETRY_NOTE
                     logger.warning("[multi-decision] 决策第 %d 次没按 JSON 回（%s），重试：%s",
                                    t + 1, model or "快速模型", str(last.get("text") or "")[:160])
@@ -1828,16 +2343,11 @@ class DecisionPhase:
                     spawn_event = None
                 native_tools = await decision_native_tools(self, tools, sid=sid, raw_sid=raw_sid,
                                                            event=spawn_event)
-                native_off = set(layouts.native_off("decision"))
+                native_off = set(layouts.native_off("decision", sid))
                 seen = {str(getattr(t, "name", "") or "") for t in tools}
                 tools = list(tools) + [t for t in native_tools
                                        if getattr(t, "name", "") not in seen
                                        and getattr(t, "name", "") not in native_off]
-        help_text = self.tools_help(tools)
-        if tools:
-            help_text = (TOOL_HEAD % {"rounds": max(1, opt.tool_rounds),
-                                      "calls": max(1, int(getattr(opt, "tool_calls_per_turn", 5) or 5))}) + "\n" + help_text
-        layouts = getattr(self.plugin, "prompt_layouts", None)
         dyn = ""
         dyn_parts = []
         final_hint = ""
@@ -1856,7 +2366,9 @@ class DecisionPhase:
             dyn = "\n\n".join(p["text"] for p in dyn_parts)
             # 用户 m03879：记录侧只算真正进了 system 的那几段。实时窗口 / 动态段是拼在聊天记录
             # 后面（user 末尾）的，以前也被算进 system_parts，记录页就显示成「系统提示词 1020 字」。
-            system_parts = [p["text"] for p in compiled["parts"] if not p.get("dynamic")]
+            # R54（G1）：预览兜底的 sample_only part 不能混进真实决策 system。
+            system_parts = [p["text"] for p in compiled["parts"]
+                            if not p.get("dynamic") and not p.get("sample_only")]
             system_text = compiled["system"]
             sticker_provider_id = next((
                 p["_sticker_provider_id"] for p in compiled["parts"]
@@ -1865,6 +2377,12 @@ class DecisionPhase:
                 and p["text"].strip() and p["text"].strip() in system_text
             ), 0)
         else:
+            help_text = ""
+            if tools:
+                help_text = TOOL_HEAD % {
+                    "rounds": max(1, opt.tool_rounds),
+                    "calls": max(1, int(getattr(opt, "tool_calls_per_turn", 5) or 5)),
+                }
             system_parts = self.build_system(opt, persona, help_text,
                                              identity or self.identity_text(), sid)
             system_text = "\n\n".join(system_parts)
@@ -1957,6 +2475,7 @@ class DecisionPhase:
             # 用户 m06215：这一轮真正下发的思考等级（空 = 跟随模型自己的设置）。
             "effort": str(got.get("effort") or ""),
             "attempts": int(got.get("attempts") or 0),
+            "steps": list(got.get("steps") or []),
             "elapsed": round(time.time() - started, 3),
             "request_elapsed": round(time.monotonic() - request_start, 3),
             "input_tokens": sum(int(item.get("input") or 0) for item in usage),
